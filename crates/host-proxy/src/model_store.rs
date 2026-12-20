@@ -1254,7 +1254,7 @@ impl ShmClient {
             self.query_cache_info().unwrap_or((0, max_seq_len, 512));
         self.apply_env_clock_offsets();
         eprintln!(
-            "[load] READY ({}) in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
+            "[load] READY ({}) in {:.2}s ({} pre-recorded sm_86 QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
             model.engine_kind().as_str(),
             t0.elapsed().as_secs_f64(),
             n_qmds,

@@ -217,7 +217,7 @@ impl GlimmerEngine {
         }
 
         kprintln!(
-            "[gl]   loaded {} sm_120a v{} kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[gl]   loaded {} sm_86 v{} kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
             KERNEL_VERSION,
             kernel_bundle_bytes.len(),
@@ -648,7 +648,7 @@ impl GlimmerEngine {
                 BodyKind::Prefill | BodyKind::MbVerify16 => {
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
-                        [(QKVG_DIM as u32).div_ceil(128), max_b.div_ceil(128), 1],
+                        [(QKVG_DIM as u32).div_ceil(128), max_b.div_ceil(64), 1],
                         [256, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::QKVG_OUT,
@@ -975,7 +975,7 @@ impl GlimmerEngine {
                     // ACT_NVFP4_* fused directly inside GqaPrefill epilogue!
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
-                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(128), 1],
+                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(64), 1],
                         [256, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::DELTA,
@@ -1079,7 +1079,7 @@ impl GlimmerEngine {
                 }
                 BodyKind::Verify16 | BodyKind::MultiBatch => {
                     let mlp_f16 = true;
-                    let down_sk = 4u32; // 416 CTAs -> +20% on w_down (489 GB/s on 3080)!
+                    let down_sk = 3u32; // 312 CTAs = 1.90 waves on RTX 3090 (82 SMs x 2), exact 78/3=26 blk/CTA!
                     self.push_k(
                         GlKernelId::Nvfp4W4a16GemmB16,
                         [(GATE_UP_DIM as u32).div_ceil(64), 1, 1],
@@ -1134,7 +1134,7 @@ impl GlimmerEngine {
                 BodyKind::Prefill | BodyKind::MbVerify16 => {
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
-                        [(GATE_UP_DIM as u32).div_ceil(128), max_b.div_ceil(128), 1],
+                        [(GATE_UP_DIM as u32).div_ceil(128), max_b.div_ceil(64), 1],
                         [256, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::GATE_UP_OUT,
@@ -1169,7 +1169,7 @@ impl GlimmerEngine {
                     )?;
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
-                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(128), 1],
+                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(64), 1],
                         [256, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::DELTA,
@@ -1221,7 +1221,7 @@ impl GlimmerEngine {
                     } else {
                         1
                     },
-                    split_k_cnt: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { 4 } else { 1 },
+                    split_k_cnt: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { 3 } else { 1 },
                     split_k_stride: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { (16 * HIDDEN_SIZE) as u32 } else { 0 },
                     _pad: 0,
                 },
@@ -1441,7 +1441,7 @@ impl GlimmerEngine {
         if use_pf_gemm {
             self.push_k(
                 GlKernelId::Nvfp4GemmPf,
-                [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(128), 1],
+                [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(64), 1],
                 [256, 1, 1],
                 &PGlNvfp4Gemm {
                     out_f32: sb + scratch::DF_CTX,
@@ -1528,7 +1528,7 @@ impl GlimmerEngine {
             if use_pf_gemm {
                 self.push_k(
                     GlKernelId::Nvfp4GemmPf,
-                    [kv_out.div_ceil(128), max_b.div_ceil(128), 1],
+                    [kv_out.div_ceil(128), max_b.div_ceil(64), 1],
                     [256, 1, 1],
                     &PGlNvfp4Gemm {
                         out_f32: sb + scratch::DF_QKV,
@@ -1842,7 +1842,7 @@ impl GlimmerEngine {
             )?;
             self.push_k(
                 GlKernelId::Nvfp4W4a16GemmB16,
-                [(HIDDEN_SIZE as u32).div_ceil(64), 4, 1],
+                [(HIDDEN_SIZE as u32).div_ceil(64), 3, 1],
                 [256, 1, 1],
                 &PGlNvfp4W4a16GemmB16 {
                     out_f32: sb + scratch::DELTA,
@@ -1877,7 +1877,7 @@ impl GlimmerEngine {
                     block_size: DF_BLOCK_SIZE as u32,
                     eps: RMS_NORM_EPS,
                     write_h_out: 1,
-                    split_k_cnt: 4,
+                    split_k_cnt: 3,
                     split_k_stride: (DF_BLOCK_SIZE * HIDDEN_SIZE) as u32,
                 },
                 true,
