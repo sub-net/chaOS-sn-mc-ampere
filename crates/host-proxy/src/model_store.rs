@@ -30,6 +30,21 @@ use inference::qwen4::format::{
 };
 use crate::vision::{PreprocessedImage, VisionBackend};
 
+/// Decoded reply from `STEP_MODE_SET_CLK_OFFSETS` (VBIOS bounds + applied offsets + optional GPCCLK ceiling).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClockApplyResp {
+    pub status: u32,
+    pub mask: u32,
+    pub gpc_applied_khz: i32,
+    pub mclk_applied_khz: i32,
+    pub gpc_min_khz: i32,
+    pub gpc_max_khz: i32,
+    pub mclk_min_khz: i32,
+    pub mclk_max_khz: i32,
+    pub gpc_max_applied_khz: u32,
+    pub gpc_max_status: u32,
+}
+
 /// Advance rolling 2-token PLE n-gram context `(prev2, prev1)` across one token.
 #[inline]
 pub fn advance_ple(prev1: u32, cur: u32, eos_id: u32) -> (u32, u32) {
@@ -941,6 +956,39 @@ impl ShmClient {
         self.active_slots_cap
     }
 
+    /// Result of a live `STEP_MODE_SET_CLK_OFFSETS` probe/apply RPC.
+    pub fn set_clock_offsets(
+        &self,
+        gpc_mhz: i32,
+        mem_eff_mhz: i32,
+        probe_only: bool,
+        gpc_max_wire: u32,
+    ) -> Result<ClockApplyResp, String> {
+        let mut p = PayloadWriter::new();
+        p.u32(gpc_mhz as u32)
+            .u32(STEP_MODE_SET_CLK_OFFSETS)
+            .i32(mem_eff_mhz)
+            .u32(u32::from(probe_only))
+            .u32(gpc_max_wire);
+        let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10))?;
+        let rp = ReplySlice(resp.payload_slice());
+        if rp.len() < 32 {
+            return Err(format!("truncated clock offset reply ({} B)", rp.len()));
+        }
+        Ok(ClockApplyResp {
+            status: rp.u32_at(0),
+            mask: rp.u32_at(4),
+            gpc_applied_khz: rp.u32_at(8) as i32,
+            mclk_applied_khz: rp.u32_at(12) as i32,
+            gpc_min_khz: rp.u32_at(16) as i32,
+            gpc_max_khz: rp.u32_at(20) as i32,
+            mclk_min_khz: rp.u32_at(24) as i32,
+            mclk_max_khz: rp.u32_at(28) as i32,
+            gpc_max_applied_khz: if rp.len() >= 40 { rp.u32_at(32) } else { 0 },
+            gpc_max_status: if rp.len() >= 40 { rp.u32_at(36) } else { 0 },
+        })
+    }
+
     /// Probe VBIOS VF clock bounds (`0x2080_9029`) and optionally apply opt-in
     /// `CHAOS_GPCCLK_OFFSET_MHZ` / `CHAOS_MCLK_OFFSET_MHZ` (effective MHz, clamped to VBIOS)
     /// and `CHAOS_GPCCLK_MAX_MHZ` (`0x2080_E0AF` live GPCCLK boost ceiling / undervolt cap).
@@ -953,41 +1001,32 @@ impl ShmClient {
         let gpc_mhz: i32 = gpc_env.and_then(|v| v.parse().ok()).unwrap_or(0);
         let mem_eff_mhz: i32 = mem_env.and_then(|v| v.parse().ok()).unwrap_or(0);
         let gpc_max_wire: u32 = match max_env.and_then(|v| v.parse::<u32>().ok()) {
-            None => 0,            // unset: leave boost ceiling untouched
-            Some(0) => u32::MAX,  // explicit "0": clear ceiling via 0x2080_E0AF + 0x2080_206F
+            None => 0,           // unset: leave boost ceiling untouched
+            Some(0) => u32::MAX, // explicit "0": clear ceiling via 0x2080_E0AF + 0x2080_206F
             Some(v) => v,
         };
-        let mut p = PayloadWriter::new();
-        p.u32(gpc_mhz as u32)
-            .u32(STEP_MODE_SET_CLK_OFFSETS)
-            .i32(mem_eff_mhz)
-            .u32(u32::from(probe_only))
-            .u32(gpc_max_wire);
-        match self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10)) {
-            Ok(resp) => {
-                let rp = ReplySlice(resp.payload_slice());
-                if rp.len() >= 32 {
-                    let st = rp.u32_at(0);
-                    let mask = rp.u32_at(4);
-                    let gpc_khz = rp.u32_at(8) as i32;
-                    let mclk_khz = rp.u32_at(12) as i32;
-                    let gpc_min = rp.u32_at(16) as i32;
-                    let gpc_max = rp.u32_at(20) as i32;
-                    let mclk_min = rp.u32_at(24) as i32;
-                    let mclk_max = rp.u32_at(28) as i32;
+        match self.set_clock_offsets(gpc_mhz, mem_eff_mhz, probe_only, gpc_max_wire) {
+            Ok(r) => {
+                eprintln!(
+                    "[clk]  probe={} req=(gpc={}MHz, mclk_eff={}MHz) applied=({}kHz, {}kHz) vbios_gpc=[{},{}]kHz vbios_mclk=[{},{}]kHz mask={:#x} status={:#x}",
+                    probe_only,
+                    gpc_mhz,
+                    mem_eff_mhz,
+                    r.gpc_applied_khz,
+                    r.mclk_applied_khz,
+                    r.gpc_min_khz,
+                    r.gpc_max_khz,
+                    r.mclk_min_khz,
+                    r.mclk_max_khz,
+                    r.mask,
+                    r.status
+                );
+                if gpc_max_wire != 0 {
+                    let req_mhz = if gpc_max_wire == u32::MAX { 0 } else { gpc_max_wire };
                     eprintln!(
-                        "[clk]  probe={} req=(gpc={}MHz, mclk_eff={}MHz) applied=({}kHz, {}kHz) vbios_gpc=[{},{}]kHz vbios_mclk=[{},{}]kHz mask={:#x} status={:#x}",
-                        probe_only, gpc_mhz, mem_eff_mhz, gpc_khz, mclk_khz, gpc_min, gpc_max, mclk_min, mclk_max, mask, st
+                        "[clk]  gpc_max req={}MHz applied={}kHz status={:#x}",
+                        req_mhz, r.gpc_max_applied_khz, r.gpc_max_status
                     );
-                    if gpc_max_wire != 0 && rp.len() >= 40 {
-                        let applied_max_khz = rp.u32_at(32);
-                        let max_st = rp.u32_at(36);
-                        let req_mhz = if gpc_max_wire == u32::MAX { 0 } else { gpc_max_wire };
-                        eprintln!(
-                            "[clk]  gpc_max req={}MHz applied={}kHz status={:#x}",
-                            req_mhz, applied_max_khz, max_st
-                        );
-                    }
                 }
             }
             Err(e) => {
@@ -1099,15 +1138,30 @@ impl ShmClient {
         vision_safetensors: Option<&Path>,
     ) -> Result<u32, String> {
         let t0 = Instant::now();
-        if let Ok(_) = self.query_cache_info()
-            && let Some(guest_eng) = self.guest_engine
-            && guest_eng != model.engine_kind()
-        {
-            return Err(format!(
-                "engine mismatch: guest booted {} kernels, but --model-bin is {}",
-                guest_eng.as_str(),
-                model.engine_kind().as_str()
-            ));
+        if let Ok((cache_slots, eff_max_seq, kv_tok_bytes)) = self.query_cache_info() {
+            if let Some(guest_eng) = self.guest_engine
+                && guest_eng != model.engine_kind()
+            {
+                return Err(format!(
+                    "engine mismatch: guest booted {} kernels, but --model-bin is {}",
+                    guest_eng.as_str(),
+                    model.engine_kind().as_str()
+                ));
+            }
+            if eff_max_seq > 0 && self.active_slots_cap > 0 {
+                let _ = self.reset_session(0.0, 1, loop_depth);
+                self.apply_env_clock_offsets();
+                eprintln!(
+                    "[load] REATTACHED ({}) in {:.2}s (model already resident in VRAM, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
+                    model.engine_kind().as_str(),
+                    t0.elapsed().as_secs_f64(),
+                    cache_slots,
+                    eff_max_seq,
+                    kv_tok_bytes,
+                    self.pf_cap,
+                );
+                return Ok(0);
+            }
         }
         let bytes = model.as_bytes();
         let hdr_len = model.header_len();

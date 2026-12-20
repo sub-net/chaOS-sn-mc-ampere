@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use inference::ipc::MAX_BATCH_SLOTS;
 
-use crate::model_store::{MappedModel, ShmClient, VisionPayload, VisionSpan, advance_ple};
+use crate::model_store::{ClockApplyResp, MappedModel, ShmClient, VisionPayload, VisionSpan, advance_ple};
 use crate::server::ProxyMetrics;
 use crate::suffix_drafter::{DraftSource, SuffixDrafter};
 use crate::vision::PreprocessedImage;
@@ -39,6 +39,19 @@ pub enum JobEvent {
         finish_reason: &'static str,
     },
     Error(String),
+}
+
+pub struct ClockJob {
+    pub gpc_mhz: i32,
+    pub mem_eff_mhz: i32,
+    pub probe_only: bool,
+    pub gpc_max_wire: u32,
+    pub reply_tx: mpsc::Sender<Result<ClockApplyResp, String>>,
+}
+
+pub enum SchedulerMsg {
+    Chat(ChatJob),
+    Clocks(ClockJob),
 }
 
 pub struct ChatJob {
@@ -590,7 +603,26 @@ impl Scheduler {
         }
     }
 
-    fn run(mut self, job_rx: mpsc::Receiver<ChatJob>) {
+    fn handle_msg(&mut self, msg: SchedulerMsg) {
+        match msg {
+            SchedulerMsg::Chat(j) => {
+                if !j.cancelled.load(Ordering::Relaxed) {
+                    self.waiting.push_back(j);
+                }
+            }
+            SchedulerMsg::Clocks(cj) => {
+                let res = self.client.set_clock_offsets(
+                    cj.gpc_mhz,
+                    cj.mem_eff_mhz,
+                    cj.probe_only,
+                    cj.gpc_max_wire,
+                );
+                let _ = cj.reply_tx.send(res);
+            }
+        }
+    }
+
+    fn run(mut self, job_rx: mpsc::Receiver<SchedulerMsg>) {
         loop {
             // Drop any cancelled active jobs before scheduling the next GPU step.
             self.active.retain(|aj| {
@@ -606,7 +638,7 @@ impl Scheduler {
             if self.active.is_empty() && self.waiting.is_empty() {
                 if self.client.host_cache_enabled() {
                     match job_rx.recv_timeout(Duration::from_secs(2)) {
-                        Ok(j) => self.waiting.push_back(j),
+                        Ok(m) => self.handle_msg(m),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if self.client.maybe_park_one_idle_prefix() {
                                 self.sync_host_cache_metrics();
@@ -617,15 +649,13 @@ impl Scheduler {
                     }
                 } else {
                     match job_rx.recv() {
-                        Ok(j) => self.waiting.push_back(j),
+                        Ok(m) => self.handle_msg(m),
                         Err(_) => break,
                     }
                 }
             }
-            while let Ok(j) = job_rx.try_recv() {
-                if !j.cancelled.load(Ordering::Relaxed) {
-                    self.waiting.push_back(j);
-                }
+            while let Ok(m) = job_rx.try_recv() {
+                self.handle_msg(m);
             }
 
             self.admit_waiting();
@@ -1640,8 +1670,8 @@ pub fn spawn_gpu_scheduler(
     client: ShmClient,
     digit0: Option<u32>,
     metrics: Arc<ProxyMetrics>,
-) -> mpsc::Sender<ChatJob> {
-    let (job_tx, job_rx) = mpsc::channel::<ChatJob>();
+) -> mpsc::Sender<SchedulerMsg> {
+    let (job_tx, job_rx) = mpsc::channel::<SchedulerMsg>();
     let scheduler = Scheduler::new(model, client, digit0, metrics);
     std::thread::spawn(move || scheduler.run(job_rx));
     job_tx

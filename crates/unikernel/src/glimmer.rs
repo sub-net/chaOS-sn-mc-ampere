@@ -3568,6 +3568,9 @@ impl GlimmerEngine {
     // -----------------------------------------------------------------------
 
     pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
+        if self.recorded_qmds == 0 {
+            return (0, 0, GLOBAL_TOK_KV_BYTES as u32, 0, 0, GL_MAX_BATCH as u32, 0);
+        }
         (
             self.num_prefix_slots as u32,
             self.max_seq_len,

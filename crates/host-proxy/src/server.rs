@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::MappedShm;
 use crate::model_store::MappedModel;
 use crate::openai::handle_chat_completions;
-use crate::scheduler::ChatJob;
+use crate::scheduler::{ClockJob, SchedulerMsg};
 pub use crate::scheduler::spawn_gpu_scheduler;
 use crate::tokenizer::Tokenizer;
 use crate::vision::VisionBackend;
@@ -83,7 +83,7 @@ pub struct ServerState {
     pub vision_backend: Option<VisionBackend>,
     pub vision_max_pixels: usize,
     pub tokenizer: Tokenizer,
-    pub job_tx: mpsc::Sender<ChatJob>,
+    pub job_tx: mpsc::Sender<SchedulerMsg>,
     pub shm: Arc<MappedShm>,
     pub metrics: Arc<ProxyMetrics>,
 }
@@ -355,7 +355,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 &json!({
                     "status": "ok",
                     "model": state.model_name,
-                    "backend": "chaOS-Ring0-GB202",
+                    "backend": "chaOS-Ring0-GA102",
                     "vram_mib": state.vram_mib,
                     "vram_used_mib": t.vram_used_mib,
                     "gpu_temp_c": temp_c,
@@ -372,7 +372,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "batch_slots": state.batch_slots,
                     "max_seq_len": state.max_seq_len,
                     "vision": state.vision_enabled,
-                    "vision_backend": if state.vision_enabled { "chaOS-Ring0-GB202-ViT" } else { "none" },
+                    "vision_backend": if state.vision_enabled { "chaOS-Ring0-GA102-ViT" } else { "none" },
                 }),
             );
         }
@@ -411,6 +411,64 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "data": models,
                 }),
             );
+        }
+        ("GET", "/v1/admin/clocks") | ("POST", "/v1/admin/clocks") => {
+            let (gpc_mhz, mem_eff_mhz, probe_only, gpc_max_wire) = if method == "GET" {
+                (0i32, 0i32, true, 0u32)
+            } else {
+                let v: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_error(&mut stream, "400 Bad Request", &format!("invalid JSON: {e}"));
+                        return;
+                    }
+                };
+                let gpc = v.get("gpc_offset_mhz").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let mem = v.get("mclk_offset_mhz").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let probe = v.get("probe_only").and_then(Value::as_bool).unwrap_or(false);
+                let max_wire = match v.get("gpc_max_mhz").and_then(Value::as_u64) {
+                    None => 0u32,
+                    Some(0) => u32::MAX,
+                    Some(m) => m.min(u32::MAX as u64 - 1) as u32,
+                };
+                (gpc, mem, probe, max_wire)
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if state
+                .job_tx
+                .send(SchedulerMsg::Clocks(ClockJob {
+                    gpc_mhz,
+                    mem_eff_mhz,
+                    probe_only,
+                    gpc_max_wire,
+                    reply_tx,
+                }))
+                .is_err()
+            {
+                write_error(&mut stream, "503 Service Unavailable", "GPU scheduler unavailable");
+                return;
+            }
+            match reply_rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(Ok(r)) => {
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "status": r.status,
+                            "mask": r.mask,
+                            "probe_only": probe_only,
+                            "gpc_applied_khz": r.gpc_applied_khz,
+                            "mclk_applied_khz": r.mclk_applied_khz,
+                            "vbios_gpc_khz": [r.gpc_min_khz, r.gpc_max_khz],
+                            "vbios_mclk_khz": [r.mclk_min_khz, r.mclk_max_khz],
+                            "gpc_max_applied_khz": r.gpc_max_applied_khz,
+                            "gpc_max_status": r.gpc_max_status,
+                        }),
+                    );
+                }
+                Ok(Err(e)) => write_error(&mut stream, "502 Bad Gateway", &e),
+                Err(_) => write_error(&mut stream, "504 Gateway Timeout", "clock RPC timed out"),
+            }
         }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, state, &body);
