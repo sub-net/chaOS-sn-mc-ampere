@@ -866,6 +866,7 @@ pub struct ShmClient {
     aux_slot_max_seq: usize,
     pf_cap: usize,
     guest_engine: Option<EngineKind>,
+    guest_model_loaded: bool,
 }
 
 // SAFETY: Synchronized externally (owned by the GPU scheduler thread in `serve`).
@@ -919,6 +920,7 @@ impl ShmClient {
             aux_slot_max_seq: 32_768,
             pf_cap: 0,
             guest_engine: None,
+            guest_model_loaded: false,
         })
     }
 
@@ -1051,6 +1053,9 @@ impl ShmClient {
         let pf_cap = rp.u32_or(20, 0) as usize;
         let aux_max_seq = rp.u32_or(24, max_seq.min(32_768)) as usize;
         self.guest_engine = EngineKind::from_u32(rp.u32_or(28, 0));
+        // Raw unclamped guest values: `cache_info()` returns `(0, 0, ..., 0)` before
+        // `ModelFinalize` finishes, so only treat the model as resident when both are non-zero.
+        self.guest_model_loaded = max_seq > 0 && active_slots > 0;
         self.prefix_slots = vec![None; slots];
         self.prefix_clock = 0;
         self.host_prefix_cache.clear();
@@ -1148,7 +1153,7 @@ impl ShmClient {
                     model.engine_kind().as_str()
                 ));
             }
-            if eff_max_seq > 0 && self.active_slots_cap > 0 {
+            if self.guest_model_loaded {
                 let _ = self.reset_session(0.0, 1, loop_depth);
                 self.apply_env_clock_offsets();
                 eprintln!(
