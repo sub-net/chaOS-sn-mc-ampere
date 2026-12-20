@@ -25,8 +25,8 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 50;
+pub const KERNEL_VERSION: u32 = 4;
+pub const NUM_KERNELS: usize = 51;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -99,12 +99,15 @@ pub const GL_Q2_DATA_BYTES: u64 = (GL_Q2_TILES * GL_Q2_NW4 * 32 * 16) as u64; //
 pub const GL_Q2_SCALE_BYTES: u64 = (GL_Q2_TILES * GL_Q2_NW4 * 32 * 4) as u64; //  84,051,968 B
 pub const GL_Q2_CAND_PER_CTA: u32 = 2;
 
-/// Per-token BF16 KV row bytes for one layer (`K[256] + V[256]` BF16 = `1,024 B`).
+/// Per-token BF16 KV row bytes for one SWA-2048 layer (`K[256] + V[256]` BF16 = `1,024 B`).
 pub const KV_ROW_BYTES: usize = 2 * KV_DIM * 2; // 1,024 B
+/// Per-token MpFA QK4V8 + BitDecoding-FP4 WHT-16 KV row bytes for one Global-NoPE layer:
+/// 2 KV heads x (64 B K-NVFP4 + 8 B K-UE4M3 + 8 B pad + 128 B V-FP8 + 16 B V-FP32) = 448 B (2.29x smaller!).
+pub const GLOBAL_KV_ROW_BYTES: usize = 448;
 /// Per-slot SWA-2048 KV bytes across all 39 SWA layers (`39 * 2048 * 1024 = 81,788,928 B = 78.0 MiB`).
 pub const SWA_SLOT_KV_BYTES: u64 = (NUM_SWA_LAYERS * SWA_WINDOW * KV_ROW_BYTES) as u64;
-/// Per-token global KV bytes across all 13 global layers (`13 * 1024 = 13,312 B = 13.0 KiB/tok`).
-pub const GLOBAL_TOK_KV_BYTES: u64 = (NUM_GLOBAL_LAYERS * KV_ROW_BYTES) as u64;
+/// Per-token global QK4V8 KV bytes across all 13 global layers (`13 * 448 = 5,824 B/tok`).
+pub const GLOBAL_TOK_KV_BYTES: u64 = (NUM_GLOBAL_LAYERS * GLOBAL_KV_ROW_BYTES) as u64;
 /// Per-slot DFlash-2 FP8 E4M3FN KV ring bytes across all 5 layers:
 /// `5 * 2048 * (K[1024] + V[1024] + 2*8*f32 scales -> 2112 B/row) = 21,626,880 B (~20.6 MiB)`.
 pub const DF_KV_ROW_BYTES: usize = 2 * DF_KV_DIM + 2 * DF_KV_HEADS * 4; // 2,048 + 64 = 2,112 B
@@ -339,6 +342,7 @@ pub enum GlKernelId {
     VisW4a16Gemm = 47,
     VisPostOps = 48,
     MbVerGqa = 49,
+    GqaVerSplitk = 50,
 }
 
 impl GlKernelId {
@@ -740,6 +744,22 @@ pub struct PGlGqaReduceGate {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct PGlGqaVerSplitk {
+    pub partial_out: u64,
+    pub q_rot: u64,
+    pub kv_cache_layer: u64,
+    pub pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub active_slot_ptr: u64,
+    pub slot_kv_stride: u64,
+    pub num_splits: u32,
+    pub is_swa: u32,
+    pub swa_window: u32,
+    pub attn_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PGlGqaPrefill {
     pub attn_out: u64,
     pub q_rot: u64,
@@ -995,6 +1015,10 @@ pub struct PGlDfSelectWalk {
     pub scores_in: u64,
     pub cand_ids: u64,
     pub anchor_ptr: u64,
+    pub inv_temp_ptr: u64, // Zero Entropy Spec (arXiv:2612.25280): 0 = greedy, else target inv_temp
+    pub seed_ptr: u64,     // Zero Entropy Spec: exact target RNG seed
+    pub out_mult: f32,
+    pub softcap: f32,
     pub num_slots: u32,
     pub _pad: u32,
 }
@@ -1285,6 +1309,9 @@ mod tests {
         assert!(size_of::<PGlVisPostOps>() <= 128);
         assert!(size_of::<PGlDfQkRopeRing>() <= 128);
         assert!(size_of::<PGlDfWindowGqa>() <= 128);
+        assert!(size_of::<PGlDfSelectWalk>() <= 128);
         assert!(size_of::<PGlMbVerGqa>() <= 128);
+        assert!(size_of::<PGlGqaReduceGate>() <= 128);
+        assert!(size_of::<PGlGqaVerSplitk>() <= 128);
     }
 }

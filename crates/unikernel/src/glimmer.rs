@@ -22,20 +22,20 @@ use chaos::pci::MmioRegion;
 use inference::glimmer::{
     DF_BLOCK_SIZE, DF_CONV_GROUPS, DF_KV_DIM, DF_NUM_DRAFTS, DF_NUM_LAYERS, DF_Q_DIM, DF_Q_HEADS,
     DF_QKV_DIM, DF_RING_SLOT_BYTES, DF_SEL_RANK, DF_SWA_WINDOW, GATE_UP_DIM, GL_MAX_ACTIVE_SLOTS,
-    GL_MAX_BATCH, GL_Q2_DATA_BYTES, GL_Q2_SCALE_BYTES, GL_Q2_TILES, GLOBAL_TOK_KV_BYTES,
-    GlKernelId, GlimmerHeader, HEAD_DIM, HIDDEN_SIZE, INTERMEDIATE_SIZE, KERNEL_VERSION, KV_HEADS,
-    KV_ROW_BYTES, KernelMeta, LAYER_KIND_GLOBAL, LAYER_KIND_SWA, LM_HEAD_GRID, LOGIT_SOFTCAP,
-    NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS, OUTPUT_MULTIPLIER, PGlBf16ToF32Norm,
-    PGlDfCheckAccept, PGlDfConv2Apply, PGlDfConv2PostAddNorm, PGlDfConv2ProjPre, PGlDfHiddenProjBf16,
-    PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing, PGlDfSelectWalk, PGlDfTop16Stage1,
-    PGlDfTop16Stage2, PGlDfWindowGqa, PGlEmbedLookupNvfp4, PGlGqaDecodeSplitk, PGlGqaPrefill,
-    PGlGqaReduceGate, PGlKvCopy, PGlLmHeadRescoreNvfp4, PGlLmHeadSample1, PGlLmHeadSample2,
-    PGlLmHeadScreen1Q2, PGlMbGqaDecode, PGlMbLmHeadSample1, PGlMbQkNormRopeCache, PGlMbVerGqa,
-    PGlNvfp4Gemm,
-    PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPostNormAddPreNorm, PGlQ2QuantX, PGlQkNormRopeCache,
-    PGlQuantNvfp4, PGlQuantNvfp4ToQ2, PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy, PGlVisBf16Gemm,
-    PGlVisInitMeta, PGlVisLayerNormQuant, PGlVisMha, PGlVisMxfp8Gemm, PGlVisPosLnPrePerm,
-    PGlVisPostOps, PGlVisQuantMxfp8, PGlVisRope2d, PGlVisW4a16Gemm, POST_NORM_EPS, Q_DIM, Q_HEADS,
+    GL_MAX_BATCH, GL_Q2_DATA_BYTES, GL_Q2_SCALE_BYTES, GL_Q2_TILES, GLOBAL_KV_ROW_BYTES,
+    GLOBAL_TOK_KV_BYTES, GlKernelId, GlimmerHeader, HEAD_DIM, HIDDEN_SIZE, INTERMEDIATE_SIZE,
+    KERNEL_VERSION, KV_HEADS, KV_ROW_BYTES, KernelMeta, LAYER_KIND_GLOBAL, LAYER_KIND_SWA,
+    LM_HEAD_GRID, LOGIT_SOFTCAP, NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS, OUTPUT_MULTIPLIER,
+    PGlBf16ToF32Norm, PGlDfCheckAccept, PGlDfConv2Apply, PGlDfConv2PostAddNorm, PGlDfConv2ProjPre,
+    PGlDfHiddenProjBf16, PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing, PGlDfSelectWalk,
+    PGlDfTop16Stage1, PGlDfTop16Stage2, PGlDfWindowGqa, PGlEmbedLookupNvfp4, PGlGqaDecodeSplitk,
+    PGlGqaPrefill, PGlGqaReduceGate, PGlGqaVerSplitk, PGlKvCopy, PGlLmHeadRescoreNvfp4,
+    PGlLmHeadSample1, PGlLmHeadSample2, PGlLmHeadScreen1Q2, PGlMbGqaDecode, PGlMbLmHeadSample1,
+    PGlMbQkNormRopeCache, PGlMbVerGqa, PGlNvfp4Gemm, PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16,
+    PGlPostNormAddPreNorm, PGlQ2QuantX, PGlQkNormRopeCache, PGlQuantNvfp4, PGlQuantNvfp4ToQ2,
+    PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy, PGlVisBf16Gemm, PGlVisInitMeta,
+    PGlVisLayerNormQuant, PGlVisMha, PGlVisMxfp8Gemm, PGlVisPosLnPrePerm, PGlVisPostOps,
+    PGlVisQuantMxfp8, PGlVisRope2d, PGlVisW4a16Gemm, POST_NORM_EPS, Q_DIM, Q_HEADS,
     QK_ATTN_SCALE, QKVG_DIM, RMS_NORM_EPS, ROPE_THETA, SWA_SLOT_KV_BYTES, SWA_WINDOW, VOCAB_SIZE,
     gl_vis, pack_gl_rescore_flags, parse_kernel_bundle, scratch,
 };
@@ -79,6 +79,7 @@ struct GlPrefixSlot {
     df_ring_va: u64,
     saved_pos: u32,
     valid: bool,
+    has_df_ring: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -367,19 +368,20 @@ impl GlimmerEngine {
             self.rt.alloc_vram_mapped_deferred(bar0, hdr.vram_total_bytes, 2 * 1024 * 1024)?;
         self.weights_va = weights_va;
 
-        self.global_layer_bytes = (max_seq as u64) * (KV_ROW_BYTES as u64);
+        // MpFA QK4V8 + BitDecoding-FP4 WHT-16 Global-NoPE KV: 448 B/row (2.29x smaller than BF16).
+        self.global_layer_bytes = (max_seq as u64) * (GLOBAL_KV_ROW_BYTES as u64);
         self.global_slot_bytes = (NUM_GLOBAL_LAYERS as u64) * self.global_layer_bytes;
         let per_slot_kv_bytes = SWA_SLOT_KV_BYTES + self.global_slot_bytes;
 
-        // Allocate DFlash-2 rings for active slots (1-2 on 24G RTX 3090, 4 on 32G, 8 on 96G)
+        // Allocate DFlash-2 rings for active slots (2-4 on 24G RTX 3090 with QK4V8, 4 on 32G, 8 on 96G)
         let target_active = if free_before >= 48 * (1u64 << 30) {
             8usize
         } else if free_before >= 25 * (1u64 << 30) {
             4usize
         } else if want_vision {
-            1usize
-        } else {
             2usize
+        } else {
+            4usize
         };
         if self.df_enabled {
             let (_df_pa, df_va) = self.rt.alloc_vram_mapped_deferred(
@@ -467,6 +469,7 @@ impl GlimmerEngine {
                 df_ring_va: df_p,
                 saved_pos: 0,
                 valid: false,
+                has_df_ring: false,
             };
         }
 
@@ -674,27 +677,23 @@ impl GlimmerEngine {
                         true,
                     )?;
                     if l.layer_kind == LAYER_KIND_GLOBAL {
-                        // GA102: BF16 TC GQA-16 reads Global KV ONCE across all 16 Q heads (5.7x faster at 32K ctx!)
+                        // GA102: Q_TILE=8 Shared-KV Split-K reads MpFA QK4V8 Global KV ONCE across all 16 Q heads!
                         self.push_k(
-                            GlKernelId::GqaPrefill,
-                            [KV_HEADS as u32, max_b, splits],
+                            GlKernelId::GqaVerSplitk,
+                            [KV_HEADS as u32, max_b.div_ceil(8), splits],
                             [256, 1, 1],
-                            &PGlGqaPrefill {
-                                attn_out: sb + scratch::SPLITK_PARTIAL,
+                            &PGlGqaVerSplitk {
+                                partial_out: sb + scratch::SPLITK_PARTIAL,
                                 q_rot: sb + scratch::Q_ROT,
                                 kv_cache_layer: kv_va,
-                                qkvg_in: sb + scratch::QKVG_OUT,
                                 pos_ptr,
                                 batch_ptr,
                                 active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
                                 slot_kv_stride,
-                                out_data: 0,
-                                out_scales: 0,
-                                out_s2: 0,
+                                num_splits: splits,
                                 is_swa,
                                 swa_window: SWA_WINDOW as u32,
                                 attn_scale: QK_ATTN_SCALE,
-                                _pad: 0,
                             },
                             true,
                         )?;
@@ -756,31 +755,26 @@ impl GlimmerEngine {
                         },
                         true,
                     )?;
-                    let fuse_o_nvfp4 = false;
-                    let fuse_o_f16 = matches!(kind, BodyKind::Verify16 | BodyKind::Prefill);
-                    let split_kv_global = kind == BodyKind::Verify16 && l.layer_kind == LAYER_KIND_GLOBAL;
-                    if split_kv_global {
-                        // GA102: Split-KV=4 on Global NoPE layers fills all 82 SMs (128 CTAs vs 32 -> 1.95x faster at 32K ctx!)
+                    if matches!(kind, BodyKind::Verify16) {
+                        // Q_TILE=8 Shared-KV FlashDecoding Split-K for ALL 52 Verify16 layers:
+                        // SWA: 16 splits (64 CTAs), Global-NoPE QK4V8: 32 splits (128 CTAs) -> 8x less KV DRAM traffic!
+                        let ver_splits: u32 = if is_swa != 0 { 16 } else { 32 };
                         self.push_k(
-                            GlKernelId::GqaPrefill,
-                            [KV_HEADS as u32, max_b, 4],
+                            GlKernelId::GqaVerSplitk,
+                            [KV_HEADS as u32, max_b.div_ceil(8), ver_splits],
                             [256, 1, 1],
-                            &PGlGqaPrefill {
-                                attn_out: sb + scratch::SPLITK_PARTIAL,
+                            &PGlGqaVerSplitk {
+                                partial_out: sb + scratch::SPLITK_PARTIAL,
                                 q_rot: sb + scratch::Q_ROT,
                                 kv_cache_layer: kv_va,
-                                qkvg_in: sb + scratch::QKVG_OUT,
                                 pos_ptr,
                                 batch_ptr,
                                 active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
                                 slot_kv_stride,
-                                out_data: 0,
-                                out_scales: 0,
-                                out_s2: 0,
+                                num_splits: ver_splits,
                                 is_swa,
                                 swa_window: SWA_WINDOW as u32,
                                 attn_scale: QK_ATTN_SCALE,
-                                _pad: 0,
                             },
                             true,
                         )?;
@@ -793,15 +787,16 @@ impl GlimmerEngine {
                                 partial_in: sb + scratch::SPLITK_PARTIAL,
                                 qkvg_in: sb + scratch::QKVG_OUT,
                                 batch_ptr,
-                                num_splits: 4,
+                                num_splits: ver_splits,
                                 _pad: 1, // emit pre-scaled FP16 directly into ACT_NVFP4_DATA for w_o!
                             },
                             true,
                         )?;
                     } else {
+                        // Prefill: Q_TILE=8 Shared-KV FlashAttention-2 (8x less KV reads + fused F16 epilogue!)
                         self.push_k(
                             GlKernelId::GqaPrefill,
-                            [KV_HEADS as u32, max_b, 1],
+                            [KV_HEADS as u32, max_b.div_ceil(8), 1],
                             [256, 1, 1],
                             &PGlGqaPrefill {
                                 attn_out: sb + scratch::ATTN_OUT,
@@ -812,9 +807,9 @@ impl GlimmerEngine {
                                 batch_ptr,
                                 active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
                                 slot_kv_stride,
-                                out_data: if fuse_o_nvfp4 || fuse_o_f16 { sb + scratch::ACT_NVFP4_DATA } else { 0 },
-                                out_scales: if fuse_o_nvfp4 { sb + scratch::ACT_NVFP4_SC } else { 0 },
-                                out_s2: if fuse_o_nvfp4 { sb + scratch::ACT_NVFP4_S2 } else { 0 },
+                                out_data: sb + scratch::ACT_NVFP4_DATA,
+                                out_scales: 0,
+                                out_s2: 0,
                                 is_swa,
                                 swa_window: SWA_WINDOW as u32,
                                 attn_scale: QK_ATTN_SCALE,
@@ -1885,8 +1880,9 @@ impl GlimmerEngine {
                     wq: self.lm_head_q2_va,
                     sc: self.lm_head_q2_sc_va,
                     sample_cnt_ptr: 0,
-                    inv_temp_ptr: 0,
-                    seed_ptr: 0,
+                    inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                    seed_ptr: sb + scratch::SCALAR_SEED,
+                    // DFlash-2 norm.weight (rms=0.50) already folds target OUTPUT_MULTIPLIER (3.04*0.196=0.60).
                     out_mult: 1.0,
                     softcap: 0.0,
                     fixed_cnt: DF_NUM_DRAFTS as u32,
@@ -1911,8 +1907,8 @@ impl GlimmerEngine {
                     q2_bad: sb + scratch::Q2_X_BAD,
                     batch_ptr: 0,
                     sample_cnt_ptr: 0,
-                    inv_temp_ptr: 0,
-                    seed_ptr: 0,
+                    inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                    seed_ptr: sb + scratch::SCALAR_SEED,
                     w_s2: hdr.lm_head_s2,
                     out_mult: 1.0,
                     softcap: 0.0,
@@ -2000,6 +1996,10 @@ impl GlimmerEngine {
                 scores_in: sb + scratch::DF_PAIR_SCORES,
                 cand_ids: sb + scratch::DF_CAND_ID,
                 anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
+                inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                seed_ptr: sb + scratch::SCALAR_SEED,
+                out_mult: 1.0,
+                softcap: 0.0,
                 num_slots: DF_NUM_DRAFTS as u32,
                 _pad: 0,
             },
@@ -2218,11 +2218,13 @@ impl GlimmerEngine {
                     &PGlQkNormRopeCache { q_rot_out: sb + scratch::Q_ROT, kv_cache_layer: kv0, qkvg_in: sb + scratch::QKVG_OUT,
                         pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT, slot_kv_stride: s_kv,
                         is_swa: 1, swa_window: SWA_WINDOW as u32, rope_inv_step: ROPE_INV_STEP_500K, eps: RMS_NORM_EPS }, true)?;
-                self.push_k(GlKernelId::GqaPrefill, [KV_HEADS as u32, 16, 1], [256, 1, 1],
-                    &PGlGqaPrefill { attn_out: sb + scratch::ATTN_OUT, q_rot: sb + scratch::Q_ROT, kv_cache_layer: kv0,
-                        qkvg_in: sb + scratch::QKVG_OUT, pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
-                        slot_kv_stride: s_kv, out_data: sb + scratch::ACT_NVFP4_DATA, out_scales: sb + scratch::ACT_NVFP4_SC,
-                        out_s2: sb + scratch::ACT_NVFP4_S2, is_swa: 1, swa_window: SWA_WINDOW as u32, attn_scale: QK_ATTN_SCALE, _pad: 0 }, true)?;
+                self.push_k(GlKernelId::GqaVerSplitk, [KV_HEADS as u32, 2, 16], [256, 1, 1],
+                    &PGlGqaVerSplitk { partial_out: sb + scratch::SPLITK_PARTIAL, q_rot: sb + scratch::Q_ROT, kv_cache_layer: kv0,
+                        pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT, slot_kv_stride: s_kv,
+                        num_splits: 16, is_swa: 1, swa_window: SWA_WINDOW as u32, attn_scale: QK_ATTN_SCALE }, true)?;
+                self.push_k(GlKernelId::GqaReduceGate, [Q_HEADS as u32, 16, 1], [128, 1, 1],
+                    &PGlGqaReduceGate { attn_out: sb + scratch::ACT_NVFP4_DATA, partial_in: sb + scratch::SPLITK_PARTIAL,
+                        qkvg_in: sb + scratch::QKVG_OUT, batch_ptr: b16, num_splits: 16, _pad: 1 }, true)?;
                 self.end_pdl_slice(s)?
             };
             let p_swiglu = {
@@ -3572,7 +3574,7 @@ impl GlimmerEngine {
         let mut n_ops = 0usize;
         ops[n_ops] = (dst_swa, src_swa, SWA_SLOT_KV_BYTES);
         n_ops += 1;
-        let used_layer_bytes = ((pos as u64) * (KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
+        let used_layer_bytes = ((pos as u64) * (GLOBAL_KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
         if used_layer_bytes > 0 {
             for g in 0..NUM_GLOBAL_LAYERS {
                 let loff = (g as u64) * self.global_layer_bytes;
@@ -3580,7 +3582,8 @@ impl GlimmerEngine {
                 n_ops += 1;
             }
         }
-        if self.df_enabled && dst_df != 0 && self.active_slots[asid].df_synced {
+        let save_df = self.df_enabled && dst_df != 0 && self.active_slots[asid].df_synced;
+        if save_df {
             let src_df = self.df_ring_va + (asid as u64) * DF_RING_SLOT_BYTES;
             ops[n_ops] = (dst_df, src_df, DF_RING_SLOT_BYTES);
             n_ops += 1;
@@ -3588,6 +3591,7 @@ impl GlimmerEngine {
         self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         self.prefix_slots[ps].saved_pos = pos;
         self.prefix_slots[ps].valid = true;
+        self.prefix_slots[ps].has_df_ring = save_df;
         Ok((pos, chaos::time::now_ns().saturating_sub(t0)))
     }
 
@@ -3631,7 +3635,7 @@ impl GlimmerEngine {
         let mut n_ops = 0usize;
         ops[n_ops] = (dst_swa, src_swa, SWA_SLOT_KV_BYTES);
         n_ops += 1;
-        let used_layer_bytes = ((pos as u64) * (KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
+        let used_layer_bytes = ((pos as u64) * (GLOBAL_KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
         if used_layer_bytes > 0 {
             for g in 0..NUM_GLOBAL_LAYERS {
                 let loff = (g as u64) * self.global_layer_bytes;
@@ -3639,13 +3643,14 @@ impl GlimmerEngine {
                 n_ops += 1;
             }
         }
-        if self.df_enabled && src_df != 0 {
+        let restore_df = self.df_enabled && src_df != 0 && self.prefix_slots[ps].has_df_ring;
+        if restore_df {
             let dst_df = self.df_ring_va + (asid as u64) * DF_RING_SLOT_BYTES;
             ops[n_ops] = (dst_df, src_df, DF_RING_SLOT_BYTES);
             n_ops += 1;
         }
         self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
-        if self.df_enabled && asid == 0 && src_df != 0 {
+        if restore_df && asid == 0 {
             self.rt.upload_vram_dma(
                 bar0,
                 bar1,
@@ -3657,7 +3662,7 @@ impl GlimmerEngine {
             pos,
             inv_temp: if temp > 1e-6 { 1.0 / temp } else { 0.0 },
             rng_seed: if seed == 0 { 1 } else { seed },
-            df_synced: !self.df_enabled || src_df != 0,
+            df_synced: !self.df_enabled || restore_df,
         };
         Ok((pos, chaos::time::now_ns().saturating_sub(t0)))
     }
@@ -3670,44 +3675,159 @@ impl GlimmerEngine {
         let was = u32::from(self.prefix_slots[ps].valid);
         self.prefix_slots[ps].valid = false;
         self.prefix_slots[ps].saved_pos = 0;
+        self.prefix_slots[ps].has_df_ring = false;
         Ok(was)
     }
 
-    pub fn export_prefix_meta(&self, _slot_id: u32) -> Result<(u32, bool, u64), ExecError> {
-        Err(ExecError::MissingStaticInfo)
+    fn prefix_slot_regions(&self, slot: GlPrefixSlot) -> ([(u64, u64); 16], usize, u64) {
+        let mut regions = [(0u64, 0u64); 16];
+        let mut n = 0usize;
+        let mut total = 0u64;
+        regions[n] = (slot.swa_va, SWA_SLOT_KV_BYTES);
+        n += 1;
+        total += SWA_SLOT_KV_BYTES;
+        let used_layer_bytes = ((slot.saved_pos as u64) * (GLOBAL_KV_ROW_BYTES as u64))
+            .min(self.global_layer_bytes);
+        if used_layer_bytes > 0 {
+            for g in 0..NUM_GLOBAL_LAYERS {
+                let loff = (g as u64) * self.global_layer_bytes;
+                regions[n] = (slot.global_va + loff, used_layer_bytes);
+                n += 1;
+                total += used_layer_bytes;
+            }
+        }
+        if slot.has_df_ring && self.df_enabled && slot.df_ring_va != 0 {
+            regions[n] = (slot.df_ring_va, DF_RING_SLOT_BYTES);
+            n += 1;
+            total += DF_RING_SLOT_BYTES;
+        }
+        (regions, n, total)
+    }
+
+    pub fn export_prefix_meta(&self, slot_id: u32) -> Result<(u32, bool, u64), ExecError> {
+        let ps = slot_id as usize;
+        if self.header.is_none() || ps >= self.num_prefix_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let slot = self.prefix_slots[ps];
+        if !slot.valid || slot.saved_pos == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let (_, _, total_bytes) = self.prefix_slot_regions(slot);
+        Ok((slot.saved_pos, slot.has_df_ring, total_bytes))
     }
 
     pub fn export_prefix_chunk(
         &mut self,
-        _bar0: &MmioRegion,
-        _bar1: Option<&MmioRegion>,
-        _slot_id: u32,
-        _byte_offset: u64,
-        _dst_buf: &mut [u8],
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        byte_offset: u64,
+        dst_buf: &mut [u8],
     ) -> Result<(u32, u64), ExecError> {
-        Err(ExecError::MissingStaticInfo)
+        let ps = slot_id as usize;
+        let (_, _, total_bytes) = self.export_prefix_meta(slot_id)?;
+        let chunk_len = dst_buf.len() as u64;
+        if chunk_len == 0
+            || chunk_len > 8 * 1024 * 1024
+            || byte_offset.checked_add(chunk_len).is_none_or(|e| e > total_bytes)
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let slot = self.prefix_slots[ps];
+        let (regions, n_regions, _) = self.prefix_slot_regions(slot);
+        let byte_end = byte_offset + chunk_len;
+        let t0 = chaos::time::now_ns();
+        let mut cursor = 0u64;
+        for &(va, len) in &regions[..n_regions] {
+            if len == 0 {
+                continue;
+            }
+            let ov_s = cursor.max(byte_offset);
+            let ov_e = (cursor + len).min(byte_end);
+            if ov_s < ov_e {
+                let lo = (ov_s - byte_offset) as usize;
+                let hi = (ov_e - byte_offset) as usize;
+                self.rt
+                    .download_vram_dma(bar0, bar1, va + (ov_s - cursor), &mut dst_buf[lo..hi])?;
+            }
+            cursor += len;
+        }
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
+        Ok((dst_buf.len() as u32, dt_ns))
     }
 
     pub fn import_prefix_begin(
         &mut self,
-        _slot_id: u32,
-        _saved_pos: u32,
-        _use_t1: bool,
+        slot_id: u32,
+        saved_pos: u32,
+        use_t1: bool,
     ) -> Result<(u64, u32), ExecError> {
-        Err(ExecError::MissingStaticInfo)
+        let ps = slot_id as usize;
+        if self.header.is_none()
+            || ps >= self.num_prefix_slots
+            || saved_pos == 0
+            || saved_pos > self.max_seq_len
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let has_df_ring = use_t1 && self.df_enabled && self.prefix_slots[ps].df_ring_va != 0;
+        self.prefix_slots[ps].saved_pos = saved_pos;
+        self.prefix_slots[ps].has_df_ring = has_df_ring;
+        self.prefix_slots[ps].valid = false;
+        let (_, _, total_bytes) = self.prefix_slot_regions(self.prefix_slots[ps]);
+        Ok((total_bytes, 0))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn import_prefix_chunk(
         &mut self,
-        _bar0: &MmioRegion,
-        _bar1: Option<&MmioRegion>,
-        _slot_id: u32,
-        _byte_offset: u64,
-        _src_buf: &[u8],
-        _is_final: bool,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        byte_offset: u64,
+        src_buf: &[u8],
+        is_final: bool,
     ) -> Result<(u32, u64), ExecError> {
-        Err(ExecError::MissingStaticInfo)
+        let ps = slot_id as usize;
+        if self.header.is_none() || ps >= self.num_prefix_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let slot = self.prefix_slots[ps];
+        if slot.valid || slot.saved_pos == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let (regions, n_regions, total_bytes) = self.prefix_slot_regions(slot);
+        let chunk_len = src_buf.len() as u64;
+        if chunk_len == 0
+            || chunk_len > 8 * 1024 * 1024
+            || byte_offset.checked_add(chunk_len).is_none_or(|e| e > total_bytes)
+            || (is_final && byte_offset + chunk_len != total_bytes)
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let byte_end = byte_offset + chunk_len;
+        let t0 = chaos::time::now_ns();
+        let mut cursor = 0u64;
+        for &(va, len) in &regions[..n_regions] {
+            if len == 0 {
+                continue;
+            }
+            let ov_s = cursor.max(byte_offset);
+            let ov_e = (cursor + len).min(byte_end);
+            if ov_s < ov_e {
+                let lo = (ov_s - byte_offset) as usize;
+                let hi = (ov_e - byte_offset) as usize;
+                self.rt
+                    .upload_vram_dma(bar0, bar1, va + (ov_s - cursor), &src_buf[lo..hi])?;
+            }
+            cursor += len;
+        }
+        if is_final {
+            self.prefix_slots[ps].valid = true;
+        }
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
+        Ok((src_buf.len() as u32, dt_ns))
     }
 
     pub fn shutdown(self, bar0: &MmioRegion, session: &mut chaos::ga102::gsp::GspSession) {
