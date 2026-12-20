@@ -169,7 +169,8 @@ fn load_nvidia_firmware(ctx: &BootContext) -> Option<Ga102FirmwareBlobs> {
             bootloader: parse_bootloader_desc(bl_img, find_tar_entry(archive, "bootloader.desc")),
             booter_load,
             booter_unload: find_tar_entry(archive, "booter_unload.bin"),
-            external_bindata: find_tar_entry(archive, "ucodes.bin"),
+            external_bindata: find_tar_entry(archive, "ucodes.bin")
+                .or_else(|| find_tar_entry(archive, "ucodes_ga10x.bin")),
         });
     }
     let _ = ctx;
@@ -406,6 +407,12 @@ fn try_boot_gsp(
     };
 
     let abi = detect_gsp_abi(&elf);
+    let fw_ver_str = elf
+        .section(".fwversion")
+        .ok()
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .map(|s| s.trim_end_matches('\0').trim())
+        .unwrap_or("unknown");
     let fb_size_bytes = gpu::read_usable_vram_bytes(bar0).unwrap_or_else(|| infer_vram_bytes(gpu));
     let mut sys_info = GspSystemInfo::from_pci(
         gpu.bar0.addr,
@@ -427,12 +434,15 @@ fn try_boot_gsp(
         sys_info.pci_sub_id
     );
     kprintln!(
-        "[fw]   staged GA102 bootloader ({} B, code={:#x} data={:#x} manifest={:#x}) + booter_load ({} B)",
+        "[fw]   abi={:?} ver={} bootloader={} B (code={:#x} data={:#x} manifest={:#x}) booter_load={} B ucodes={} B",
+        abi,
+        fw_ver_str,
         blobs.bootloader.image.len(),
         blobs.bootloader.code_offset,
         blobs.bootloader.data_offset,
         blobs.bootloader.manifest_offset,
         blobs.booter_load.len(),
+        blobs.external_bindata.map_or(0, |b| b.len()),
     );
 
     let staged = StagedFirmware {
@@ -455,7 +465,7 @@ fn try_boot_gsp(
         &mut ctx.dma,
         &staged,
         &mut sink,
-        50_000_000,
+        600_000_000,
     ) {
         Ok(session) => {
             let vram = session.fb_size_bytes;
