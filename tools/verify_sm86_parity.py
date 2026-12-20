@@ -897,12 +897,26 @@ def main() -> int:
     attn_32k_sk4 = (time.perf_counter() - t0) * 1e6 / 20
     cu.free(da_kv32)
     print(f"  attn ctx=32768 Global B=16 (sk1/sk4): {attn_32k_sk1:6.1f} / {attn_32k_sk4:6.1f} us ({attn_32k_sk1/attn_32k_sk4:.2f}x faster!)")
+    # Measure real DFlash-2 bidirectional window GQA (ctx=2048, B=16)
+    ddf_q = cu.alloc(16 * 4096 * 4); ddf_k = cu.alloc(16 * 1024 * 4); ddf_v = cu.alloc(16 * 1024 * 4)
+    ddf_o = cu.alloc(16 * 4096 * 2); ddf_ring = cu.alloc(2048 * 2112); ddf_ctx = cu.alloc(4)
+    cu.htod(ddf_ctx, np.array([2048], dtype=np.uint32))
+    fn_dfw = cu.func("k_gl_df_window_gqa")
+    dfw_args = [ddf_o, ddf_q, ddf_k, ddf_v, ddf_ring, ddf_ctx, da_slot, ctypes.c_uint64(0), ctypes.c_uint32(16), ctypes.c_uint32(1)]
+    for _ in range(5): cu.launch(fn_dfw, (32, 1, 1), (256, 1, 1), dfw_args)
+    cu.sync()
+    t0 = time.perf_counter()
+    for _ in range(40): cu.launch(fn_dfw, (32, 1, 1), (256, 1, 1), dfw_args)
+    cu.sync()
+    df_attn_us = (time.perf_counter() - t0) * 1e6 / 40
+    print(f"  df_window_gqa ctx=2048 B=16 (5L DF2): {df_attn_us:6.1f} us")
+    for p in (ddf_q, ddf_k, ddf_v, ddf_o, ddf_ring, ddf_ctx): cu.free(p)
     for p in (da_qkvg, da_qrot, da_kv, da_part, da_out, da_pos, da_b1, da_b16, da_slot): cu.free(p)
 
     attn_b1_52l_us = 39.0 * attn_b1_swa + 13.0 * attn_b1_glb
     attn_b16_52l_us = 39.0 * attn_b16_swa + 13.0 * attn_b16_glb
     b1_52l_ms = (52.0 * (b1_layer_us + aux16_us * 0.25) + attn_b1_52l_us + q2_us) / 1000.0
-    b16_52l_ms = (52.0 * (b16_layer_us + aux16_us) + attn_b16_52l_us + 5.0 * (b16_layer_us + aux16_us + attn_b16_swa) + q2_us) / 1000.0
+    b16_52l_ms = (52.0 * (b16_layer_us + aux16_us) + attn_b16_52l_us + 5.0 * (b16_layer_us + aux16_us + df_attn_us) + q2_us) / 1000.0
     pf128_52l_ms = (52.0 * (pf128_layer_us + aux16_us * 4.0) + attn_b16_52l_us * 4.0) / 1000.0
     bw_scale_3090 = 936.0 / 760.0  # GDDR6X 3090 vs 3080
     sm_scale_3090 = 82.0 / 68.0    # GA102 SMs 3090 vs 3080
