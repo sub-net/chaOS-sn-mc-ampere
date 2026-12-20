@@ -1044,6 +1044,11 @@ fn ipc_poll_loop(
                                 } else {
                                     true
                                 };
+                                let gpc_max_req = if p.len() >= 20 {
+                                    u32::from_le_bytes(p[16..20].try_into().unwrap())
+                                } else {
+                                    0
+                                };
                                 let r = eng.runtime_mut().apply_clock_offsets(
                                     bar0,
                                     session,
@@ -1065,7 +1070,27 @@ fn ipc_poll_loop(
                                     r.patched_mask,
                                     r.status
                                 );
-                                let mut out = [0u8; 32];
+                                let (max_khz, max_st) = if gpc_max_req != 0 {
+                                    // `u32::MAX` = explicit reset to unlocked (`0`), else clamp to [210, 5000] MHz.
+                                    let target = if gpc_max_req == u32::MAX { 0 } else { gpc_max_req };
+                                    static mut LARGE_CLK_SCRATCH: [u8; chaos::ga102::runtime::LARGE_RM_CTRL_SCRATCH_BYTES] =
+                                        [0u8; chaos::ga102::runtime::LARGE_RM_CTRL_SCRATCH_BYTES];
+                                    let scratch = unsafe {
+                                        core::slice::from_raw_parts_mut(
+                                            core::ptr::addr_of_mut!(LARGE_CLK_SCRATCH).cast::<u8>(),
+                                            chaos::ga102::runtime::LARGE_RM_CTRL_SCRATCH_BYTES,
+                                        )
+                                    };
+                                    let res = eng.runtime_mut().apply_gpc_clk_max(bar0, session, target, scratch);
+                                    kprintln!(
+                                        "[clk]  gpc_max req={}MHz applied={}kHz status={:#x}",
+                                        target, res.0, res.1
+                                    );
+                                    res
+                                } else {
+                                    (0, 0)
+                                };
+                                let mut out = [0u8; 40];
                                 out[0..4].copy_from_slice(&r.status.to_le_bytes());
                                 out[4..8].copy_from_slice(&r.patched_mask.to_le_bytes());
                                 out[8..12].copy_from_slice(&(r.gpc_applied_khz as u32).to_le_bytes());
@@ -1074,6 +1099,8 @@ fn ipc_poll_loop(
                                 out[20..24].copy_from_slice(&(r.gpc_max_khz as u32).to_le_bytes());
                                 out[24..28].copy_from_slice(&(r.mclk_min_khz as u32).to_le_bytes());
                                 out[28..32].copy_from_slice(&(r.mclk_max_khz as u32).to_le_bytes());
+                                out[32..36].copy_from_slice(&max_khz.to_le_bytes());
+                                out[36..40].copy_from_slice(&max_st.to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                             }
                             inference::ipc::STEP_MODE_HIDRAFT_EXPORT => {

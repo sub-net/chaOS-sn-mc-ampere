@@ -942,19 +942,27 @@ impl ShmClient {
     }
 
     /// Probe VBIOS VF clock bounds (`0x2080_9029`) and optionally apply opt-in
-    /// `CHAOS_GPCCLK_OFFSET_MHZ` / `CHAOS_MCLK_OFFSET_MHZ` (effective MHz, clamped to VBIOS).
-    /// When neither env var is set, runs read-only (`probe_only = true`) with zero GPU mutation.
+    /// `CHAOS_GPCCLK_OFFSET_MHZ` / `CHAOS_MCLK_OFFSET_MHZ` (effective MHz, clamped to VBIOS)
+    /// and `CHAOS_GPCCLK_MAX_MHZ` (`0x2080_E0AF` live GPCCLK boost ceiling / undervolt cap).
+    /// When no env var is set, runs read-only (`probe_only = true`) with zero GPU mutation.
     pub fn apply_env_clock_offsets(&self) {
         let gpc_env = std::env::var("CHAOS_GPCCLK_OFFSET_MHZ").ok();
         let mem_env = std::env::var("CHAOS_MCLK_OFFSET_MHZ").ok();
+        let max_env = std::env::var("CHAOS_GPCCLK_MAX_MHZ").ok();
         let probe_only = gpc_env.is_none() && mem_env.is_none();
         let gpc_mhz: i32 = gpc_env.and_then(|v| v.parse().ok()).unwrap_or(0);
         let mem_eff_mhz: i32 = mem_env.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let gpc_max_wire: u32 = match max_env.and_then(|v| v.parse::<u32>().ok()) {
+            None => 0,            // unset: leave boost ceiling untouched
+            Some(0) => u32::MAX,  // explicit "0": clear ceiling via 0x2080_E0AF + 0x2080_206F
+            Some(v) => v,
+        };
         let mut p = PayloadWriter::new();
         p.u32(gpc_mhz as u32)
             .u32(STEP_MODE_SET_CLK_OFFSETS)
             .i32(mem_eff_mhz)
-            .u32(u32::from(probe_only));
+            .u32(u32::from(probe_only))
+            .u32(gpc_max_wire);
         match self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10)) {
             Ok(resp) => {
                 let rp = ReplySlice(resp.payload_slice());
@@ -971,6 +979,15 @@ impl ShmClient {
                         "[clk]  probe={} req=(gpc={}MHz, mclk_eff={}MHz) applied=({}kHz, {}kHz) vbios_gpc=[{},{}]kHz vbios_mclk=[{},{}]kHz mask={:#x} status={:#x}",
                         probe_only, gpc_mhz, mem_eff_mhz, gpc_khz, mclk_khz, gpc_min, gpc_max, mclk_min, mclk_max, mask, st
                     );
+                    if gpc_max_wire != 0 && rp.len() >= 40 {
+                        let applied_max_khz = rp.u32_at(32);
+                        let max_st = rp.u32_at(36);
+                        let req_mhz = if gpc_max_wire == u32::MAX { 0 } else { gpc_max_wire };
+                        eprintln!(
+                            "[clk]  gpc_max req={}MHz applied={}kHz status={:#x}",
+                            req_mhz, applied_max_khz, max_st
+                        );
+                    }
                 }
             }
             Err(e) => {
