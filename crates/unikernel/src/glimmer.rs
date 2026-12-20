@@ -589,7 +589,7 @@ impl GlimmerEngine {
         }
 
         const X_F16_FLAG: u32 = 0x8000_0000;
-        let use_f16_act = matches!(kind, BodyKind::Decode1 | BodyKind::Verify16);
+        let use_f16_act = matches!(kind, BodyKind::Decode1 | BodyKind::Verify16 | BodyKind::MultiBatch);
         let n_layers = (hdr.num_layers as usize).min(NUM_LAYERS);
         for li in 0..n_layers {
             let l = &hdr.layers[li];
@@ -911,7 +911,7 @@ impl GlimmerEngine {
                         [Q_HEADS as u32, max_b, 1],
                         [128, 1, 1],
                         &PGlMbGqaDecode {
-                            attn_out: sb + scratch::ATTN_OUT,
+                            attn_out: sb + scratch::ACT_NVFP4_DATA,
                             q_rot: sb + scratch::Q_ROT,
                             kv_cache_layer: kv_va,
                             qkvg_in: sb + scratch::QKVG_OUT,
@@ -922,7 +922,7 @@ impl GlimmerEngine {
                             is_swa,
                             swa_window: SWA_WINDOW as u32,
                             attn_scale: QK_ATTN_SCALE,
-                            _pad: 0,
+                            _pad: 1, // emit pre-scaled FP16 directly into ACT_NVFP4_DATA for w_o!
                         },
                         true,
                     )?;
@@ -951,8 +951,8 @@ impl GlimmerEngine {
                     )?;
                 }
                 BodyKind::Verify16 | BodyKind::MultiBatch => {
-                    let o_f16 = kind == BodyKind::Verify16;
-                    let o_sk = if o_f16 { 3u32 } else { 1u32 }; // 312 CTAs = 1.90 waves on RTX 3090 (82 SMs x 2)!
+                    let o_f16 = true;
+                    let o_sk = 3u32; // 312 CTAs = 1.90 waves on RTX 3090 (82 SMs x 2)!
                     self.push_k(
                         GlKernelId::Nvfp4W4a16GemmB16,
                         [(HIDDEN_SIZE as u32).div_ceil(64), o_sk, 1],
@@ -1016,8 +1016,8 @@ impl GlimmerEngine {
                     eps_post: POST_NORM_EPS,
                     eps_pre: RMS_NORM_EPS,
                     write_h_out: if fuse_ffn_quant { 2 } else if use_f16_act { 3 } else { 1 },
-                    split_k_cnt: if kind == BodyKind::Verify16 { 3 } else { 1 },
-                    split_k_stride: if kind == BodyKind::Verify16 { (16 * HIDDEN_SIZE) as u32 } else { 0 },
+                    split_k_cnt: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { 3 } else { 1 },
+                    split_k_stride: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { (16 * HIDDEN_SIZE) as u32 } else { 0 },
                     _pad: 0,
                 },
                 true,
@@ -1078,8 +1078,8 @@ impl GlimmerEngine {
                     )?;
                 }
                 BodyKind::Verify16 | BodyKind::MultiBatch => {
-                    let mlp_f16 = kind == BodyKind::Verify16;
-                    let down_sk = if mlp_f16 { 4u32 } else { 1u32 }; // 416 CTAs -> +20% on w_down (489 GB/s on 3080)!
+                    let mlp_f16 = true;
+                    let down_sk = 4u32; // 416 CTAs -> +20% on w_down (489 GB/s on 3080)!
                     self.push_k(
                         GlKernelId::Nvfp4W4a16GemmB16,
                         [(GATE_UP_DIM as u32).div_ceil(64), 1, 1],
@@ -1221,8 +1221,8 @@ impl GlimmerEngine {
                     } else {
                         1
                     },
-                    split_k_cnt: if kind == BodyKind::Verify16 { 4 } else { 1 },
-                    split_k_stride: if kind == BodyKind::Verify16 { (16 * HIDDEN_SIZE) as u32 } else { 0 },
+                    split_k_cnt: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { 4 } else { 1 },
+                    split_k_stride: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { (16 * HIDDEN_SIZE) as u32 } else { 0 },
                     _pad: 0,
                 },
                 true,
