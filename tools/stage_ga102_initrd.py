@@ -88,12 +88,16 @@ def validate_gsp_elf(data: bytes, label: str) -> str:
 def validate_booter_bin(data: bytes, label: str) -> str:
     if len(data) < 0x40:
         raise ValueError(f"{label}: too short ({len(data)} B)")
-    # NVIDIA `firmware_header_v1` (nvfw_bin_hdr_v1): vendor_id=0x10DE at +0x00, header_ver at +0x04, total_size at +0x08
-    vid, ver, total_sz = struct.unpack_from("<III", data, 0)
+    # NVIDIA `nvfw_bin_hdr_v1`: vendor=0x10DE, ver, total_size (256B-rounded), hdr_off, data_off, data_sz
+    vid, ver, total_sz, hdr_off, data_off, data_sz = struct.unpack_from("<IIIIII", data, 0)
     if vid == 0x10DE:
-        if total_sz > len(data):
-            raise ValueError(f"{label}: nvfw total_size {total_sz} exceeds file {len(data)}")
-        return f"nvfw v{ver} ({len(data):,} B)"
+        if data_sz == 0 or data_off + data_sz > len(data):
+            raise ValueError(
+                f"{label}: nvfw data range {data_off:#x}+{data_sz:#x} exceeds file {len(data):#x}"
+            )
+        if hdr_off >= len(data):
+            raise ValueError(f"{label}: nvfw hdr_off {hdr_off:#x} exceeds file {len(data):#x}")
+        return f"nvfw v{ver} data={data_sz:,} B (hdr@{hdr_off:#x}, file={len(data):,} B, padded={total_sz:,} B)"
     return f"raw HS ucode ({len(data):,} B)"
 
 
@@ -217,7 +221,7 @@ def self_test() -> int:
         (tmp / "bl.bin").write_bytes(b"\x01" * 512)
         (tmp / "bl.desc").write_bytes(b"\x05" + b"\x00" * 0x33)
         bload = bytearray(0x80)
-        struct.pack_into("<III", bload, 0, 0x10DE, 1, 0x80)
+        struct.pack_into("<IIIIII", bload, 0, 0x10DE, 1, 0x100, 0x18, 0x40, 0x40)
         (tmp / "bload.bin").write_bytes(bload)
         (tmp / "bunload.bin").write_bytes(bload)
 

@@ -112,14 +112,14 @@ def extract_ga102_firmware(
         (
             "gsp_ga10x.bin",
             True,
-            ["gsp_ga10x.bin", "gsp-ga10x*.bin"],
+            ["gsp_ga10x.bin", "gsp-ga10x*.bin", "gsp-*.bin"],
             [],
             (),
         ),
         (
             "bootloader.bin",
             True,
-            ["bootloader.bin", "gsp_bootloader_ga102*.bin", "gsp_rm_boot_ga102*.bin"],
+            ["bootloader.bin", "bootloader-*.bin", "gsp_bootloader_ga102*.bin", "gsp_rm_boot_ga102*.bin"],
             ["*GspRmBoot*GA102*.c", "*GspRmBoot*GA100*.c", "*kgsp*Boot*GA102*.c"],
             ("image", "code", "boot", "bin"),
         ),
@@ -165,6 +165,26 @@ def extract_ga102_firmware(
         dst.write_bytes(data)
         found[dst_name] = dst
         print(f"[extract] {dst_name:18s} <- {src} ({len(data):,} B)")
+
+    # If bootloader.bin is a linux-firmware nvfw_bin_hdr container (0x10DE), unwrap
+    # its embedded RM_RISCV_UCODE_DESC (hdr_off..data_off) and raw RISC-V image!
+    if "bootloader.bin" in found:
+        bl_raw = found["bootloader.bin"].read_bytes()
+        if len(bl_raw) >= 0x24:
+            import struct as _st
+            vendor, _ver, _tot, hdr_off, data_off, data_sz = _st.unpack_from("<IIIIII", bl_raw, 0)
+            if vendor == 0x10DE and hdr_off < data_off and data_off + data_sz <= len(bl_raw):
+                desc_bytes = bl_raw[hdr_off:data_off]
+                img_bytes = bl_raw[data_off : data_off + data_sz]
+                found["bootloader.bin"].write_bytes(img_bytes)
+                if "bootloader.desc" not in found and len(desc_bytes) >= 0x34:
+                    desc_path = extract_dir / "bootloader.desc"
+                    desc_path.write_bytes(desc_bytes)
+                    found["bootloader.desc"] = desc_path
+                print(
+                    f"[unwrap]  bootloader NVFW -> image={len(img_bytes):,} B, "
+                    f"desc={len(desc_bytes)} B"
+                )
 
     return found
 
@@ -212,7 +232,7 @@ def run_self_test() -> None:
             + ", ".join(f"0x{b:02x}" for b in desc_raw)
             + " };\n"
         )
-        booter_blob = struct.pack("<III", 0x10DE, 1, 0x80) + b"\xEE" * 0x74
+        booter_blob = struct.pack("<IIIIII", 0x10DE, 1, 0x100, 0x18, 0x40, 0x40) + b"\xEE" * 0x68
         booter_gz = gzip.compress(booter_blob)
         (ogk_root / "g_bindata_kgspGetBinArchiveBooterLoadUcode_GA102.c").write_text(
             "static const NvU8 ga102_booter_load_image[] = { "

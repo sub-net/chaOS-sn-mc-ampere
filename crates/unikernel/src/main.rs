@@ -93,6 +93,23 @@ struct Ga102FirmwareBlobs {
 }
 
 fn parse_bootloader_desc(img: &'static [u8], desc: Option<&'static [u8]>) -> StagedBootloader<'static> {
+    // Support linux-firmware `bootloader-*.bin` wrapped in `nvfw_bin_hdr` (magic 0x10DE):
+    // `[0x18..data_off]` holds `RM_RISCV_UCODE_DESC`, `[data_off..data_off+data_sz]` holds the raw image.
+    let (img, desc) = if desc.is_none()
+        && img.len() >= 0x24
+        && u32::from_le_bytes(img[0..4].try_into().unwrap()) == 0x10DE
+    {
+        let hdr_off = u32::from_le_bytes(img[12..16].try_into().unwrap()) as usize;
+        let data_off = u32::from_le_bytes(img[16..20].try_into().unwrap()) as usize;
+        let data_sz = u32::from_le_bytes(img[20..24].try_into().unwrap()) as usize;
+        if hdr_off < data_off && data_off.saturating_add(data_sz) <= img.len() {
+            (&img[data_off..data_off + data_sz], Some(&img[hdr_off..data_off]))
+        } else {
+            (img, desc)
+        }
+    } else {
+        (img, desc)
+    };
     if let Some(d) = desc
         && d.len() >= 0x34
     {
