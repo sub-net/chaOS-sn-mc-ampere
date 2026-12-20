@@ -25,8 +25,8 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 4;
-pub const NUM_KERNELS: usize = 51;
+pub const KERNEL_VERSION: u32 = 5;
+pub const NUM_KERNELS: usize = 54;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -343,6 +343,9 @@ pub enum GlKernelId {
     VisPostOps = 48,
     MbVerGqa = 49,
     GqaVerSplitk = 50,
+    DfTreeBuild = 51,
+    DfTreeAccept = 52,
+    TreeKvCompact = 53,
 }
 
 impl GlKernelId {
@@ -396,6 +399,15 @@ pub mod scratch {
     pub const SCALAR_TOK_IDS: u64 = SCALARS + 512;     // u32[512] (512..2560: input token IDs for GPU lookup)
     pub const SCALAR_MB_VER_SLOTS: u64 = SCALARS + 2560; // u32[64] (2560..2816: per-token active slot ID for MB DFlash-2 verify)
     pub const SCALAR_MB_VER_POS: u64 = SCALARS + 2816;   // u32[64] (2816..3072: per-token KV position for MB DFlash-2 verify)
+    pub const SCALAR_DF_BATCH_32: u64 = SCALARS + 3072;  // u32 (constant 32 for B=32 Bilinear Lattice Draft Tree)
+    pub const SCALAR_TREE_TOK: u64 = SCALARS + 3136;     // u32[32] (3136..3264: draft token IDs for tree nodes 0..31)
+    pub const SCALAR_TREE_PARENT: u64 = SCALARS + 3264;  // u32[32] (3264..3392: parent node idx 0..31)
+    pub const SCALAR_TREE_DEPTH: u64 = SCALARS + 3392;   // u32[32] (3392..3520: depth 0..15)
+    pub const SCALAR_TREE_ANC_MASK: u64 = SCALARS + 3520;// u32[32] (3520..3648: 32-bit ancestor mask including self)
+    pub const SCALAR_TREE_ACCEPT_PATH: u64 = SCALARS + 3648; // u32[16] (3648..3712: accepted tree node indices)
+    pub const SCALAR_TREE_OUT_TOK: u64 = SCALARS + 3712; // u32[32] (3712..3840: raw target LM-head output tokens for 32 nodes)
+    pub const SCALAR_TREE_SEED: u64 = SCALARS + 3840;    // u64[32] (3840..4096: per-node ZE RNG seed)
+    pub const SCALAR_TREE_INV_TEMP: u64 = SCALARS + 4096;// f32[32] (4096..4224: per-node inv_temp)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -443,7 +455,14 @@ pub mod scratch {
     pub const Q2_CAND_VAL: u64 = 0x1423_0000;          // 128 KiB   [16, 680 * 2] FP32 (87,040 B)
     pub const Q2_CAND_ID: u64 = 0x1425_0000;           // 128 KiB   [16, 680 * 2] u32 (87,040 B)
     pub const DF_CONV_PART: u64 = 0x1428_0000;         // 512 KiB   [4, 16, 1664] FP32 Split-K partials (425,984 B)
-    // End of scratch used: ~0x1430_0000 (~323.0 MiB) < 384 MiB (0x1800_0000)
+    // Basalt Q2 32-column scratch for B=32 Bilinear Lattice Draft Tree (~1.4 MiB, 64 KiB aligned)
+    pub const Q2_X32_I8: u64 = 0x1430_0000;            // 256 KiB   [208, 32, 8] int32 (212,992 B)
+    pub const Q2_X32_D: u64 = 0x1434_0000;             //  32 KiB   [208, 32] FP32 (26,624 B)
+    pub const Q2_X32_SUM: u64 = 0x1434_8000;           //  32 KiB   [208, 32] FP32 (26,624 B)
+    pub const Q2_X32_BAD: u64 = 0x1435_0000;           // 128 B     [32] u32
+    pub const Q2_CAND32_VAL: u64 = 0x1436_0000;        // 512 KiB   [32, 1020 * 2] FP32 (261,120 B)
+    pub const Q2_CAND32_ID: u64 = 0x143E_0000;         // 512 KiB   [32, 1020 * 2] u32 (261,120 B)
+    // End of scratch used: 0x1446_0000 (~324.4 MiB) < 384 MiB (0x1800_0000)
 }
 
 /// Meta Muse Glimmer 1.5 50-layer Ring-0 ViT (`muse_glimmer_vision` + `vision_adapter` + `vision_projection`)
@@ -709,6 +728,7 @@ pub struct PGlQkNormRopeCache {
     pub batch_ptr: u64,
     pub active_slot_ptr: u64,
     pub slot_kv_stride: u64,
+    pub tree_depth_ptr: u64, // 0 = linear KV write; non-zero = tree RoPE depth & direct write to tree_kv_layer[r]
     pub is_swa: u32,
     pub swa_window: u32,
     pub rope_inv_step: f32,
@@ -752,10 +772,67 @@ pub struct PGlGqaVerSplitk {
     pub batch_ptr: u64,
     pub active_slot_ptr: u64,
     pub slot_kv_stride: u64,
+    pub tree_kv_layer: u64, // non-zero in B=32 tree mode: dedicated 32-row KV scratch for this layer
+    pub tree_anc_ptr: u64,  // non-zero in B=32 tree mode: u32[32] ancestor bitmasks including self
     pub num_splits: u32,
     pub is_swa: u32,
     pub swa_window: u32,
     pub attn_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlDfTreeBuild {
+    pub tree_tok: u64,
+    pub tree_parent: u64,
+    pub tree_depth: u64,
+    pub tree_anc_mask: u64,
+    pub tree_seed: u64,
+    pub tree_inv_temp: u64,
+    pub scores_in: u64,
+    pub cand_ids: u64,
+    pub anchor_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub out_mult: f32,
+    pub softcap: f32,
+    pub num_slots: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlDfTreeAccept {
+    pub tree_tok: u64,
+    pub tree_parent: u64,
+    pub target_out_tok: u64,
+    pub out_tok_emit: u64,
+    pub accept_path: u64,
+    pub pos_ptr: u64,
+    pub accept_out: u64,
+    pub anchor_out: u64,
+    pub commit_b_out: u64,
+    pub commit_pos_out: u64,
+    pub ctx_len_inout: u64,
+    pub tree_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlTreeKvCompact {
+    pub swa_slots: u64,
+    pub swa_tree_kv: u64,
+    pub glb_slots: u64,
+    pub glb_tree_kv: u64,
+    pub df_taps_dst: u64,
+    pub df_taps_src: u64,
+    pub accept_path: u64,
+    pub accept_out: u64,
+    pub commit_pos_ptr: u64,
+    pub active_slot_ptr: u64,
+    pub glb_slot_stride: u64,
+    pub glb_layer_stride: u64,
 }
 
 #[repr(C)]
@@ -1313,5 +1390,9 @@ mod tests {
         assert!(size_of::<PGlMbVerGqa>() <= 128);
         assert!(size_of::<PGlGqaReduceGate>() <= 128);
         assert!(size_of::<PGlGqaVerSplitk>() <= 128);
+        assert!(size_of::<PGlDfTreeBuild>() <= 128);
+        assert!(size_of::<PGlDfTreeAccept>() <= 128);
+        assert!(size_of::<PGlTreeKvCompact>() <= 128);
+        assert!(scratch::Q2_CAND32_ID + 512 * 1024 <= scratch::ARENA_BYTES);
     }
 }

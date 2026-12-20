@@ -28,12 +28,13 @@ use inference::glimmer::{
     LM_HEAD_GRID, LOGIT_SOFTCAP, NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS, OUTPUT_MULTIPLIER,
     PGlBf16ToF32Norm, PGlDfCheckAccept, PGlDfConv2Apply, PGlDfConv2PostAddNorm, PGlDfConv2ProjPre,
     PGlDfHiddenProjBf16, PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing, PGlDfSelectWalk,
-    PGlDfTop16Stage1, PGlDfTop16Stage2, PGlDfWindowGqa, PGlEmbedLookupNvfp4, PGlGqaDecodeSplitk,
-    PGlGqaPrefill, PGlGqaReduceGate, PGlGqaVerSplitk, PGlKvCopy, PGlLmHeadRescoreNvfp4,
-    PGlLmHeadSample1, PGlLmHeadSample2, PGlLmHeadScreen1Q2, PGlMbGqaDecode, PGlMbLmHeadSample1,
-    PGlMbQkNormRopeCache, PGlMbVerGqa, PGlNvfp4Gemm, PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16,
-    PGlPostNormAddPreNorm, PGlQ2QuantX, PGlQkNormRopeCache, PGlQuantNvfp4, PGlQuantNvfp4ToQ2,
-    PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy, PGlVisBf16Gemm, PGlVisInitMeta,
+    PGlDfTop16Stage1, PGlDfTop16Stage2, PGlDfTreeAccept, PGlDfTreeBuild, PGlDfWindowGqa,
+    PGlEmbedLookupNvfp4, PGlGqaDecodeSplitk, PGlGqaPrefill, PGlGqaReduceGate, PGlGqaVerSplitk,
+    PGlKvCopy, PGlLmHeadRescoreNvfp4, PGlLmHeadSample1, PGlLmHeadSample2, PGlLmHeadScreen1Q2,
+    PGlMbGqaDecode, PGlMbLmHeadSample1, PGlMbQkNormRopeCache, PGlMbVerGqa, PGlNvfp4Gemm,
+    PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPostNormAddPreNorm, PGlQ2QuantX, PGlQkNormRopeCache,
+    PGlQuantNvfp4, PGlQuantNvfp4ToQ2, PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy,
+    PGlTreeKvCompact, PGlVisBf16Gemm, PGlVisInitMeta,
     PGlVisLayerNormQuant, PGlVisMha, PGlVisMxfp8Gemm, PGlVisPosLnPrePerm, PGlVisPostOps,
     PGlVisQuantMxfp8, PGlVisRope2d, PGlVisW4a16Gemm, POST_NORM_EPS, Q_DIM, Q_HEADS,
     QK_ATTN_SCALE, QKVG_DIM, RMS_NORM_EPS, ROPE_THETA, SWA_SLOT_KV_BYTES, SWA_WINDOW, VOCAB_SIZE,
@@ -105,6 +106,7 @@ impl Default for GlActiveSlot {
 enum BodyKind {
     Decode1,
     Verify16,
+    Verify32,
     MbVerify16,
     Prefill,
     MultiBatch,
@@ -130,6 +132,11 @@ pub struct GlimmerEngine {
     df_ring_va: u64,
     df_ring_layer_bytes: u64,
     df_enabled: bool,
+    // Dedicated B=32 Bilinear Lattice Draft Tree scratch KV (1.40 MiB total, single 2 MiB alloc):
+    //   swa_tree_kv_va: [39 SWA layers][32][1024 B] = 1,277,952 B
+    //   glb_tree_kv_va: [13 Global layers][32][448 B] = 186,368 B
+    swa_tree_kv_va: u64,
+    glb_tree_kv_va: u64,
     // Basalt 2-bit LM-head proxy (400.8 MiB total: 320.6 MiB packed u2 + 80.2 MiB FP16 scales)
     lm_head_q2_va: u64,
     lm_head_q2_sc_va: u64,
@@ -242,6 +249,8 @@ impl GlimmerEngine {
             df_ring_va: 0,
             df_ring_layer_bytes: (DF_SWA_WINDOW * inference::glimmer::DF_KV_ROW_BYTES) as u64,
             df_enabled: false,
+            swa_tree_kv_va: 0,
+            glb_tree_kv_va: 0,
             lm_head_q2_va: 0,
             lm_head_q2_sc_va: 0,
             vis_weights_va: 0,
@@ -390,6 +399,16 @@ impl GlimmerEngine {
                 2 * 1024 * 1024,
             )?;
             self.df_ring_va = df_va;
+
+            let swa_tree_bytes = (inference::glimmer::NUM_SWA_LAYERS * 32 * KV_ROW_BYTES) as u64;
+            let glb_tree_bytes = (NUM_GLOBAL_LAYERS * 32 * GLOBAL_KV_ROW_BYTES) as u64;
+            let (_tkv_pa, tkv_va) = self.rt.alloc_vram_mapped_deferred(
+                bar0,
+                swa_tree_bytes + glb_tree_bytes,
+                2 * 1024 * 1024,
+            )?;
+            self.swa_tree_kv_va = tkv_va;
+            self.glb_tree_kv_va = tkv_va + swa_tree_bytes;
         }
 
         // Allocate optional Ring-0 Muse-Glimmer 50-layer ViT weights (~1.62 GiB)
@@ -494,6 +513,12 @@ impl GlimmerEngine {
             bar1,
             self.scratch_va + scratch::SCALAR_DF_BATCH_15,
             &(DF_NUM_DRAFTS as u32).to_le_bytes(),
+        )?;
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_DF_BATCH_32,
+            &32u32.to_le_bytes(),
         )?;
 
         kprintln!(
@@ -610,8 +635,8 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Verify16 | BodyKind::MultiBatch => {
-                    // GA102 sm_86: 2-stage cp.async W4A16 HMMA.16816 (pre-scaled FP16 x on Verify16!).
+                BodyKind::Verify16 | BodyKind::Verify32 | BodyKind::MultiBatch => {
+                    // GA102 sm_86: 2-stage cp.async W4A16 HMMA.16816 (supports B <= 32 with 0 extra weight reads!).
                     self.push_k(
                         GlKernelId::Nvfp4W4a16GemmB16,
                         [(QKVG_DIM as u32).div_ceil(64), 1, 1],
@@ -669,6 +694,7 @@ impl GlimmerEngine {
                             batch_ptr,
                             active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
                             slot_kv_stride,
+                            tree_depth_ptr: 0,
                             is_swa,
                             swa_window: SWA_WINDOW as u32,
                             rope_inv_step: ROPE_INV_STEP_500K,
@@ -690,6 +716,8 @@ impl GlimmerEngine {
                                 batch_ptr,
                                 active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
                                 slot_kv_stride,
+                                tree_kv_layer: 0,
+                                tree_anc_ptr: 0,
                                 num_splits: splits,
                                 is_swa,
                                 swa_window: SWA_WINDOW as u32,
@@ -733,21 +761,30 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Verify16 | BodyKind::Prefill => {
-                    // Native sm_120a BF16 TC GQA-16 FlashAttention + fused sigmoid(Gate):
-                    // 32 CTAs/layer (vs 4,608 CTAs for SplitK+ReduceGate), 16x less KV reads, 0 ReduceGate!
+                BodyKind::Verify16 | BodyKind::Verify32 | BodyKind::Prefill => {
+                    let tree_mode = kind == BodyKind::Verify32;
+                    let tree_kv_va = if tree_mode {
+                        if l.layer_kind == LAYER_KIND_SWA {
+                            self.swa_tree_kv_va + (l.kv_layer_idx as u64) * ((32 * KV_ROW_BYTES) as u64)
+                        } else {
+                            self.glb_tree_kv_va + (l.kv_layer_idx as u64) * ((32 * GLOBAL_KV_ROW_BYTES) as u64)
+                        }
+                    } else {
+                        0
+                    };
                     self.push_k(
                         GlKernelId::QkNormRopeCache,
                         [34, max_b, 1],
                         [128, 1, 1],
                         &PGlQkNormRopeCache {
                             q_rot_out: sb + scratch::Q_ROT,
-                            kv_cache_layer: kv_va,
+                            kv_cache_layer: if tree_mode { tree_kv_va } else { kv_va },
                             qkvg_in: sb + scratch::QKVG_OUT,
                             pos_ptr,
                             batch_ptr,
                             active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
-                            slot_kv_stride,
+                            slot_kv_stride: if tree_mode { 0 } else { slot_kv_stride },
+                            tree_depth_ptr: if tree_mode { sb + scratch::SCALAR_TREE_DEPTH } else { 0 },
                             is_swa,
                             swa_window: SWA_WINDOW as u32,
                             rope_inv_step: ROPE_INV_STEP_500K,
@@ -755,10 +792,11 @@ impl GlimmerEngine {
                         },
                         true,
                     )?;
-                    if matches!(kind, BodyKind::Verify16) {
-                        // Q_TILE=8 Shared-KV FlashDecoding Split-K for ALL 52 Verify16 layers:
-                        // SWA: 16 splits (64 CTAs), Global-NoPE QK4V8: 32 splits (128 CTAs) -> 8x less KV DRAM traffic!
-                        let ver_splits: u32 = if is_swa != 0 { 16 } else { 32 };
+                    if matches!(kind, BodyKind::Verify16 | BodyKind::Verify32) {
+                        // Q_TILE=8 Shared-KV FlashDecoding Split-K for ALL 52 Verify16/Verify32 layers:
+                        // Verify16: SWA 16 splits (64 CTAs), Global-NoPE QK4V8 32 splits (128 CTAs).
+                        // Verify32: 16 splits for BOTH SWA & Global (128 CTAs, 8.125 MiB < 16 MiB SPLITK_PARTIAL).
+                        let ver_splits: u32 = if tree_mode || is_swa != 0 { 16 } else { 32 };
                         self.push_k(
                             GlKernelId::GqaVerSplitk,
                             [KV_HEADS as u32, max_b.div_ceil(8), ver_splits],
@@ -771,6 +809,8 @@ impl GlimmerEngine {
                                 batch_ptr,
                                 active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
                                 slot_kv_stride,
+                                tree_kv_layer: tree_kv_va,
+                                tree_anc_ptr: if tree_mode { sb + scratch::SCALAR_TREE_ANC_MASK } else { 0 },
                                 num_splits: ver_splits,
                                 is_swa,
                                 swa_window: SWA_WINDOW as u32,
@@ -927,7 +967,7 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Verify16 | BodyKind::MultiBatch => {
+                BodyKind::Verify16 | BodyKind::Verify32 | BodyKind::MultiBatch => {
                     let o_f16 = true;
                     let o_sk = 3u32; // 312 CTAs = 1.90 waves on RTX 3090 (82 SMs x 2)!
                     self.push_k(
@@ -993,8 +1033,14 @@ impl GlimmerEngine {
                     eps_post: POST_NORM_EPS,
                     eps_pre: RMS_NORM_EPS,
                     write_h_out: if fuse_ffn_quant { 2 } else if use_f16_act { 3 } else { 1 },
-                    split_k_cnt: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { 3 } else { 1 },
-                    split_k_stride: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { (16 * HIDDEN_SIZE) as u32 } else { 0 },
+                    split_k_cnt: if matches!(kind, BodyKind::Verify16 | BodyKind::Verify32 | BodyKind::MultiBatch) { 3 } else { 1 },
+                    split_k_stride: if kind == BodyKind::Verify32 {
+                        (32 * HIDDEN_SIZE) as u32
+                    } else if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) {
+                        (16 * HIDDEN_SIZE) as u32
+                    } else {
+                        0
+                    },
                     _pad: 0,
                 },
                 true,
@@ -1054,7 +1100,7 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Verify16 | BodyKind::MultiBatch => {
+                BodyKind::Verify16 | BodyKind::Verify32 | BodyKind::MultiBatch => {
                     let mlp_f16 = true;
                     let down_sk = 3u32; // 312 CTAs = 1.90 waves on RTX 3090 (82 SMs x 2), exact 78/3=26 blk/CTA!
                     self.push_k(
@@ -1199,15 +1245,28 @@ impl GlimmerEngine {
                     } else {
                         1
                     },
-                    split_k_cnt: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { 3 } else { 1 },
-                    split_k_stride: if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) { (16 * HIDDEN_SIZE) as u32 } else { 0 },
+                    split_k_cnt: if matches!(kind, BodyKind::Verify16 | BodyKind::Verify32 | BodyKind::MultiBatch) { 3 } else { 1 },
+                    split_k_stride: if kind == BodyKind::Verify32 {
+                        (32 * HIDDEN_SIZE) as u32
+                    } else if matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch) {
+                        (16 * HIDDEN_SIZE) as u32
+                    } else {
+                        0
+                    },
                     _pad: 0,
                 },
                 true,
             )?;
 
             // 7. Capture DFlash-2 tap right after completed target layer `li in [1, 13, 25, 37, 49]`
+            //    In Verify32 tree mode, stage all 32 node taps at DF_TAPS[32..63] so TreeKvCompact
+            //    can copy the accepted path (acc <= 16) into DF_TAPS[0..15] with zero aliasing!
             if capture_taps && self.df_enabled {
+                let taps_dst = if kind == BodyKind::Verify32 {
+                    sb + scratch::DF_TAPS + (32 * 5 * HIDDEN_SIZE * 4) as u64
+                } else {
+                    sb + scratch::DF_TAPS
+                };
                 for (slot_idx, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
                     if li as u32 == tl {
                         self.push_k(
@@ -1215,7 +1274,7 @@ impl GlimmerEngine {
                             [max_b, 1, 1],
                             [256, 1, 1],
                             &PGlTapCopy {
-                                taps_out: sb + scratch::DF_TAPS,
+                                taps_out: taps_dst,
                                 res_in: sb + scratch::RES,
                                 batch_ptr,
                                 slot_idx: slot_idx as u32,
@@ -1387,6 +1446,84 @@ impl GlimmerEngine {
         )
     }
 
+    /// Basalt Q2 32-node LM-head sampling + exact NVFP4 rescore for B=32 Bilinear Lattice Draft Tree.
+    /// Reads the 400.8 MiB Q2 proxy ONCE for all 32 tree nodes, using per-node ZE seeds (`SCALAR_TREE_SEED`)
+    /// and writes exact target tokens to `SCALAR_TREE_OUT_TOK[0..31]`.
+    fn record_lm_head_sample_tree32(&mut self, hdr: &GlimmerHeader) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let b32_ptr = sb + scratch::SCALAR_DF_BATCH_32;
+        self.push_k(
+            GlKernelId::Q2QuantX,
+            [32, 1, 1],
+            [256, 1, 1],
+            &PGlQ2QuantX {
+                q2_xi: sb + scratch::Q2_X32_I8,
+                q2_xd: sb + scratch::Q2_X32_D,
+                q2_xs: sb + scratch::Q2_X32_SUM,
+                q2_bad: sb + scratch::Q2_X32_BAD,
+                x_f32: sb + scratch::NORM_OUT,
+                batch_ptr: b32_ptr,
+                sample_cnt_ptr: b32_ptr,
+                fixed_cnt: 32,
+                is_tail: 0,
+                hidden_size: HIDDEN_SIZE as u32,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            GlKernelId::LmHeadScreen1Q2,
+            [LM_HEAD_GRID, 1, 1],
+            [128, 1, 1],
+            &PGlLmHeadScreen1Q2 {
+                cand_vals: sb + scratch::Q2_CAND32_VAL,
+                cand_ids: sb + scratch::Q2_CAND32_ID,
+                q2_xi: sb + scratch::Q2_X32_I8,
+                q2_xd: sb + scratch::Q2_X32_D,
+                q2_xs: sb + scratch::Q2_X32_SUM,
+                wq: self.lm_head_q2_va,
+                sc: self.lm_head_q2_sc_va,
+                sample_cnt_ptr: b32_ptr,
+                inv_temp_ptr: sb + scratch::SCALAR_TREE_INV_TEMP,
+                seed_ptr: sb + scratch::SCALAR_TREE_SEED,
+                out_mult: OUTPUT_MULTIPLIER,
+                softcap: LOGIT_SOFTCAP,
+                fixed_cnt: 32,
+                mode: 1,
+                num_tiles: GL_Q2_TILES as u32,
+                grid_x: LM_HEAD_GRID,
+            },
+            true,
+        )?;
+        self.push_k(
+            GlKernelId::LmHeadRescoreNvfp4,
+            [32, 1, 1],
+            [512, 1, 1],
+            &PGlLmHeadRescoreNvfp4 {
+                out_a: sb + scratch::SCALAR_TREE_OUT_TOK,
+                out_b: 0,
+                cand_vals: sb + scratch::Q2_CAND32_VAL,
+                cand_ids: sb + scratch::Q2_CAND32_ID,
+                x_f32: sb + scratch::NORM_OUT,
+                w_data: wb + hdr.lm_head_data_off,
+                w_scales: wb + hdr.lm_head_scale_off,
+                q2_bad: sb + scratch::Q2_X32_BAD,
+                batch_ptr: b32_ptr,
+                sample_cnt_ptr: b32_ptr,
+                inv_temp_ptr: sb + scratch::SCALAR_TREE_INV_TEMP,
+                seed_ptr: sb + scratch::SCALAR_TREE_SEED,
+                w_s2: hdr.lm_head_s2,
+                out_mult: OUTPUT_MULTIPLIER,
+                softcap: LOGIT_SOFTCAP,
+                flags_grid: pack_gl_rescore_flags(32, 0, 1, LM_HEAD_GRID),
+                vocab_size: VOCAB_SIZE as u32,
+                hidden_size: HIDDEN_SIZE as u32,
+            },
+            true,
+        )
+    }
+
     /// Record DFlash-2 context projection (`DF_TAPS -> fc -> hidden_norm -> 5L k/v -> FP8 ring`).
     fn record_df_commit_ops(
         &mut self,
@@ -1553,8 +1690,8 @@ impl GlimmerEngine {
         Ok(())
     }
 
-    /// Record the 5-layer DFlash-2 draft + Q2 top-16 + CandidateSelector walk (`SCALAR_DRAFT_IDS[0..16]`).
-    fn record_df16_draft_ops(&mut self, hdr: &GlimmerHeader) -> Result<(), ExecError> {
+    /// Record the 5-layer DFlash-2 draft + Q2 top-16 + CandidateSelector walk/tree.
+    fn record_df16_draft_ops(&mut self, hdr: &GlimmerHeader, use_tree: bool) -> Result<(), ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let dfh = &hdr.dflash2;
@@ -1987,24 +2124,50 @@ impl GlimmerEngine {
             },
             true,
         )?;
-        self.push_k(
-            GlKernelId::DfSelectWalk,
-            [1, 1, 1],
-            [32, 1, 1],
-            &PGlDfSelectWalk {
-                draft_ids_out: sb + scratch::SCALAR_DRAFT_IDS,
-                scores_in: sb + scratch::DF_PAIR_SCORES,
-                cand_ids: sb + scratch::DF_CAND_ID,
-                anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
-                inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
-                seed_ptr: sb + scratch::SCALAR_SEED,
-                out_mult: 1.0,
-                softcap: 0.0,
-                num_slots: DF_NUM_DRAFTS as u32,
-                _pad: 0,
-            },
-            true,
-        )?;
+        if use_tree {
+            self.push_k(
+                GlKernelId::DfTreeBuild,
+                [1, 1, 1],
+                [32, 1, 1],
+                &PGlDfTreeBuild {
+                    tree_tok: sb + scratch::SCALAR_TREE_TOK,
+                    tree_parent: sb + scratch::SCALAR_TREE_PARENT,
+                    tree_depth: sb + scratch::SCALAR_TREE_DEPTH,
+                    tree_anc_mask: sb + scratch::SCALAR_TREE_ANC_MASK,
+                    tree_seed: sb + scratch::SCALAR_TREE_SEED,
+                    tree_inv_temp: sb + scratch::SCALAR_TREE_INV_TEMP,
+                    scores_in: sb + scratch::DF_PAIR_SCORES,
+                    cand_ids: sb + scratch::DF_CAND_ID,
+                    anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
+                    inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                    seed_ptr: sb + scratch::SCALAR_SEED,
+                    out_mult: 1.0,
+                    softcap: 0.0,
+                    num_slots: DF_NUM_DRAFTS as u32,
+                    _pad: 0,
+                },
+                true,
+            )?;
+        } else {
+            self.push_k(
+                GlKernelId::DfSelectWalk,
+                [1, 1, 1],
+                [32, 1, 1],
+                &PGlDfSelectWalk {
+                    draft_ids_out: sb + scratch::SCALAR_DRAFT_IDS,
+                    scores_in: sb + scratch::DF_PAIR_SCORES,
+                    cand_ids: sb + scratch::DF_CAND_ID,
+                    anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
+                    inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                    seed_ptr: sb + scratch::SCALAR_SEED,
+                    out_mult: 1.0,
+                    softcap: 0.0,
+                    num_slots: DF_NUM_DRAFTS as u32,
+                    _pad: 0,
+                },
+                true,
+            )?;
+        }
         Ok(())
     }
 
@@ -2040,36 +2203,114 @@ impl GlimmerEngine {
         )
     }
 
-    /// Record the full single-submit DFlash-2 (`block_size=16`) draft + target verify + accept + ring commit graph!
+    /// Record the full single-submit DFlash-2 spec graph:
+    /// - When Basalt Q2 + tree_kv are active (default): B=32 Bilinear Lattice Draft Tree
+    ///   (16-node spine + 16 optimal off-spine forks -> 1x backbone verify -> DfTreeAccept -> TreeKvCompact -> DFlash-2 commit).
+    /// - Otherwise: classic linear B=16 fallback.
     fn record_df16_spec_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
-        let b16_ptr = sb + scratch::SCALAR_DF_BATCH_16;
         let pos_ptr = sb + scratch::SCALAR_POS;
+        let use_tree = self.lm_head_q2_va != 0 && self.swa_tree_kv_va != 0;
         let start = self.begin_pdl_slice();
 
-        self.record_df16_draft_ops(hdr)?;
+        if use_tree {
+            let b32_ptr = sb + scratch::SCALAR_DF_BATCH_32;
+            self.record_df16_draft_ops(hdr, true)?;
 
-        // 4. Target B=16 verification directly from on-GPU SCALAR_DRAFT_IDS[0..15] (normed embeddings!)
-        self.push_k(
-            GlKernelId::EmbedLookupNvfp4,
-            [DF_BLOCK_SIZE as u32, 1, 1],
-            [256, 1, 1],
-            &PGlEmbedLookupNvfp4 {
-                out_f32: sb + scratch::RES,
-                tok_ids: sb + scratch::SCALAR_DRAFT_IDS,
-                w_data: wb + hdr.embed_data_off,
-                w_scales: wb + hdr.embed_scale_off,
-                batch_ptr: b16_ptr,
-                w_s2: hdr.embed_s2,
-                apply_norm: 1,
-                hidden_size: HIDDEN_SIZE as u32,
-                vocab_size: VOCAB_SIZE as u32,
-            },
-            true,
-        )?;
-        self.record_target_layers(hdr, BodyKind::Verify16, DF_BLOCK_SIZE as u32, b16_ptr, pos_ptr, true)?;
-        self.record_df16_tail_ops(hdr)?;
+            // 4. Target B=32 tree verification directly from on-GPU SCALAR_TREE_TOK[0..31]
+            self.push_k(
+                GlKernelId::EmbedLookupNvfp4,
+                [32, 1, 1],
+                [256, 1, 1],
+                &PGlEmbedLookupNvfp4 {
+                    out_f32: sb + scratch::RES,
+                    tok_ids: sb + scratch::SCALAR_TREE_TOK,
+                    w_data: wb + hdr.embed_data_off,
+                    w_scales: wb + hdr.embed_scale_off,
+                    batch_ptr: b32_ptr,
+                    w_s2: hdr.embed_s2,
+                    apply_norm: 1,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    vocab_size: VOCAB_SIZE as u32,
+                },
+                true,
+            )?;
+            self.record_target_layers(hdr, BodyKind::Verify32, 32, b32_ptr, pos_ptr, true)?;
+            self.record_lm_head_sample_tree32(hdr)?;
+            self.push_k(
+                GlKernelId::DfTreeAccept,
+                [1, 1, 1],
+                [32, 1, 1],
+                &PGlDfTreeAccept {
+                    tree_tok: sb + scratch::SCALAR_TREE_TOK,
+                    tree_parent: sb + scratch::SCALAR_TREE_PARENT,
+                    target_out_tok: sb + scratch::SCALAR_TREE_OUT_TOK,
+                    out_tok_emit: sb + scratch::SCALAR_OUT_TOK,
+                    accept_path: sb + scratch::SCALAR_TREE_ACCEPT_PATH,
+                    pos_ptr,
+                    accept_out: sb + scratch::SCALAR_DF_ACCEPT,
+                    anchor_out: sb + scratch::SCALAR_DF_ANCHOR,
+                    commit_b_out: sb + scratch::SCALAR_DF_COMMIT_B,
+                    commit_pos_out: sb + scratch::SCALAR_DF_COMMIT_POS,
+                    ctx_len_inout: sb + scratch::SCALAR_DF_CTX_LEN,
+                    tree_size: 32,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::TreeKvCompact,
+                [57, DF_BLOCK_SIZE as u32, 1],
+                [256, 1, 1],
+                &PGlTreeKvCompact {
+                    swa_slots: self.swa_slots_va,
+                    swa_tree_kv: self.swa_tree_kv_va,
+                    glb_slots: self.global_slots_va,
+                    glb_tree_kv: self.glb_tree_kv_va,
+                    df_taps_dst: sb + scratch::DF_TAPS,
+                    df_taps_src: sb + scratch::DF_TAPS + (32 * 5 * HIDDEN_SIZE * 4) as u64,
+                    accept_path: sb + scratch::SCALAR_TREE_ACCEPT_PATH,
+                    accept_out: sb + scratch::SCALAR_DF_ACCEPT,
+                    commit_pos_ptr: sb + scratch::SCALAR_DF_COMMIT_POS,
+                    active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                    glb_slot_stride: self.global_slot_bytes,
+                    glb_layer_stride: self.global_layer_bytes,
+                },
+                true,
+            )?;
+            self.record_df_commit_ops(
+                hdr,
+                sb + scratch::SCALAR_DF_COMMIT_B,
+                sb + scratch::SCALAR_DF_COMMIT_POS,
+                DF_BLOCK_SIZE as u32,
+                false,
+            )?;
+        } else {
+            let b16_ptr = sb + scratch::SCALAR_DF_BATCH_16;
+            self.record_df16_draft_ops(hdr, false)?;
+
+            // 4. Target B=16 verification directly from on-GPU SCALAR_DRAFT_IDS[0..15] (normed embeddings!)
+            self.push_k(
+                GlKernelId::EmbedLookupNvfp4,
+                [DF_BLOCK_SIZE as u32, 1, 1],
+                [256, 1, 1],
+                &PGlEmbedLookupNvfp4 {
+                    out_f32: sb + scratch::RES,
+                    tok_ids: sb + scratch::SCALAR_DRAFT_IDS,
+                    w_data: wb + hdr.embed_data_off,
+                    w_scales: wb + hdr.embed_scale_off,
+                    batch_ptr: b16_ptr,
+                    w_s2: hdr.embed_s2,
+                    apply_norm: 1,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    vocab_size: VOCAB_SIZE as u32,
+                },
+                true,
+            )?;
+            self.record_target_layers(hdr, BodyKind::Verify16, DF_BLOCK_SIZE as u32, b16_ptr, pos_ptr, true)?;
+            self.record_df16_tail_ops(hdr)?;
+        }
 
         self.end_pdl_slice(start)
     }
@@ -2077,7 +2318,7 @@ impl GlimmerEngine {
     /// Standalone 5-layer DFlash-2 draft graph (used per lane before batched 52L multi-slot verify).
     fn record_df16_draft_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
         let start = self.begin_pdl_slice();
-        self.record_df16_draft_ops(hdr)?;
+        self.record_df16_draft_ops(hdr, false)?;
         self.end_pdl_slice(start)
     }
 
@@ -2217,11 +2458,11 @@ impl GlimmerEngine {
                 self.push_k(GlKernelId::QkNormRopeCache, [34, 16, 1], [128, 1, 1],
                     &PGlQkNormRopeCache { q_rot_out: sb + scratch::Q_ROT, kv_cache_layer: kv0, qkvg_in: sb + scratch::QKVG_OUT,
                         pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT, slot_kv_stride: s_kv,
-                        is_swa: 1, swa_window: SWA_WINDOW as u32, rope_inv_step: ROPE_INV_STEP_500K, eps: RMS_NORM_EPS }, true)?;
+                        tree_depth_ptr: 0, is_swa: 1, swa_window: SWA_WINDOW as u32, rope_inv_step: ROPE_INV_STEP_500K, eps: RMS_NORM_EPS }, true)?;
                 self.push_k(GlKernelId::GqaVerSplitk, [KV_HEADS as u32, 2, 16], [256, 1, 1],
                     &PGlGqaVerSplitk { partial_out: sb + scratch::SPLITK_PARTIAL, q_rot: sb + scratch::Q_ROT, kv_cache_layer: kv0,
                         pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT, slot_kv_stride: s_kv,
-                        num_splits: 16, is_swa: 1, swa_window: SWA_WINDOW as u32, attn_scale: QK_ATTN_SCALE }, true)?;
+                        tree_kv_layer: 0, tree_anc_ptr: 0, num_splits: 16, is_swa: 1, swa_window: SWA_WINDOW as u32, attn_scale: QK_ATTN_SCALE }, true)?;
                 self.push_k(GlKernelId::GqaReduceGate, [Q_HEADS as u32, 16, 1], [128, 1, 1],
                     &PGlGqaReduceGate { attn_out: sb + scratch::ACT_NVFP4_DATA, partial_in: sb + scratch::SPLITK_PARTIAL,
                         qkvg_in: sb + scratch::QKVG_OUT, batch_ptr: b16, num_splits: 16, _pad: 1 }, true)?;

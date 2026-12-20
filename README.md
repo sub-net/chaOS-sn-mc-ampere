@@ -10,10 +10,10 @@ No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Py
 | --- | ---: | --- |
 | Text + DFlash-2 NVFP4 weights | `16.34 GiB` | Same `CHGL4NV4` v1 file as `chaOS-sn-mc-blackwell` |
 | 50-layer ViT (optional) | `1.62 GiB` | `0 GiB` for text-only |
-| Basalt Q2 LM head + scratch | `0.77 GiB` | `401 MiB` Q2 proxy + `384 MiB` shared scratch |
-| KV cache (`128K` ctx, 1 slot) | `~1.71 GiB` | `78 MiB` SWA + `1.59 GiB` Global + `40 MiB` BF16 DF2 ring |
+| Basalt Q2 LM head + scratch + Tree KV | `0.77 GiB` | `401 MiB` Q2 proxy + `384 MiB` scratch + `1.4 MiB` B=32 tree KV |
+| KV cache (`128K` ctx, 1 slot, MpFA QK4V8) | `~0.83 GiB` | `78 MiB` SWA + `711 MiB` Global QK4V8 (`448 B/row`) + `40 MiB` DF2 ring |
 | GSP-RM + QMD + MMU overhead | `~0.80 GiB` | R620 GMCAPI / SEC2 WPR2 |
-| **Total (full stack)** | **`~21.2 GiB`** | Fits in `24 GiB` RTX 3090 (`~2.8 GiB` free) |
+| **Total (full stack)** | **`~20.4 GiB`** | Fits up to `4` concurrent active slots + Host DDR5 prefix spill on `24 GiB` RTX 3090 |
 
 On a 10 GiB RTX 3080 (`GA102` bring-up card), validate `chaos-drv-ga102` and `sm_86` kernels with a truncated 16-layer `CHGL4NV4` slice (`~6 GiB`).
 
@@ -74,21 +74,22 @@ Verified end-to-end on an ASUS RTX 3090 (24 GiB, Proxmox VE VM `9101`, GSP `620.
 `host-proxy` exposes live zero-reboot clock tuning on `GET /v1/admin/clocks` and `POST /v1/admin/clocks`.
 Startup environment variables (`CHAOS_GPCCLK_OFFSET_MHZ`, `CHAOS_MCLK_OFFSET_MHZ`, `CHAOS_GPCCLK_MAX_MHZ`) also apply offsets automatically on boot and reattach.
 
-## Kernel and Driver Verification
+## Kernel and Driver Verification (`v0.7.0`)
 
-- **50 / 50 `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA 13.5 (`CHGLKERN` v1, `1,130,496 B`, zero stack, zero spills, zero `CALL.ABS`, static smem `<= 49,152 B`).
-- **NVFP4 GEMM parity (RTX 3080 vs FP64 CPU):** W4A4 `rel_l2 = 3.92e-08` to `4.24e-08`. W4A16 (`BN=64, BK=256`, `Split-K=3` on `w_o`/`w_down`) `rel_l2 = 6.47e-04`.
-- **Attention, drafter, and LM head parity:** persistent decode matvec `rel_l2 = 4.76e-04`, GQA decode `rel_l2 = 2.79e-03`, GQA prefill `rel_l2 = 3.52e-03`, ViT MXFP8 `rel_l2 = 3.23e-04`, DFlash-2 walk `16/16` exact, Basalt Q2 LM head ranked `#1`.
+- **54 / 54 `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v5, `1,383,424 B`, zero stack, zero spills, zero `CALL.ABS`, zero `cmem[2]`, static smem `<= 49,152 B`).
+- **NVFP4 GEMM parity (vs FP64 CPU):** W4A16 prefill (`BM=128, BN=128, BK=32`, 3-stage `cp.async`) `rel_l2 = 6.47e-04`, W4A16 `B=16`/`B=32` tree (`2`-stage `49,152 B` smem, `Split-K=3` on `w_o`/`w_down`) `rel_l2 = 6.33e-04` to `6.47e-04`, W4A4 `rel_l2 = 3.92e-08` to `4.24e-08`.
+- **Attention, tree drafter, and LM head parity:** `Q_TILE=8` shared-KV FlashAttention-2 (`rel_l2 = 3.40e-03`), `Q_TILE=8` FlashDecoding Split-K (`3.40e-03` SWA, `4.24e-03` `B=32` tree mask, `4.15e-08` Global MpFA QK4V8 WHT-16 cross-kernel parity), `B=32` Bilinear Lattice Draft Tree (`DForkTree + PRESTO` + Zero Entropy Spec + `TreeKvCompact`) exact match, Basalt Q2 `B=32` LM head ranked `#1`.
 - **`chaos-drv-ga102` (`chaOS`):** `28/28` unit tests pass. Covers VBIOS PROM, `FWSEC-FRTS`, SEC2 `booter_load` and `booter_unload`, R620 and R580 GSP-RM, 5-level 49-bit MMU V2, CE `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 `0xC797`, R620 clock offsets, `CONTINUATION_RECORD` (`0x47`), Speed-Select, and RUSD telemetry.
-- **Unikernel and `host-proxy`:** `24/24` `host-proxy` tests and all Python tool self-tests pass. QEMU PVH direct-boot completes cold boot, `InfoResponse`, 5x `ping` (`93.37 us` avg RTT), `status`, and clean `shutdown` in `85.6 ms`.
+- **Unikernel and `host-proxy`:** `35/35` host tests (`inference` + `host-proxy`) and all Python tool self-tests pass. QEMU PVH direct-boot completes cold boot, `InfoResponse`, 5x `ping`, `status`, and clean `shutdown` in `<100 ms`.
 
 ## Bring-Up Milestones
 
 1. **Stage 0 (done):** `chaos-drv-ga102` silicon probe, BAR0 PRAMIN VRAM, 5-level MMU V2, `NVC7C0_QMDV03_00`, and Speed-Select probe.
-2. **Stage 1 (done):** 50 `kernels/glimmer_sm86.cu` kernels compiled zero-spill and parity-tested on RTX 3080 (`GA102`).
+2. **Stage 1 (done):** `kernels/glimmer_sm86.cu` kernels compiled zero-spill and parity-tested on live silicon.
 3. **Stage 2 (done):** `chaos-drv-ga102` `FWSEC-FRTS`, SEC2 booters, GSP-RM R620 and R580, MMU V2, CE `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 golden context, and `AmpereRuntime`.
 4. **Stage 3 (done):** 52-layer `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 engine, `host-proxy` OpenAI HTTP/SSE server, CI release builds, and QEMU PVH smoke test.
-5. **Stage 4 (done, `v0.5.7`):** Live RTX 3090 (`24 GiB`) cold boot, Switchyard inference, `BM=64` prefill tuning, 82-SM `down_sk=3`, R620 clock control, `0x2080_E0AF` GPCCLK ceiling, and `host-proxy` auto-reattach.
+5. **Stage 4 (done, `v0.5.7`–`v0.5.8`):** Live RTX 3090 (`24 GiB`) cold boot, Switchyard inference, 3-stage W4A16 `HMMA` prefill (`3x` faster at `B=512`), R620 live clock control, and `host-proxy` auto-reattach.
+6. **Stage 5 (done, `v0.6.0`–`v0.7.0`):** Full Blackwell `v2`–`v5` feature parity on `sm_86`: MpFA QK4V8 WHT-16 Global KV (`4` active slots on 24 GiB), `Q_TILE=8` Shared-KV FA2 + FlashDecoding Split-K, Zero Entropy Spec (`ZE`), Host DDR5 prefix cache spill, and `B=32` Bilinear Lattice Draft Tree (`DForkTree + PRESTO`).
 
 ## License
 

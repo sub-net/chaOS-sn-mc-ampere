@@ -245,6 +245,36 @@ def main() -> int:
     assert rel_f16_sk2 < 5e-3, f"w4a16 x_f16+SplitK2 mismatch: {rel_f16_sk2}"
     cu.free(d_xf16); cu.free(d_out_sk2)
 
+    # W4A16 B=32 (Verify32 Bilinear Lattice Draft Tree: x_f32 + x_f16 + Split-K=2)
+    M32 = 32
+    x32_f32 = rng.standard_normal((M32, K)).astype(np.float32) * 1.5
+    x32_f16 = (x32_f32 * 0.25).astype(np.float16)
+    ref_w4a16_32 = x32_f32.astype(np.float64) @ wq_f64.T
+    d_x32 = cu.alloc(x32_f32.nbytes); cu.htod(d_x32, x32_f32)
+    d_x32_16 = cu.alloc(x32_f16.nbytes); cu.htod(d_x32_16, x32_f16)
+    d_b32 = cu.alloc(4); cu.htod(d_b32, np.array([M32], dtype=np.uint32))
+    d_o32 = cu.alloc(2 * M32 * N * 4)
+    cu.launch(
+        cu.func("k_gl_nvfp4_w4a16_gemm_b16"), ((N + 63) // 64, 1, 1), (256, 1, 1),
+        [d_o32, d_x32, d_wd, d_ws, d_b32, ctypes.c_uint32(N), ctypes.c_uint32(K),
+         ctypes.c_float(float(w_s2)), ctypes.c_uint32(N)],
+    )
+    cu.sync()
+    got32 = np.empty((M32, N), dtype=np.float32); cu.dtoh(got32, d_o32)
+    rel32_f32 = float(np.linalg.norm(got32 - ref_w4a16_32) / np.linalg.norm(ref_w4a16_32))
+    cu.launch(
+        cu.func("k_gl_nvfp4_w4a16_gemm_b16"), ((N + 63) // 64, 2, 1), (256, 1, 1),
+        [d_o32, d_x32_16, d_wd, d_ws, d_b32, ctypes.c_uint32(N), ctypes.c_uint32(K),
+         ctypes.c_float(float(w_s2)), ctypes.c_uint32(N | 0x80000000)],
+    )
+    cu.sync()
+    got32_sk2 = np.empty((2, M32, N), dtype=np.float32); cu.dtoh(got32_sk2, d_o32)
+    rel32_f16 = float(np.linalg.norm((got32_sk2[0] + got32_sk2[1]) - ref_w4a16_32) / np.linalg.norm(ref_w4a16_32))
+    print(f"[parity] {'w4a16_b32 (f32 / f16+sk2)':26s} rel_l2={rel32_f32:.2e} / {rel32_f16:.2e} (B=32 tree GEMM OK)")
+    assert rel32_f32 < 5e-3 and rel32_f16 < 5e-3, f"w4a16_b32 mismatch: f32={rel32_f32}, f16={rel32_f16}"
+    for p in (d_x32, d_x32_16, d_b32, d_o32):
+        cu.free(p)
+
     # 2. Test ViT MXFP8 quant + GEMM (k_gl_vis_quant_mxfp8 + k_gl_vis_mxfp8_gemm)
     VM, VN, VK = 64, 128, 256
     vx = rng.standard_normal((VM, VK)).astype(np.float32) * 1.2
@@ -426,7 +456,7 @@ def main() -> int:
     # --- SWA (BF16 KV + NeoX RoPE) ---
     cu.launch(
         cu.func("k_gl_qk_norm_rope_cache"), (34, AB, 1), (128, 1, 1),
-        [da_qrot, da_kv, da_qkvg, da_pos, da_b, da_slot, ctypes.c_uint64(0),
+        [da_qrot, da_kv, da_qkvg, da_pos, da_b, da_slot, ctypes.c_uint64(0), ctypes.c_uint64(0),
          ctypes.c_uint32(1), ctypes.c_uint32(2048), ctypes.c_float(rope_inv_step), ctypes.c_float(1e-5)],
     )
     cu.launch(
@@ -453,6 +483,7 @@ def main() -> int:
     cu.launch(
         cu.func("k_gl_gqa_ver_splitk"), (2, (AB + 7) // 8, 16), (256, 1, 1),
         [da_part, da_qrot, da_kv, da_pos, da_b, da_slot, ctypes.c_uint64(0),
+         ctypes.c_uint64(0), ctypes.c_uint64(0),
          ctypes.c_uint32(16), ctypes.c_uint32(1), ctypes.c_uint32(2048), ctypes.c_float(qk_scale)],
     )
     cu.launch(
@@ -512,7 +543,7 @@ def main() -> int:
     # --- Global-NoPE (MpFA QK4V8 + WHT-16, 448 B/row!) ---
     cu.launch(
         cu.func("k_gl_qk_norm_rope_cache"), (34, AB, 1), (128, 1, 1),
-        [da_qrot, da_kv_glb, da_qkvg, da_pos, da_b, da_slot, ctypes.c_uint64(0),
+        [da_qrot, da_kv_glb, da_qkvg, da_pos, da_b, da_slot, ctypes.c_uint64(0), ctypes.c_uint64(0),
          ctypes.c_uint32(0), ctypes.c_uint32(2048), ctypes.c_float(rope_inv_step), ctypes.c_float(1e-5)],
     )
     cu.launch(
@@ -533,6 +564,7 @@ def main() -> int:
     cu.launch(
         cu.func("k_gl_gqa_ver_splitk"), (2, (AB + 7) // 8, 32), (256, 1, 1),
         [da_part, da_qrot, da_kv_glb, da_pos, da_b, da_slot, ctypes.c_uint64(0),
+         ctypes.c_uint64(0), ctypes.c_uint64(0),
          ctypes.c_uint32(32), ctypes.c_uint32(0), ctypes.c_uint32(2048), ctypes.c_float(qk_scale)],
     )
     cu.launch(
@@ -554,6 +586,86 @@ def main() -> int:
     # while pf_qt8 vs ver_sk32 must agree to <1e-5 and dec_sk vs ver_sk32 to <5e-3!
     assert rel_g_pf < 0.18 and rel_g_vsk < 0.18 and rel_g_sk < 0.18
     assert rel_g_cross < 1e-5 and rel_g_sk_vsk < 5e-3, f"Global MpFA kernel disagreement: pf/vsk={rel_g_cross}, sk/vsk={rel_g_sk_vsk}"
+
+    # --- B=32 Bilinear Lattice Tree Attention (prefix pos0=16 + 32-node branching tree SWA) ---
+    # Reuse da_kv (prefix 0..15 already populated above!) + dedicated 32-row tree KV
+    TB = 32
+    t_qkvg = (rng.standard_normal((TB, 8704)) * 0.5).astype(np.float32)
+    # Build a valid 32-node tree: nodes 0..15 spine (parent i-1), nodes 16..31 fork off spine nodes 0..15
+    t_parent = np.zeros(TB, dtype=np.uint32)
+    t_depth = np.zeros(TB, dtype=np.uint32)
+    t_anc = np.zeros(TB, dtype=np.uint32)
+    t_anc[0] = 1
+    for i in range(1, 16):
+        t_parent[i] = i - 1
+        t_depth[i] = i
+        t_anc[i] = t_anc[i - 1] | (1 << i)
+    for i in range(16, 32):
+        p = i - 16
+        t_parent[i] = p
+        t_depth[i] = t_depth[p] + 1
+        t_anc[i] = t_anc[p] | (1 << i)
+    dt_qkvg = cu.alloc(t_qkvg.nbytes); cu.htod(dt_qkvg, t_qkvg)
+    dt_qrot = cu.alloc(TB * 4096 * 4)
+    dt_tkv = cu.alloc(TB * 1024)
+    dt_part = cu.alloc(TB * 32 * 16 * 130 * 4)
+    dt_out = cu.alloc(TB * 4096 * 4)
+    dt_depth = cu.alloc(t_depth.nbytes); cu.htod(dt_depth, t_depth)
+    dt_anc = cu.alloc(t_anc.nbytes); cu.htod(dt_anc, t_anc)
+    dt_pos = cu.alloc(4); cu.htod(dt_pos, np.array([AB], dtype=np.uint32))
+    dt_b32 = cu.alloc(4); cu.htod(dt_b32, np.array([TB], dtype=np.uint32))
+    cu.launch(
+        cu.func("k_gl_qk_norm_rope_cache"), (34, TB, 1), (128, 1, 1),
+        [dt_qrot, dt_tkv, dt_qkvg, dt_pos, dt_b32, da_slot, ctypes.c_uint64(0), dt_depth,
+         ctypes.c_uint32(1), ctypes.c_uint32(2048), ctypes.c_float(rope_inv_step), ctypes.c_float(1e-5)],
+    )
+    cu.launch(
+        cu.func("k_gl_gqa_ver_splitk"), (2, 4, 16), (256, 1, 1),
+        [dt_part, dt_qrot, da_kv, dt_pos, dt_b32, da_slot, ctypes.c_uint64(0), dt_tkv, dt_anc,
+         ctypes.c_uint32(16), ctypes.c_uint32(1), ctypes.c_uint32(2048), ctypes.c_float(qk_scale)],
+    )
+    cu.launch(
+        cu.func("k_gl_gqa_reduce_gate"), (32, TB, 1), (128, 1, 1),
+        [dt_out, dt_part, dt_qkvg, dt_b32, ctypes.c_uint32(16), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    got_t32 = np.empty((TB, 4096), dtype=np.float32); cu.dtoh(got_t32, dt_out)
+    # Exact FP64 tree reference (prefix 0..AB-1 + tree ancestors in t_anc[r] with RoPE at AB + t_depth[r])
+    tq_raw = t_qkvg[:, :4096].reshape(TB, 32, 128).astype(np.float64)
+    tk_raw = t_qkvg[:, 4096:4352].reshape(TB, 2, 128).astype(np.float64)
+    tv_raw = t_qkvg[:, 4352:4608].reshape(TB, 2, 128).astype(np.float64)
+    tg_raw = t_qkvg[:, 4608:8704].astype(np.float64)
+    tq_n = tq_raw / np.sqrt(np.mean(tq_raw * tq_raw, axis=-1, keepdims=True) + 1e-5)
+    tk_n = tk_raw / np.sqrt(np.mean(tk_raw * tk_raw, axis=-1, keepdims=True) + 1e-5)
+    t_pos_arr = (AB + t_depth.astype(np.float64))[:, None]
+    t_ang = t_pos_arr * freqs[None, :]
+    t_cs, t_sn = np.cos(t_ang), np.sin(t_ang)
+    def apply_neox_t(x):
+        x0, x1 = x[..., :64], x[..., 64:]
+        return np.concatenate([x0 * t_cs[:, None, :] - x1 * t_sn[:, None, :], x1 * t_cs[:, None, :] + x0 * t_sn[:, None, :]], axis=-1)
+    tq_r = apply_neox_t(tq_n)
+    tk_r = apply_neox_t(tk_n)
+    k_all = np.concatenate([k_r, tk_r], axis=0)   # [AB+TB, 2, 128]
+    v_all = np.concatenate([v_raw, tv_raw], axis=0)
+    ref_t32 = np.zeros((TB, 32, 128), dtype=np.float64)
+    for r in range(TB):
+        valid_cols = list(range(AB)) + [AB + c for c in range(TB) if (int(t_anc[r]) >> c) & 1]
+        for kv_h in range(2):
+            kk = k_all[valid_cols, kv_h, :]
+            vv = v_all[valid_cols, kv_h, :]
+            for g_i in range(16):
+                qh = kv_h * 16 + g_i
+                sc = (tq_r[r, qh, :] @ kk.T) * qk_scale
+                pr = np.exp(sc - np.max(sc))
+                pr /= np.sum(pr)
+                ref_t32[r, qh, :] = pr @ vv
+    ref_t32_gated = ref_t32.reshape(TB, 4096) * (1.0 / (1.0 + np.exp(-tg_raw)))
+    rel_t32 = float(np.linalg.norm(got_t32 - ref_t32_gated) / np.linalg.norm(ref_t32_gated))
+    print(f"[parity] {'k_gl_gqa_ver_splitk TREE32':26s} rel_l2={rel_t32:.2e} (B=32 tree mask vs FP64 ref)")
+    assert rel_t32 < 5e-3, f"TREE32 GQA mismatch: {rel_t32}"
+    for p in (dt_qkvg, dt_qrot, dt_tkv, dt_part, dt_out, dt_depth, dt_anc, dt_pos, dt_b32):
+        cu.free(p)
+
     for p in (da_qkvg, da_qrot, da_kv, da_kv_glb, da_part, da_out_sk, da_out_pf, da_out_f16, da_out_vsk, da_out_vsk16, da_pos, da_b, da_slot):
         cu.free(p)
 
@@ -633,6 +745,82 @@ def main() -> int:
         assert int(got_ze1[e + 1]) in cand_ids_h[e].tolist(), f"ZE picked invalid cand at {e}"
     ze_diff = sum(1 for a, b in zip(got_ze1.tolist(), ref_draft) if a != b)
     print(f"[parity] {'k_gl_df_select_walk (ZE)':26s} deterministic=True diff_vs_greedy={ze_diff}/15 (ZE Gumbel OK)")
+
+    # Verify [51] k_gl_df_tree_build + [52] k_gl_df_tree_accept + [53] k_gl_tree_kv_compact!
+    d_ttok = cu.alloc(32 * 4); d_tpar = cu.alloc(32 * 4); d_tdep = cu.alloc(32 * 4)
+    d_tanc = cu.alloc(32 * 4); d_tsd = cu.alloc(32 * 8); d_tit = cu.alloc(32 * 4)
+    cu.launch(
+        cu.func("k_gl_df_tree_build"), (1, 1, 1), (32, 1, 1),
+        [d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, ddf_sc, ddf_ci, ddf_anc,
+         ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_float(1.0), ctypes.c_float(0.0),
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    ttok_h = np.empty(32, dtype=np.uint32); tpar_h = np.empty(32, dtype=np.uint32)
+    tdep_h = np.empty(32, dtype=np.uint32); tanc_h = np.empty(32, dtype=np.uint32)
+    cu.dtoh(ttok_h, d_ttok); cu.dtoh(tpar_h, d_tpar); cu.dtoh(tdep_h, d_tdep); cu.dtoh(tanc_h, d_tanc)
+    # Spine nodes 0..15 MUST match exact linear ref_draft, and all nodes 16..31 must satisfy parent[i] < i + valid anc_mask!
+    assert ttok_h[:16].tolist() == ref_draft, f"Tree spine != linear walk: {ttok_h[:16].tolist()} vs {ref_draft}"
+    for i in range(1, 32):
+        p = int(tpar_h[i])
+        assert p < i and int(tdep_h[i]) == int(tdep_h[p]) + 1
+        assert int(tanc_h[i]) == (int(tanc_h[p]) | (1 << i))
+    # Plant a target sequence that takes an off-spine fork node (node 16!) to prove fork acceptance > linear!
+    fork_p = int(tpar_h[16])
+    # Build path from 0 -> ... -> fork_p -> 16
+    fork_path = []
+    c = 16
+    while c != 0:
+        fork_path.append(c)
+        c = int(tpar_h[c])
+    fork_path.append(0)
+    fork_path.reverse()
+    tgt_tok = np.full(32, 99999, dtype=np.uint32)
+    for k_i in range(len(fork_path) - 1):
+        tgt_tok[fork_path[k_i]] = ttok_h[fork_path[k_i + 1]]
+    tgt_tok[16] = 77777  # bonus token after fork node 16
+    d_tgt = cu.alloc(32 * 4); cu.htod(d_tgt, tgt_tok)
+    d_emit = cu.alloc(16 * 4); d_apath = cu.alloc(16 * 4)
+    d_tpos = cu.alloc(4); cu.htod(d_tpos, np.array([100], dtype=np.uint32))
+    d_tacc = cu.alloc(4); d_tanchor = cu.alloc(4); d_tcb = cu.alloc(4); d_tcpos = cu.alloc(4); d_tctx = cu.alloc(4)
+    cu.launch(
+        cu.func("k_gl_df_tree_accept"), (1, 1, 1), (32, 1, 1),
+        [d_ttok, d_tpar, d_tgt, d_emit, d_apath, d_tpos, d_tacc, d_tanchor, d_tcb, d_tcpos, d_tctx,
+         ctypes.c_uint32(32), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    acc_h = np.empty(1, dtype=np.uint32); anc_h = np.empty(1, dtype=np.uint32)
+    apath_h = np.empty(16, dtype=np.uint32); emit_h = np.empty(16, dtype=np.uint32)
+    cu.dtoh(acc_h, d_tacc); cu.dtoh(anc_h, d_tanchor); cu.dtoh(apath_h, d_apath); cu.dtoh(emit_h, d_emit)
+    assert int(acc_h[0]) == len(fork_path) and int(anc_h[0]) == 77777
+    assert apath_h[:len(fork_path)].tolist() == fork_path
+    # Verify [53] k_gl_tree_kv_compact copies accepted path rows cleanly into SWA, Global, and DF_TAPS
+    d_swa_sl = cu.alloc(39 * 2048 * 1024); d_swa_tk = cu.alloc(39 * 32 * 1024)
+    d_glb_sl = cu.alloc(13 * 256 * 448);   d_glb_tk = cu.alloc(13 * 32 * 448)
+    d_taps_d = cu.alloc(16 * 5 * 6656 * 4); d_taps_s = cu.alloc(32 * 5 * 6656 * 4)
+    d_sl0 = cu.alloc(4); cu.htod(d_sl0, np.array([0], dtype=np.uint32))
+    # Fill distinct marker bytes in swa_tree_kv[layer=7, node=16] and glb_tree_kv[layer=3, node=16]
+    swa_mark = np.full(1024, 0x5A, dtype=np.uint8)
+    glb_mark = np.full(448, 0xA5, dtype=np.uint8)
+    cu.htod(ctypes.c_uint64(d_swa_tk.value + (7 * 32 + 16) * 1024), swa_mark)
+    cu.htod(ctypes.c_uint64(d_glb_tk.value + (3 * 32 + 16) * 448), glb_mark)
+    cu.launch(
+        cu.func("k_gl_tree_kv_compact"), (57, 16, 1), (256, 1, 1),
+        [d_swa_sl, d_swa_tk, d_glb_sl, d_glb_tk, d_taps_d, d_taps_s,
+         d_apath, d_tacc, d_tcpos, d_sl0,
+         ctypes.c_uint64(13 * 256 * 448), ctypes.c_uint64(256 * 448)],
+    )
+    cu.sync()
+    k_last = len(fork_path) - 1
+    got_swa_m = np.empty(1024, dtype=np.uint8)
+    got_glb_m = np.empty(448, dtype=np.uint8)
+    cu.dtoh(got_swa_m, ctypes.c_uint64(d_swa_sl.value + (7 * 2048 + 100 + k_last) * 1024))
+    cu.dtoh(got_glb_m, ctypes.c_uint64(d_glb_sl.value + (3 * 256 + 100 + k_last) * 448))
+    assert np.all(got_swa_m == 0x5A) and np.all(got_glb_m == 0xA5), "TreeKvCompact mismatch!"
+    print(f"[parity] {'DForkTree B=32+Accept+KV':26s} spine=16/16 fork_acc={int(acc_h[0])} compact=OK (v5 tree OK)")
+    for p in (d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, d_tgt, d_emit, d_apath, d_tpos, d_tacc,
+              d_tanchor, d_tcb, d_tcpos, d_tctx, d_swa_sl, d_swa_tk, d_glb_sl, d_glb_tk, d_taps_d, d_taps_s, d_sl0):
+        cu.free(p)
     cu.free(ddf_invt); cu.free(ddf_seed)
     for p in (ddf_sc, ddf_cv, ddf_ci, ddf_sh, ddf_pc, ddf_scb, ddf_anc, ddf_out):
         cu.free(p)
@@ -742,65 +930,48 @@ def main() -> int:
     for p in (d_dc_x, d_dc_part, d_dc_base, d_dc_f32, d_dc_f16, d_dc_coeff, d_res1, d_res2, d_ho1, d_ho2, d_sub1, d_sub2, d_nw):
         cu.free(p)
 
-    # 3. Live micro-benchmarks on exact Muse-Glimmer-1.5-30B projection shapes (B=1, B=16, B=128 on live GA102)
-    print("\n[bench] Muse-Glimmer-1.5-30B B=16 verify shapes (W4A4 vs W4A16 on live GA102, 100 KiB SMEM):")
+    # 3. Live micro-benchmarks on exact Muse-Glimmer-1.5-30B projection shapes (B=16 vs B=32 Tree!)
+    print("\n[bench] Muse-Glimmer-1.5-30B B=16 vs B=32 Tree verify shapes (W4A16 HMMA on live GA102):")
     shapes = [
         ("w_qkvg", 8704, 6656),
         ("w_o",    6656, 4096),
         ("w_gu",  39936, 6656),
         ("w_down", 6656, 19968),
     ]
-    BM = 16
-    b16 = np.array([BM], dtype=np.uint32)
-    d_b16 = cu.alloc(4)
-    cu.htod(d_b16, b16)
+    BM = 32
+    d_b16 = cu.alloc(4); cu.htod(d_b16, np.array([16], dtype=np.uint32))
+    d_b32 = cu.alloc(4); cu.htod(d_b32, np.array([32], dtype=np.uint32))
 
     b16_layer_us = 0.0
+    b32_layer_us = 0.0
     for label, sn, sk in shapes:
         w_bytes = sn * (sk // 2) + sn * (sk // 16)
         d_wd = cu.alloc(sn * (sk // 2))
         d_ws = cu.alloc(sn * (sk // 16))
-        d_xd = cu.alloc(BM * (sk // 2))
-        d_xs = cu.alloc(BM * (sk // 16))
-        d_xs2 = cu.alloc(BM * 4)
-        d_xf = cu.alloc(BM * sk * 4)
         d_xf16 = cu.alloc(BM * sk * 2)
         d_out = cu.alloc(4 * BM * sn * 4)
 
-        best_name, best_us = "", 1e9
-        cands = [
-            ("k_gl_nvfp4_w4a16_gemm_b16", "w4a16_b16 (x_f32)", ((sn + 63) // 64, 1, 1), (256, 1, 1), "f32"),
-            ("k_gl_nvfp4_w4a16_gemm_b16", "w4a16_b16 (x_f16)", ((sn + 63) // 64, 1, 1), (256, 1, 1), "f16"),
-        ]
-        if label == "w_o":
-            cands.append(("k_gl_nvfp4_w4a16_gemm_b16", "w4a16_b16 (x_f16+SplitK3)", ((sn + 63) // 64, 3, 1), (256, 1, 1), "f16"))
-        elif label == "w_down":
-            cands.append(("k_gl_nvfp4_w4a16_gemm_b16", "w4a16_b16 (x_f16+SplitK4)", ((sn + 63) // 64, 4, 1), (256, 1, 1), "f16"))
-        for kname, tag, grid, block, mode in cands:
-            fn = cu.func(kname)
-            xptr = d_xf16 if mode == "f16" else d_xf
-            sflag = (sn | 0x80000000) if mode == "f16" else sn
-            kargs = [d_out, xptr, d_wd, d_ws, d_b16, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sflag)]
-            for _ in range(5):
-                cu.launch(fn, grid, block, kargs)
+        sk_y = 3 if label in ("w_o", "w_down") else 1
+        fn = cu.func("k_gl_nvfp4_w4a16_gemm_b16")
+        grid = ((sn + 63) // 64, sk_y, 1)
+        sflag = sn | 0x80000000
+        times = {}
+        for btag, dbp in (("B=16", d_b16), ("B=32", d_b32)):
+            kargs = [d_out, d_xf16, d_wd, d_ws, dbp, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sflag)]
+            for _ in range(5): cu.launch(fn, grid, (256, 1, 1), kargs)
             cu.sync()
             iters = 40
             t0 = time.perf_counter()
-            for _ in range(iters):
-                cu.launch(fn, grid, block, kargs)
+            for _ in range(iters): cu.launch(fn, grid, (256, 1, 1), kargs)
             cu.sync()
-            us = (time.perf_counter() - t0) * 1e6 / iters
-            gbps = (w_bytes / 1e9) / (us / 1e6)
-            if us < best_us:
-                best_us = us
-                best_name = tag
-            print(f"  {label:6s} [{sn:5d}x{sk:5d}] {tag:26s}: {us:7.1f} us  ({gbps:6.1f} GB/s)")
-        b16_layer_us += best_us
-        print(f"  -> best {label}: {best_name} = {best_us:.1f} us ({(w_bytes/1e9)/(best_us/1e6):.1f} GB/s)")
-        for p in (d_wd, d_ws, d_xd, d_xs, d_xs2, d_xf, d_xf16, d_out):
+            times[btag] = (time.perf_counter() - t0) * 1e6 / iters
+        b16_layer_us += times["B=16"]
+        b32_layer_us += times["B=32"]
+        print(f"  {label:6s} [{sn:5d}x{sk:5d}] sk={sk_y} B=16: {times['B=16']:6.1f} us ({(w_bytes/1e9)/(times['B=16']/1e6):5.1f} GB/s) | B=32: {times['B=32']:6.1f} us ({(times['B=32']/times['B=16']):.2f}x)")
+        for p in (d_wd, d_ws, d_xf16, d_out):
             cu.free(p)
 
-    cu.free(d_b16)
+    cu.free(d_b16); cu.free(d_b32)
 
     # 4. B=1 decode matvec + B=128 prefill benchmark on live GA102
     print("\n[bench] Muse-Glimmer-1.5-30B B=1 matvec & B=128 prefill (hoisted E2M1 + full-rate FP16-acc MMA):")
@@ -865,20 +1036,20 @@ def main() -> int:
     print(f"  vit_qkv [ 4608x 1536] B=1024 MXFP8: {vis_us:7.1f} us ({vis_tflops:5.1f} TFLOPS)")
     for p in (dv_xd, dv_xs, dv_wd, dv_ws, dv_bias, dv_out, dv_b): cu.free(p)
 
-    # Full-vocab Basalt Q2 screen1 (202,048 x 6,656 -> 6,314 tiles, 400.8 MiB Q2 proxy!)
+    # Full-vocab Basalt Q2 screen1 (202,048 x 6,656 -> 6,314 tiles, 400.8 MiB Q2 proxy: B=16 vs B=32!)
     q_full_tiles = 202048 // 32
     q_full_gx = 680
     dq_wq = cu.alloc(q_full_tiles * (6656 // 64) * 32 * 16)
     dq_sc = cu.alloc(q_full_tiles * (6656 // 64) * 32 * 4)
-    dq_xi = cu.alloc((6656 // 32) * 16 * 8 * 4)
-    dq_xd = cu.alloc((6656 // 32) * 16 * 4)
-    dq_xs = cu.alloc((6656 // 32) * 16 * 4)
-    dq_cval = cu.alloc(16 * q_full_gx * 2 * 4)
-    dq_cid = cu.alloc(16 * q_full_gx * 2 * 4)
-    dq_scnt = cu.alloc(4); dq_invt = cu.alloc(4); dq_seed = cu.alloc(8)
+    dq_xi = cu.alloc((6656 // 32) * 32 * 8 * 4)
+    dq_xd = cu.alloc((6656 // 32) * 32 * 4)
+    dq_xs = cu.alloc((6656 // 32) * 32 * 4)
+    dq_cval = cu.alloc(32 * q_full_gx * 2 * 4)
+    dq_cid = cu.alloc(32 * q_full_gx * 2 * 4)
+    dq_scnt = cu.alloc(4); dq_invt = cu.alloc(32 * 4); dq_seed = cu.alloc(32 * 8)
     cu.htod(dq_scnt, np.array([16], dtype=np.uint32))
-    cu.htod(dq_invt, np.array([0.0], dtype=np.float32))
-    cu.htod(dq_seed, np.array([42], dtype=np.uint64))
+    cu.htod(dq_invt, np.zeros(32, dtype=np.float32))
+    cu.htod(dq_seed, np.full(32, 42, dtype=np.uint64))
     fn_q2 = cu.func("k_gl_lm_head_screen1_q2")
     q2_args = [dq_cval, dq_cid, dq_xi, dq_xd, dq_xs, dq_wq, dq_sc, dq_scnt, dq_invt, dq_seed,
                ctypes.c_float(1.0), ctypes.c_float(0.0), ctypes.c_uint32(16), ctypes.c_uint32(0),
@@ -889,8 +1060,17 @@ def main() -> int:
     for _ in range(20): cu.launch(fn_q2, (q_full_gx, 1, 1), (128, 1, 1), q2_args)
     cu.sync()
     q2_us = (time.perf_counter() - t0) * 1e6 / 20
+    q2_args32 = [dq_cval, dq_cid, dq_xi, dq_xd, dq_xs, dq_wq, dq_sc, dq_scnt, dq_invt, dq_seed,
+                 ctypes.c_float(1.0), ctypes.c_float(0.0), ctypes.c_uint32(32), ctypes.c_uint32(1),
+                 ctypes.c_uint32(q_full_tiles), ctypes.c_uint32(q_full_gx)]
+    for _ in range(5): cu.launch(fn_q2, (q_full_gx, 1, 1), (128, 1, 1), q2_args32)
+    cu.sync()
+    t0 = time.perf_counter()
+    for _ in range(20): cu.launch(fn_q2, (q_full_gx, 1, 1), (128, 1, 1), q2_args32)
+    cu.sync()
+    q2_us32 = (time.perf_counter() - t0) * 1e6 / 20
     q2_bytes = q_full_tiles * (6656 // 64) * 32 * 20
-    print(f"  lm_head [202048x6656] B=16 Basalt Q2: {q2_us:6.1f} us ({(q2_bytes/1e9)/(q2_us/1e6):5.1f} GB/s)")
+    print(f"  lm_head [202048x6656] Basalt Q2 B=16/32: {q2_us:6.1f} / {q2_us32:6.1f} us ({(q2_bytes/1e9)/(q2_us32/1e6):5.1f} GB/s)")
     for p in (dq_wq, dq_sc, dq_xi, dq_xd, dq_xs, dq_cval, dq_cid, dq_scnt, dq_invt, dq_seed): cu.free(p)
 
     # Full-layer auxiliary ops (2x post_norm_add_pre_norm write_h_out=3 sk=3/4 + SwiGLU write_nvfp4=2 at B=16)
@@ -942,9 +1122,10 @@ def main() -> int:
     fn_gp = cu.func("k_gl_gqa_prefill")
     def time_attn_vsk(is_swa: int, batch: int, num_splits: int) -> float:
         db = da_b16 if batch == 16 else da_b1
-        qk_a = [da_qrot, da_kv, da_qkvg, da_pos, db, da_slot, ctypes.c_uint64(0),
+        qk_a = [da_qrot, da_kv, da_qkvg, da_pos, db, da_slot, ctypes.c_uint64(0), ctypes.c_uint64(0),
                 ctypes.c_uint32(is_swa), ctypes.c_uint32(2048), ctypes.c_float(rope_inv_step), ctypes.c_float(1e-5)]
         vsk_a = [da_part, da_qrot, da_kv, da_pos, db, da_slot, ctypes.c_uint64(0),
+                 ctypes.c_uint64(0), ctypes.c_uint64(0),
                  ctypes.c_uint32(num_splits), ctypes.c_uint32(is_swa), ctypes.c_uint32(2048), ctypes.c_float(qk_scale)]
         rg_a = [da_out, da_part, da_qkvg, db, ctypes.c_uint32(num_splits), ctypes.c_uint32(1)]
         gy = (batch + 7) // 8
@@ -970,6 +1151,7 @@ def main() -> int:
     da_kv32 = cu.alloc(32768 * 448)
     cu.htod(da_pos, np.array([32640], dtype=np.uint32))
     vsk32_a = [da_part, da_qrot, da_kv32, da_pos, da_b16, da_slot, ctypes.c_uint64(0),
+               ctypes.c_uint64(0), ctypes.c_uint64(0),
                ctypes.c_uint32(32), ctypes.c_uint32(0), ctypes.c_uint32(2048), ctypes.c_float(qk_scale)]
     rg32_a = [da_out, da_part, da_qkvg, da_b16, ctypes.c_uint32(32), ctypes.c_uint32(1)]
     for _ in range(3):
@@ -1013,6 +1195,7 @@ def main() -> int:
     attn_b16_52l_us = 39.0 * attn_b16_swa + 13.0 * attn_b16_glb
     b1_52l_ms = (52.0 * (b1_layer_us + aux16_us * 0.25) + attn_b1_52l_us + q2_us) / 1000.0
     b16_52l_ms = (52.0 * (b16_layer_us + aux16_us) + attn_b16_52l_us + 5.0 * (b16_layer_us + aux16_us + df_attn_us) + q2_us) / 1000.0
+    b32_52l_ms = (52.0 * (b32_layer_us + aux16_us * 1.4) + attn_b16_52l_us * 1.5 + 5.0 * (b16_layer_us + aux16_us + df_attn_us) + q2_us32) / 1000.0
     pf128_52l_ms = (52.0 * (pf128_layer_us + aux16_us * 4.0) + attn_b16_52l_us * 4.0) / 1000.0
     bw_scale_3090 = 936.0 / 760.0  # GDDR6X 3090 vs 3080
     sm_scale_3090 = 82.0 / 68.0    # GA102 SMs 3090 vs 3080
@@ -1021,6 +1204,7 @@ def main() -> int:
     print(f"  attn ctx=4096 B=16 (SWA / Global):    {attn_b16_swa:6.1f} / {attn_b16_glb:6.1f} us")
     print(f"  [proj] 52L B=1 greedy (ctx=4096):     {b1_52l_ms:5.1f} ms ({1000.0/b1_52l_ms:5.1f} tok/s on 3080 -> ~{1000.0/b1_52l_ms*bw_scale_3090:5.1f} tok/s on RTX 3090)")
     print(f"  [proj] 52L+5L DF2 B=16 (acc=6, 4K):   {b16_52l_ms:5.1f} ms ({6000.0/b16_52l_ms:5.1f} tok/s on 3080 -> ~{6000.0/b16_52l_ms*bw_scale_3090:5.1f} tok/s on RTX 3090)")
+    print(f"  [proj] 52L+5L Tree B=32 (acc=8.5,4K): {b32_52l_ms:5.1f} ms ({8500.0/b32_52l_ms:5.1f} tok/s on 3080 -> ~{8500.0/b32_52l_ms*bw_scale_3090:5.1f} tok/s on RTX 3090)")
     print(f"  [proj] 52L B=128 prefill (ctx=4096):  {pf128_52l_ms:5.1f} ms ({128000.0/pf128_52l_ms:5.1f} tok/s on 3080 -> ~{128000.0/pf128_52l_ms*sm_scale_3090:5.1f} tok/s on RTX 3090)")
 
     print("\n[parity] ALL CHECKS PASSED ON LIVE GA102 SILICON!")
