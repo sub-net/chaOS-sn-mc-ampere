@@ -86,8 +86,8 @@ pub const LAYER_KIND_GLOBAL: u32 = 1;
 pub const GL_MAX_BATCH: usize = 512;
 /// Maximum concurrent continuous-batching active slots.
 pub const GL_MAX_ACTIVE_SLOTS: usize = 8;
-/// Stage-1 LM head grid size (`6 * 170` = 1020 CTAs; full 6 CTAs/SM occupancy on RTX 5090 170 SMs).
-pub const LM_HEAD_GRID: u32 = 1020;
+/// Stage-1 LM head grid size (`12 * 82` = 984 CTAs; zero tail wave on RTX 3090 82 SMs).
+pub const LM_HEAD_GRID: u32 = 984;
 /// Maximum simultaneous tokens sampled in one `LmHeadSample1/2` pass (DFlash-2 B=16 verify).
 pub const GL_MAX_SAMPLE_BATCH: usize = 16;
 

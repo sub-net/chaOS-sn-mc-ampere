@@ -326,8 +326,22 @@ __device__ __forceinline__ void gl_hmma_m16n8k16_f16(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+__device__ __forceinline__ void gl_hmma_m16n8k16_f16_acc(
+    uint32_t& d01, uint32_t& d23,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    // Full-rate Ampere GeForce Tensor Core (142 TFLOPS on RTX 3090, 2x FP32-acc even when
+    // Speed-Select PLM is locked). Safe for 16-elem E2M1 dot products (|p| <= 576 << 65,504).
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+        : "+r"(d01), "+r"(d23)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 // Drop-in sm_86 emulation of Blackwell OMMA.SF.16864 (W4A4 E2M1 + UE4M3 block-16)
-// using 4x native Ampere HMMA.16816 (f16 -> f32) with exact per-block-16 scale multiply.
+// using 4x full-rate Ampere HMMA.16816 (f16 -> f16) with FP32 outer block-16 scale accumulate.
 __device__ __forceinline__ void gl_mma_m16n8k64_nvfp4(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -365,12 +379,14 @@ __device__ __forceinline__ void gl_mma_m16n8k64_nvfp4(
         const uint32_t hb0 = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, qb,  src_lo) >> sh) & 0xFFu);
         const uint32_t hb1 = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, qb,  src_hi) >> sh) & 0xFFu);
 
-        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-        gl_hmma_m16n8k16_f16(p0, p1, p2, p3, ha0, ha1, ha2, ha3, hb0, hb1);
-        d0 = fmaf(p0, sa0_arr[bk] * sb0_arr[bk], d0);
-        d1 = fmaf(p1, sa0_arr[bk] * sb1_arr[bk], d1);
-        d2 = fmaf(p2, sa1_arr[bk] * sb0_arr[bk], d2);
-        d3 = fmaf(p3, sa1_arr[bk] * sb1_arr[bk], d3);
+        uint32_t h01 = 0u, h23 = 0u;
+        gl_hmma_m16n8k16_f16_acc(h01, h23, ha0, ha1, ha2, ha3, hb0, hb1);
+        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h01));
+        const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h23));
+        d0 = fmaf(f01.x, sa0_arr[bk] * sb0_arr[bk], d0);
+        d1 = fmaf(f01.y, sa0_arr[bk] * sb1_arr[bk], d1);
+        d2 = fmaf(f23.x, sa1_arr[bk] * sb0_arr[bk], d2);
+        d3 = fmaf(f23.y, sa1_arr[bk] * sb1_arr[bk], d3);
     }
 }
 

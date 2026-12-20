@@ -254,6 +254,8 @@ impl Module for AmpereModule {
                         gsp_state = st;
                         gpu_vram_bytes = vram;
                         if let Some(mut s) = sess {
+                            let ss_post = speed_select::probe(&bar0);
+                            kprintln!("[gpu]  SM speed-select (post-GSP): {:?}", ss_post);
                             if let Some(ul) = fw_blobs.as_ref().and_then(|b| b.booter_unload) {
                                 teardown_ctx = Some((ecam, g.pci.addr, ul));
                             }
