@@ -34,6 +34,9 @@ jobs:
       - name: Run host crate tests
         run: cargo test --locked
 
+      - name: Self-test GA102 initrd stager
+        run: python3 tools/stage_ga102_initrd.py --self-test
+
       - name: Run live QEMU PVH direct-boot ivshmem smoke test
         run: |
           for attempt in 1 2; do

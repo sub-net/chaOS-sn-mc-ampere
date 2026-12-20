@@ -29,7 +29,16 @@ bash ./scripts/run-qemu-pvh.sh
 
 ## Initrd Tar Staging (`ga102-initrd.tar`)
 
-Stage these files in a POSIX `ustar` archive passed via `-initrd`:
+Validate and pack the GA102 initrd archive with `tools/stage_ga102_initrd.py`:
+
+```bash
+python3 tools/stage_ga102_initrd.py \
+  --kernels glimmer_sm86_kernels.bin \
+  --firmware-dir /var/lib/chaos/fw \
+  --out /var/lib/chaos/ga102-initrd.tar
+```
+
+The script verifies headers and packs a POSIX `ustar` archive containing:
 
 - `glimmer_sm86_kernels.bin` (built via `python3 tools/build_kernels.py --out glimmer_sm86_kernels.bin`)
 - `gsp_ga10x.bin` (user-supplied local NVIDIA GSP-RM ELF)
@@ -39,13 +48,16 @@ Stage these files in a POSIX `ustar` archive passed via `-initrd`:
 
 ## Verified Proof
 
-- **All 50 / 50 `sm_86` kernels (`kernels/glimmer_sm86.cu`)** compile with CUDA 13.5 (`CHGLKERN` v1, `1,365,760 B`, **0 B stack, 0 spills, 0 `CALL.ABS`**, `<= 49,152 B` static smem) and pass live RTX 3080 parity (`tools/verify_sm86_parity.py`):
+- **All 50 / 50 `sm_86` kernels (`kernels/glimmer_sm86.cu`)** compile with CUDA 13.5 (`CHGLKERN` v1, `1,257,984 B`, **0 B stack, 0 spills, 0 `CALL.ABS`**, `<= 49,152 B` static smem) and pass live RTX 3080 parity (`tools/verify_sm86_parity.py`):
   - W4A4 NVFP4 GEMMs (`_n32`, `_n64`, `_n16`, `_pf`): `rel_l2 = 3.92e-08` to `4.24e-08` vs FP64 CPU reference.
   - W4A16 NVFP4 GEMM (`k_gl_nvfp4_w4a16_gemm_b16`): `rel_l2 = 2.03e-04` vs FP64 CPU reference (`1.94x` faster than emulated W4A4 on GA102; used for `B <= 16` target and DFlash-2 projections).
-  - ViT MXFP8 GEMM (`k_gl_vis_mxfp8_gemm`): `rel_l2 = 7.07e-08` vs FP64 CPU reference.
-  - Muse-Glimmer `B=16` verify shapes on RTX 3080: `w_qkvg` `113.1 us` (`288.1 GB/s`), `w_o` `70.1 us` (`218.6 GB/s`), `w_gu` `459.7 us` (`325.3 GB/s`), `w_down` `280.4 us` (`266.6 GB/s`).
-- **`chaos-drv-ga102` (`chaOS`):** 26/26 unit tests pass; VBIOS PROM, `FWSEC-FRTS`/`FWSEC-SB`, SEC2 `booter_load`/`booter_unload`, R620/R580 GSP-RM + CPU sequencer, 5-level 49-bit MMU V2 VASpace, Copy Engine `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 golden context `0xC797`, RUSD telemetry, and `AmpereRuntime`.
-- **Unikernel + `host-proxy`:** 35/35 host tests pass, PVH and UEFI targets check clean, and live QEMU PVH direct-boot + `ivshmem` completes cold boot, `InfoResponse`, 5x `ping` (`91.03 us` avg RTT), `status`, and clean `shutdown` in `95.9 ms`.
+  - Decode matvec (`k_gl_nvfp4_matvec`): `rel_l2 = 4.59e-04`, fused residual RMSNorm (`k_gl_post_norm_add_pre_norm`): `rel_l2 = 7.36e-08`, ViT MXFP8 GEMM (`k_gl_vis_mxfp8_gemm`): `rel_l2 = 7.07e-08`, and Basalt Q2 `INT8 IMMA.16832` LM-head screening (`k_gl_lm_head_screen1_q2`): planted token ranked `#1`.
+  - Live RTX 3080 (`GA102`, `100 KiB` SMEM carveout) Muse-Glimmer projection timings:
+    - `B=1` matvec: `w_qkvg` `60.6 us` (`537.8 GB/s`), `w_o` `32.0 us` (`479.5 GB/s`), `w_gu` `223.7 us` (`668.3 GB/s`, `88%` of peak), `w_down` `143.9 us` (`519.4 GB/s`).
+    - `B=16` W4A16 verify: `w_qkvg` `112.9 us` (`288.6 GB/s`), `w_o` `70.2 us` (`218.6 GB/s`), `w_gu` `507.2 us` (`294.8 GB/s`), `w_down` `278.1 us` (`268.8 GB/s`).
+    - `B=128` prefill (hoisted E2M1 unpack + full-rate FP16-acc MMA, `4.3x` faster than unhoisted): `w_qkvg` `720.4 us` (`20.6 TFLOPS`), `w_o` `446.5 us` (`15.6 TFLOPS`), `w_gu` `3589.4 us` (`19.0 TFLOPS`), `w_down` `2148.4 us` (`15.8 TFLOPS`).
+- **`chaos-drv-ga102` (`chaOS`):** 26/26 unit tests pass; VBIOS PROM, `FWSEC-FRTS`/`FWSEC-SB`, SEC2 `booter_load`/`booter_unload`, R620/R580 GSP-RM + CPU sequencer, 5-level 49-bit MMU V2 VASpace, Copy Engine `0xC7B5`, Compute `0xC7C0` QMD v3.0 (uniform `100 KiB` SMEM carveout), GR0 golden context `0xC797`, SM Speed-Select auto-unlock, RUSD telemetry, and `AmpereRuntime`.
+- **Unikernel + `host-proxy`:** 35/35 host tests pass, `stage_ga102_initrd.py --self-test` passes, PVH and UEFI targets check clean, and live QEMU PVH direct-boot + `ivshmem` completes cold boot, `InfoResponse`, 5x `ping` (`91.03 us` avg RTT), `status`, and clean `shutdown` in `95.9 ms`.
 
 ## Bring-Up Milestones
 

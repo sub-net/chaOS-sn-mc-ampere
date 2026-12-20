@@ -75,6 +75,8 @@ class CudaDriver:
     def func(self, name: str) -> ctypes.c_void_p:
         f = ctypes.c_void_p()
         self._chk(self.lib.cuModuleGetFunction(ctypes.byref(f), self.mod, name.encode()), f"cuModuleGetFunction({name})")
+        # Match Ring-0 GA102 QmdV3 uniform 100 KiB SMEM carveout (CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9)
+        self.lib.cuFuncSetAttribute(f, ctypes.c_int(9), ctypes.c_int(100))
         return f
 
     def alloc(self, nbytes: int) -> ctypes.c_uint64:
@@ -256,8 +258,112 @@ def main() -> int:
     for p in (d_xf, d_xd, d_xs, d_xs2, d_wd, d_ws, d_b, d_out, d_vxf, d_vxd, d_vxs, d_vwd, d_vws, d_vbias, d_vb, d_vout):
         cu.free(p)
 
-    # 3. Live micro-benchmarks on exact Muse-Glimmer-1.5-30B projection shapes (B=16 DFlash-2 verify!)
-    print("\n[bench] Muse-Glimmer-1.5-30B B=16 verify shapes (W4A4 vs W4A16 on live GA102):")
+    # 2b. Verify k_gl_nvfp4_matvec (B=1 decode) parity
+    MN, MK = 512, 1024
+    mx_f = rng.standard_normal((1, MK)).astype(np.float32) * 0.5
+    mw_d = rng.integers(0, 256, size=(MN, MK // 2), dtype=np.uint8)
+    mw_s = rng.integers(0x28, 0x48, size=(MN, MK // 16), dtype=np.uint8)
+    mw_s2 = np.float32(0.125)
+    mb1 = np.array([1], dtype=np.uint32)
+    dm_xf, dm_wd, dm_ws, dm_b1, dm_out = (
+        cu.alloc(mx_f.nbytes), cu.alloc(mw_d.nbytes), cu.alloc(mw_s.nbytes), cu.alloc(4), cu.alloc(MN * 4)
+    )
+    cu.htod(dm_xf, mx_f); cu.htod(dm_wd, mw_d); cu.htod(dm_ws, mw_s); cu.htod(dm_b1, mb1)
+    cu.launch(
+        cu.func("k_gl_nvfp4_matvec"), (MN // 8, 1, 1), (256, 1, 1),
+        [dm_out, dm_xf, dm_wd, dm_ws, dm_b1, ctypes.c_uint32(MN), ctypes.c_uint32(MK), ctypes.c_float(float(mw_s2)), ctypes.c_uint32(MN)],
+    )
+    cu.sync()
+    mgot = np.empty((1, MN), dtype=np.float32)
+    cu.dtoh(mgot, dm_out)
+    mref = mx_f.astype(np.float64) @ dequant_nvfp4(mw_d, mw_s, float(mw_s2)).T
+    mmax = float(np.max(np.abs(mgot - mref)))
+    mrel = float(np.linalg.norm(mgot - mref) / np.linalg.norm(mref))
+    print(f"[parity] {'k_gl_nvfp4_matvec':26s} max_abs={mmax:.2e} rel_l2={mrel:.2e}")
+    assert mrel < 1e-3, f"k_gl_nvfp4_matvec mismatch: rel={mrel}"
+    for p in (dm_xf, dm_wd, dm_ws, dm_b1, dm_out):
+        cu.free(p)
+
+    # 2c. Verify k_gl_post_norm_add_pre_norm (write_h_out=1, H=6656)
+    PH = 6656
+    res_in = rng.standard_normal((2, PH)).astype(np.float32) * 0.5
+    delta_in = rng.standard_normal((2, PH)).astype(np.float32) * 0.3
+    w_post = rng.uniform(0.5, 1.5, size=(PH,)).astype(np.float32)
+    w_pre = rng.uniform(0.5, 1.5, size=(PH,)).astype(np.float32)
+    pb2 = np.array([2], dtype=np.uint32)
+    dp_res, dp_h, dp_del, dp_wp, dp_wr, dp_b, dp_d0 = (
+        cu.alloc(res_in.nbytes), cu.alloc(res_in.nbytes), cu.alloc(delta_in.nbytes),
+        cu.alloc(w_post.nbytes), cu.alloc(w_pre.nbytes), cu.alloc(4), cu.alloc(64)
+    )
+    cu.htod(dp_res, res_in); cu.htod(dp_del, delta_in); cu.htod(dp_wp, w_post); cu.htod(dp_wr, w_pre); cu.htod(dp_b, pb2)
+    cu.launch(
+        cu.func("k_gl_post_norm_add_pre_norm"), (2, 1, 1), (1024, 1, 1),
+        [dp_res, dp_h, dp_del, dp_wp, dp_wr, dp_b, dp_d0, dp_d0, dp_d0,
+         ctypes.c_uint32(PH), ctypes.c_float(1e-8), ctypes.c_float(1e-5),
+         ctypes.c_uint32(1), ctypes.c_uint32(1), ctypes.c_uint32(0), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    got_res = np.empty_like(res_in); got_h = np.empty_like(res_in)
+    cu.dtoh(got_res, dp_res); cu.dtoh(got_h, dp_h)
+    d64 = delta_in.astype(np.float64)
+    r_ref = res_in.astype(np.float64) + d64 / np.sqrt(np.mean(d64 * d64, axis=-1, keepdims=True) + 1e-8) * w_post[None, :]
+    h_ref = r_ref / np.sqrt(np.mean(r_ref * r_ref, axis=-1, keepdims=True) + 1e-5) * w_pre[None, :]
+    prel = float(np.linalg.norm(got_h - h_ref) / np.linalg.norm(h_ref))
+    print(f"[parity] {'k_gl_post_norm_add_pre_norm':26s} rel_l2={prel:.2e}")
+    assert prel < 1e-5, f"k_gl_post_norm_add_pre_norm mismatch: rel={prel}"
+    for p in (dp_res, dp_h, dp_del, dp_wp, dp_wr, dp_b, dp_d0):
+        cu.free(p)
+
+    # 2d. Verify Basalt Q2 INT8 IMMA.16832 LM-head screening (k_gl_quant_nvfp4_to_q2 + k_gl_q2_quant_x + k_gl_lm_head_screen1_q2)
+    QV, QH = 1024, 6656
+    q_tiles = QV // 32
+    q_wd = rng.integers(0, 256, size=(QV, QH // 2), dtype=np.uint8)
+    q_ws = rng.integers(0x30, 0x40, size=(QV, QH // 16), dtype=np.uint8)
+    q_w_f64 = dequant_nvfp4(q_wd, q_ws, 0.25)
+    # Plant a strong matching vector for token 317 so Q2 proxy MUST rank token 317 #1!
+    q_x = (q_w_f64[317] + rng.standard_normal(QH) * 0.05).astype(np.float32).reshape(1, QH)
+    dq_wd = cu.alloc(q_wd.nbytes); dq_ws = cu.alloc(q_ws.nbytes)
+    dq_wq = cu.alloc(q_tiles * (QH // 32) * 32 * 8)  # generous 2b packed
+    dq_sc = cu.alloc(q_tiles * (QH // 32) * 32 * 4)
+    dq_x = cu.alloc(q_x.nbytes)
+    dq_xi = cu.alloc((QH // 32) * 16 * 8 * 4)
+    dq_xd = cu.alloc((QH // 32) * 16 * 4)
+    dq_xs = cu.alloc((QH // 32) * 16 * 4)
+    dq_bad = cu.alloc(16 * 4)
+    dq_b1 = cu.alloc(4); dq_invt = cu.alloc(4); dq_seed = cu.alloc(8)
+    q_gx = 32
+    dq_cval = cu.alloc(16 * q_gx * 2 * 4); dq_cid = cu.alloc(16 * q_gx * 2 * 4)
+    cu.htod(dq_wd, q_wd); cu.htod(dq_ws, q_ws); cu.htod(dq_x, q_x)
+    cu.htod(dq_b1, np.array([1], dtype=np.uint32))
+    cu.htod(dq_invt, np.array([0.0], dtype=np.float32))
+    cu.htod(dq_seed, np.array([42], dtype=np.uint64))
+    cu.launch(
+        cu.func("k_gl_quant_nvfp4_to_q2"), (q_tiles, 1, 1), (256, 1, 1),
+        [dq_wq, dq_sc, dq_wd, dq_ws, ctypes.c_float(0.25), ctypes.c_uint32(QV), ctypes.c_uint32(QH), ctypes.c_uint32(0)],
+    )
+    cu.launch(
+        cu.func("k_gl_q2_quant_x"), (16, 1, 1), (256, 1, 1),
+        [dq_xi, dq_xd, dq_xs, dq_bad, dq_x, dq_b1, dq_b1, ctypes.c_uint32(1), ctypes.c_uint32(0), ctypes.c_uint32(QH), ctypes.c_uint32(0)],
+    )
+    cu.launch(
+        cu.func("k_gl_lm_head_screen1_q2"), (q_gx, 1, 1), (128, 1, 1),
+        [dq_cval, dq_cid, dq_xi, dq_xd, dq_xs, dq_wq, dq_sc, dq_b1, dq_invt, dq_seed,
+         ctypes.c_float(1.0), ctypes.c_float(0.0), ctypes.c_uint32(1), ctypes.c_uint32(0),
+         ctypes.c_uint32(q_tiles), ctypes.c_uint32(q_gx)],
+    )
+    cu.sync()
+    cval_h = np.empty((q_gx * 2,), dtype=np.float32)
+    cid_h = np.empty((q_gx * 2,), dtype=np.uint32)
+    cu.dtoh(cval_h, dq_cval); cu.dtoh(cid_h, dq_cid)
+    top_idx = int(np.argmax(cval_h))
+    top_id = int(cid_h[top_idx])
+    print(f"[parity] {'k_gl_lm_head_screen1_q2':26s} planted_id=317 top1_id={top_id} logit={cval_h[top_idx]:.2f} (IMMA.16832 OK)")
+    assert top_id == 317, f"Basalt Q2 IMMA screen missed planted token 317: got {top_id}"
+    for p in (dq_wd, dq_ws, dq_wq, dq_sc, dq_x, dq_xi, dq_xd, dq_xs, dq_bad, dq_b1, dq_invt, dq_seed, dq_cval, dq_cid):
+        cu.free(p)
+
+    # 3. Live micro-benchmarks on exact Muse-Glimmer-1.5-30B projection shapes (B=1, B=16, B=128 on live GA102)
+    print("\n[bench] Muse-Glimmer-1.5-30B B=16 verify shapes (W4A4 vs W4A16 on live GA102, 100 KiB SMEM):")
     shapes = [
         ("w_qkvg", 8704, 6656),
         ("w_o",    6656, 4096),
@@ -311,6 +417,43 @@ def main() -> int:
             cu.free(p)
 
     cu.free(d_b16)
+
+    # 4. B=1 decode matvec + B=128 prefill benchmark on live GA102
+    print("\n[bench] Muse-Glimmer-1.5-30B B=1 matvec & B=128 prefill (full-rate FP16-acc MMA):")
+    d_b1 = cu.alloc(4); cu.htod(d_b1, np.array([1], dtype=np.uint32))
+    d_b128 = cu.alloc(4); cu.htod(d_b128, np.array([128], dtype=np.uint32))
+    for label, sn, sk in shapes:
+        w_bytes = sn * (sk // 2) + sn * (sk // 16)
+        d_wd = cu.alloc(sn * (sk // 2)); d_ws = cu.alloc(sn * (sk // 16))
+        d_xf = cu.alloc(sk * 4); d_out1 = cu.alloc(sn * 4)
+        d_xd = cu.alloc(128 * (sk // 2)); d_xs = cu.alloc(128 * (sk // 16)); d_xs2 = cu.alloc(128 * 4)
+        d_out128 = cu.alloc(128 * sn * 4)
+
+        fn_mv = cu.func("k_gl_nvfp4_matvec")
+        mv_grid = (min((sn + 7) // 8, 984), 1, 1)
+        mv_args = [d_out1, d_xf, d_wd, d_ws, d_b1, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn)]
+        for _ in range(5): cu.launch(fn_mv, mv_grid, (256, 1, 1), mv_args)
+        cu.sync()
+        t0 = time.perf_counter()
+        for _ in range(40): cu.launch(fn_mv, mv_grid, (256, 1, 1), mv_args)
+        cu.sync()
+        mv_us = (time.perf_counter() - t0) * 1e6 / 40
+        mv_gbps = (w_bytes / 1e9) / (mv_us / 1e6)
+
+        fn_pf = cu.func("k_gl_nvfp4_gemm_pf")
+        pf_grid = ((sn + 127) // 128, 1, 1)
+        pf_args = [d_out128, d_xd, d_xs, d_xs2, d_wd, d_ws, d_b128, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn)]
+        for _ in range(5): cu.launch(fn_pf, pf_grid, (256, 1, 1), pf_args)
+        cu.sync()
+        t0 = time.perf_counter()
+        for _ in range(20): cu.launch(fn_pf, pf_grid, (256, 1, 1), pf_args)
+        cu.sync()
+        pf_us = (time.perf_counter() - t0) * 1e6 / 20
+        pf_tflops = (2.0 * 128 * sn * sk / 1e12) / (pf_us / 1e6)
+        print(f"  {label:6s} [{sn:5d}x{sk:5d}] B=1 matvec: {mv_us:6.1f} us ({mv_gbps:5.1f} GB/s) | B=128 pf: {pf_us:7.1f} us ({pf_tflops:5.1f} TFLOPS)")
+        for p in (d_wd, d_ws, d_xf, d_out1, d_xd, d_xs, d_xs2, d_out128):
+            cu.free(p)
+    cu.free(d_b1); cu.free(d_b128)
     print("\n[parity] ALL CHECKS PASSED ON LIVE GA102 SILICON!")
     return 0
 

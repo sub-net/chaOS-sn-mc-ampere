@@ -1275,30 +1275,110 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_gl_nvfp4_gemm_pf(
 
 #pragma unroll 1
         for (uint32_t kh = 0u; kh < 2u; ++kh) {
+            const uint32_t lane = tid & 31u;
+            const uint32_t base_g = lane & ~3u;
+            const uint32_t sh = t4 << 3;
+
             const uint32_t sfa_m0 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar00][kh] : sm_sa[cur][ar01][kh];
             const uint32_t sfa_m1 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar10][kh] : sm_sa[cur][ar11][kh];
+            const float4 sa00_v = gl_e4m3x4_f32(__shfl_sync(0xffffffffu, sfa_m0, (int)(base_g + 0u)));
+            const float4 sa01_v = gl_e4m3x4_f32(__shfl_sync(0xffffffffu, sfa_m0, (int)(base_g + 1u)));
+            const float4 sa10_v = gl_e4m3x4_f32(__shfl_sync(0xffffffffu, sfa_m1, (int)(base_g + 0u)));
+            const float4 sa11_v = gl_e4m3x4_f32(__shfl_sync(0xffffffffu, sfa_m1, (int)(base_g + 1u)));
+            const float sa00[4] = {sa00_v.x, sa00_v.y, sa00_v.z, sa00_v.w};
+            const float sa01[4] = {sa01_v.x, sa01_v.y, sa01_v.z, sa01_v.w};
+            const float sa10[4] = {sa10_v.x, sa10_v.y, sa10_v.z, sa10_v.w};
+            const float sa11[4] = {sa11_v.x, sa11_v.y, sa11_v.z, sa11_v.w};
+
             const uint32_t ac = ((kh * 2u + a_c16_hi) ^ a_sw) << 4;
             const uint32_t bc = ((kh * 2u + b_c16_hi) ^ b_sw) << 4;
-            uint32_t a00, a01, a02, a03;
+
+            // Hoist A E2M1->FP16 unpack ONCE per kh and reuse across all 8 N-tiles (8x fewer A unpacks!).
+            uint32_t a00, a01, a02, a03, a10, a11, a12, a13;
             gl_ldmatrix_x4(a00, a01, a02, a03, gl_smem_u32addr(&sm_a[cur][a_row0][ac]));
+            gl_ldmatrix_x4(a10, a11, a12, a13, gl_smem_u32addr(&sm_a[cur][a_row0 + 16u][ac]));
+            uint32_t ha0[4][4], ha1[4][4];
 #pragma unroll
-            for (uint32_t np = 0u; np < 4u; ++np) {
-                uint32_t b0, b1, b2, b3;
-                gl_ldmatrix_x4(b0, b1, b2, b3, gl_smem_u32addr(&sm_b[cur][b_row_base + np * 16u][bc]));
-                const uint32_t sfb0 = sm_sb[cur][wn + np * 16u + group][kh];
-                const uint32_t sfb1 = sm_sb[cur][wn + np * 16u + 8u + group][kh];
-                gl_mma_m16n8k64_nvfp4(acc[0][2u * np + 0u][0], acc[0][2u * np + 0u][1], acc[0][2u * np + 0u][2], acc[0][2u * np + 0u][3], a00, a01, a02, a03, b0, b1, sfa_m0, sfb0);
-                gl_mma_m16n8k64_nvfp4(acc[0][2u * np + 1u][0], acc[0][2u * np + 1u][1], acc[0][2u * np + 1u][2], acc[0][2u * np + 1u][3], a00, a01, a02, a03, b2, b3, sfa_m0, sfb1);
+            for (int bk = 0; bk < 4; ++bk) {
+                const uint32_t q0a = (bk < 2) ? a00 : a02;
+                const uint32_t q0b = (bk < 2) ? a01 : a03;
+                const uint32_t q1a = (bk < 2) ? a10 : a12;
+                const uint32_t q1b = (bk < 2) ? a11 : a13;
+                const int src_lo = (int)(base_g + (uint32_t)((bk & 1) * 2));
+                const int src_hi = src_lo + 1;
+                ha0[bk][0] = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, q0a, src_lo) >> sh) & 0xFFu);
+                ha0[bk][1] = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, q0b, src_lo) >> sh) & 0xFFu);
+                ha0[bk][2] = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, q0a, src_hi) >> sh) & 0xFFu);
+                ha0[bk][3] = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, q0b, src_hi) >> sh) & 0xFFu);
+                ha1[bk][0] = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, q1a, src_lo) >> sh) & 0xFFu);
+                ha1[bk][1] = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, q1b, src_lo) >> sh) & 0xFFu);
+                ha1[bk][2] = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, q1a, src_hi) >> sh) & 0xFFu);
+                ha1[bk][3] = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, q1b, src_hi) >> sh) & 0xFFu);
             }
-            gl_ldmatrix_x4(a00, a01, a02, a03, gl_smem_u32addr(&sm_a[cur][a_row0 + 16u][ac]));
+
+            // Load and unpack each B N-tile ONCE and reuse across both M-tiles mp=0 and mp=1 (2x fewer B unpacks!).
 #pragma unroll
             for (uint32_t np = 0u; np < 4u; ++np) {
                 uint32_t b0, b1, b2, b3;
                 gl_ldmatrix_x4(b0, b1, b2, b3, gl_smem_u32addr(&sm_b[cur][b_row_base + np * 16u][bc]));
                 const uint32_t sfb0 = sm_sb[cur][wn + np * 16u + group][kh];
                 const uint32_t sfb1 = sm_sb[cur][wn + np * 16u + 8u + group][kh];
-                gl_mma_m16n8k64_nvfp4(acc[1][2u * np + 0u][0], acc[1][2u * np + 0u][1], acc[1][2u * np + 0u][2], acc[1][2u * np + 0u][3], a00, a01, a02, a03, b0, b1, sfa_m1, sfb0);
-                gl_mma_m16n8k64_nvfp4(acc[1][2u * np + 1u][0], acc[1][2u * np + 1u][1], acc[1][2u * np + 1u][2], acc[1][2u * np + 1u][3], a00, a01, a02, a03, b2, b3, sfa_m1, sfb1);
+                const float4 sb00_v = gl_e4m3x4_f32(__shfl_sync(0xffffffffu, sfb0, (int)((t4 * 2u) * 4u)));
+                const float4 sb01_v = gl_e4m3x4_f32(__shfl_sync(0xffffffffu, sfb0, (int)((t4 * 2u + 1u) * 4u)));
+                const float4 sb10_v = gl_e4m3x4_f32(__shfl_sync(0xffffffffu, sfb1, (int)((t4 * 2u) * 4u)));
+                const float4 sb11_v = gl_e4m3x4_f32(__shfl_sync(0xffffffffu, sfb1, (int)((t4 * 2u + 1u) * 4u)));
+                const float sb00[4] = {sb00_v.x, sb00_v.y, sb00_v.z, sb00_v.w};
+                const float sb01[4] = {sb01_v.x, sb01_v.y, sb01_v.z, sb01_v.w};
+                const float sb10[4] = {sb10_v.x, sb10_v.y, sb10_v.z, sb10_v.w};
+                const float sb11[4] = {sb11_v.x, sb11_v.y, sb11_v.z, sb11_v.w};
+
+#pragma unroll
+                for (int bk = 0; bk < 4; ++bk) {
+                    const uint32_t qb0 = (bk < 2) ? b0 : b1;
+                    const uint32_t qb1 = (bk < 2) ? b2 : b3;
+                    const int src_lo = (int)(base_g + (uint32_t)((bk & 1) * 2));
+                    const int src_hi = src_lo + 1;
+                    const uint32_t hb00 = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, qb0, src_lo) >> sh) & 0xFFu);
+                    const uint32_t hb01 = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, qb0, src_hi) >> sh) & 0xFFu);
+                    const uint32_t hb10 = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, qb1, src_lo) >> sh) & 0xFFu);
+                    const uint32_t hb11 = gl_e2m1x2_f16x2((__shfl_sync(0xffffffffu, qb1, src_hi) >> sh) & 0xFFu);
+
+                    uint32_t p0 = 0u, p1 = 0u;
+                    gl_hmma_m16n8k16_f16_acc(p0, p1, ha0[bk][0], ha0[bk][1], ha0[bk][2], ha0[bk][3], hb00, hb01);
+                    float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&p0));
+                    float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&p1));
+                    acc[0][2u * np + 0u][0] = fmaf(f0.x, sa00[bk] * sb00[bk], acc[0][2u * np + 0u][0]);
+                    acc[0][2u * np + 0u][1] = fmaf(f0.y, sa00[bk] * sb01[bk], acc[0][2u * np + 0u][1]);
+                    acc[0][2u * np + 0u][2] = fmaf(f1.x, sa01[bk] * sb00[bk], acc[0][2u * np + 0u][2]);
+                    acc[0][2u * np + 0u][3] = fmaf(f1.y, sa01[bk] * sb01[bk], acc[0][2u * np + 0u][3]);
+
+                    p0 = 0u; p1 = 0u;
+                    gl_hmma_m16n8k16_f16_acc(p0, p1, ha0[bk][0], ha0[bk][1], ha0[bk][2], ha0[bk][3], hb10, hb11);
+                    f0 = __half22float2(*reinterpret_cast<const __half2*>(&p0));
+                    f1 = __half22float2(*reinterpret_cast<const __half2*>(&p1));
+                    acc[0][2u * np + 1u][0] = fmaf(f0.x, sa00[bk] * sb10[bk], acc[0][2u * np + 1u][0]);
+                    acc[0][2u * np + 1u][1] = fmaf(f0.y, sa00[bk] * sb11[bk], acc[0][2u * np + 1u][1]);
+                    acc[0][2u * np + 1u][2] = fmaf(f1.x, sa01[bk] * sb10[bk], acc[0][2u * np + 1u][2]);
+                    acc[0][2u * np + 1u][3] = fmaf(f1.y, sa01[bk] * sb11[bk], acc[0][2u * np + 1u][3]);
+
+                    p0 = 0u; p1 = 0u;
+                    gl_hmma_m16n8k16_f16_acc(p0, p1, ha1[bk][0], ha1[bk][1], ha1[bk][2], ha1[bk][3], hb00, hb01);
+                    f0 = __half22float2(*reinterpret_cast<const __half2*>(&p0));
+                    f1 = __half22float2(*reinterpret_cast<const __half2*>(&p1));
+                    acc[1][2u * np + 0u][0] = fmaf(f0.x, sa10[bk] * sb00[bk], acc[1][2u * np + 0u][0]);
+                    acc[1][2u * np + 0u][1] = fmaf(f0.y, sa10[bk] * sb01[bk], acc[1][2u * np + 0u][1]);
+                    acc[1][2u * np + 0u][2] = fmaf(f1.x, sa11[bk] * sb00[bk], acc[1][2u * np + 0u][2]);
+                    acc[1][2u * np + 0u][3] = fmaf(f1.y, sa11[bk] * sb01[bk], acc[1][2u * np + 0u][3]);
+
+                    p0 = 0u; p1 = 0u;
+                    gl_hmma_m16n8k16_f16_acc(p0, p1, ha1[bk][0], ha1[bk][1], ha1[bk][2], ha1[bk][3], hb10, hb11);
+                    f0 = __half22float2(*reinterpret_cast<const __half2*>(&p0));
+                    f1 = __half22float2(*reinterpret_cast<const __half2*>(&p1));
+                    acc[1][2u * np + 1u][0] = fmaf(f0.x, sa10[bk] * sb10[bk], acc[1][2u * np + 1u][0]);
+                    acc[1][2u * np + 1u][1] = fmaf(f0.y, sa10[bk] * sb11[bk], acc[1][2u * np + 1u][1]);
+                    acc[1][2u * np + 1u][2] = fmaf(f1.x, sa11[bk] * sb10[bk], acc[1][2u * np + 1u][2]);
+                    acc[1][2u * np + 1u][3] = fmaf(f1.y, sa11[bk] * sb11[bk], acc[1][2u * np + 1u][3]);
+                }
             }
         }
 
