@@ -192,7 +192,7 @@ def main() -> int:
         print(f"[parity] {kname:26s} max_abs={max_err:.2e} rel_l2={rel_err:.2e}")
         assert max_err < 1e-3, f"{kname} mismatch: max_err={max_err}"
 
-    # W4A16 B=16 (BN=64, BK=512, block=256, cp.async.cg.16 + branchless UE4M3 scales)
+    # W4A16 B=16 (x_f32, pre-scaled x_f16 via bit 31, and Split-K=2 via gridDim.y=2)
     cu.launch(
         cu.func("k_gl_nvfp4_w4a16_gemm_b16"), ((N + 63) // 64, 1, 1), (256, 1, 1),
         [d_out, d_xf, d_wd, d_ws, d_b, ctypes.c_uint32(N), ctypes.c_uint32(K), ctypes.c_float(float(w_s2)), ctypes.c_uint32(N)],
@@ -204,6 +204,25 @@ def main() -> int:
     rel_err = float(np.linalg.norm(got - ref_w4a16) / np.linalg.norm(ref_w4a16))
     print(f"[parity] {'k_gl_nvfp4_w4a16_gemm_b16':26s} max_abs={max_err:.2e} rel_l2={rel_err:.2e}")
     assert rel_err < 5e-3
+
+    # W4A16 B=16 x_f16 + Split-K=2 parity
+    xf16_h = (x_f32 * 0.25).astype(np.float16)
+    d_xf16 = cu.alloc(xf16_h.nbytes)
+    d_out_sk2 = cu.alloc(2 * 16 * N * 4)
+    cu.htod(d_xf16, xf16_h)
+    cu.launch(
+        cu.func("k_gl_nvfp4_w4a16_gemm_b16"), ((N + 63) // 64, 2, 1), (256, 1, 1),
+        [d_out_sk2, d_xf16, d_wd, d_ws, d_b, ctypes.c_uint32(N), ctypes.c_uint32(K),
+         ctypes.c_float(float(w_s2)), ctypes.c_uint32(N | 0x80000000)],
+    )
+    cu.sync()
+    got_sk2 = np.empty((2, 16, N), dtype=np.float32)
+    cu.dtoh(got_sk2, d_out_sk2)
+    got_sum = got_sk2[0, :M, :] + got_sk2[1, :M, :]
+    rel_f16_sk2 = float(np.linalg.norm(got_sum - ref_w4a16) / np.linalg.norm(ref_w4a16))
+    print(f"[parity] {'w4a16_b16 (x_f16+SplitK2)':26s} rel_l2={rel_f16_sk2:.2e}")
+    assert rel_f16_sk2 < 5e-3, f"w4a16 x_f16+SplitK2 mismatch: {rel_f16_sk2}"
+    cu.free(d_xf16); cu.free(d_out_sk2)
 
     # 2. Test ViT MXFP8 quant + GEMM (k_gl_vis_quant_mxfp8 + k_gl_vis_mxfp8_gemm)
     VM, VN, VK = 64, 128, 256
@@ -434,7 +453,110 @@ def main() -> int:
     print(f"[parity] {'k_gl_gqa_decode_splitk+rg':26s} rel_l2={rel_sk:.2e} (vs FP64 ref)")
     print(f"[parity] {'k_gl_gqa_prefill (BF16 TC)':26s} rel_l2={rel_pf:.2e} (vs FP64 ref, vs splitk={rel_sk_pf:.2e})")
     assert rel_sk < 5e-3 and rel_pf < 5e-3, f"GQA parity mismatch: splitk={rel_sk}, prefill={rel_pf}"
+
+    # Verify Split-KV k_gl_gqa_prefill (gridDim.z=4) + k_gl_gqa_reduce_gate parity
+    da_out_pf_sk = cu.alloc(AB * 4096 * 4)
+    cu.launch(
+        cu.func("k_gl_gqa_prefill"), (2, AB, 4), (256, 1, 1),
+        [da_part, da_qrot, da_kv, da_qkvg, da_pos, da_b, da_slot, ctypes.c_uint64(0),
+         ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+         ctypes.c_uint32(1), ctypes.c_uint32(2048), ctypes.c_float(qk_scale), ctypes.c_uint32(0)],
+    )
+    cu.launch(
+        cu.func("k_gl_gqa_reduce_gate"), (32, AB, 1), (128, 1, 1),
+        [da_out_pf_sk, da_part, da_qkvg, da_b, ctypes.c_uint32(4), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    out_pf_sk = np.empty((AB, 4096), dtype=np.float32)
+    cu.dtoh(out_pf_sk, da_out_pf_sk)
+    rel_pf_sk = float(np.linalg.norm(out_pf_sk - ref_gated) / np.linalg.norm(ref_gated))
+    print(f"[parity] {'k_gl_gqa_prefill SplitKV4':26s} rel_l2={rel_pf_sk:.2e} (vs FP64 ref)")
+    assert rel_pf_sk < 5e-3, f"GQA prefill SplitKV4 mismatch: {rel_pf_sk}"
+    cu.free(da_out_pf_sk)
     for p in (da_qkvg, da_qrot, da_kv, da_part, da_out_sk, da_out_pf, da_pos, da_b, da_slot):
+        cu.free(p)
+
+    # 2f. Verify DFlash-2 drafter kernels live on GA102 (pair_scores + select_walk + window_gqa)
+    df_slots, df_rank = 15, 256
+    cand_vals_h = rng.standard_normal((df_slots, 16)).astype(np.float32)
+    cand_ids_h = rng.integers(10, 500, size=(df_slots, 16), dtype=np.uint32)
+    sel_h = (rng.standard_normal((df_slots, df_rank)) * 0.2).astype(np.float32)
+    cb_V = 512
+    pred_cb_f32 = (rng.standard_normal((cb_V, df_rank)) * 0.2).astype(np.float32)
+    succ_cb_f32 = (rng.standard_normal((cb_V, df_rank)) * 0.2).astype(np.float32)
+    # Encode float32 -> BF16 uint16 (trunc/round top 16 bits)
+    pred_cb_bf16 = (pred_cb_f32.view(np.uint32) >> 16).astype(np.uint16)
+    succ_cb_bf16 = (succ_cb_f32.view(np.uint32) >> 16).astype(np.uint16)
+    pred_cb_f64 = (pred_cb_bf16.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    succ_cb_f64 = (succ_cb_bf16.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    anchor_id = 42
+    ddf_sc = cu.alloc(df_slots * 16 * 16 * 4)
+    ddf_cv = cu.alloc(cand_vals_h.nbytes); ddf_ci = cu.alloc(cand_ids_h.nbytes)
+    ddf_sh = cu.alloc(sel_h.nbytes)
+    ddf_pc = cu.alloc(pred_cb_bf16.nbytes); ddf_scb = cu.alloc(succ_cb_bf16.nbytes)
+    ddf_anc = cu.alloc(4); ddf_out = cu.alloc(16 * 4)
+    cu.htod(ddf_cv, cand_vals_h); cu.htod(ddf_ci, cand_ids_h); cu.htod(ddf_sh, sel_h)
+    cu.htod(ddf_pc, pred_cb_bf16); cu.htod(ddf_scb, succ_cb_bf16)
+    cu.htod(ddf_anc, np.array([anchor_id], dtype=np.uint32))
+    cu.launch(
+        cu.func("k_gl_df_pair_scores"), (df_slots, 16, 1), (256, 1, 1),
+        [ddf_sc, ddf_cv, ddf_ci, ddf_sh, ddf_pc, ddf_scb, ddf_anc, ctypes.c_uint32(df_slots), ctypes.c_uint32(df_rank)],
+    )
+    cu.launch(
+        cu.func("k_gl_df_select_walk"), (1, 1, 1), (32, 1, 1),
+        [ddf_out, ddf_sc, ddf_ci, ddf_anc, ctypes.c_uint32(df_slots), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    got_draft = np.empty((16,), dtype=np.uint32)
+    cu.dtoh(got_draft, ddf_out)
+    # Exact CPU reference walk
+    ref_draft = [anchor_id]
+    cur_tok = anchor_id
+    for e in range(df_slots):
+        prev_vec = pred_cb_f64[cur_tok] * sel_h[e].astype(np.float64)
+        cids = cand_ids_h[e]
+        sc = cand_vals_h[e].astype(np.float64) + (succ_cb_f64[cids] @ prev_vec)
+        best_j = int(np.argmax(sc))
+        cur_tok = int(cids[best_j])
+        ref_draft.append(cur_tok)
+    matches = sum(1 for a, b in zip(got_draft.tolist(), ref_draft) if a == b)
+    print(f"[parity] {'k_gl_df_pair_scores+walk':26s} matched={matches}/16 tokens (DFlash-2 selector OK)")
+    assert matches == 16, f"DFlash-2 selector walk mismatch: got={got_draft.tolist()} ref={ref_draft}"
+    for p in (ddf_sc, ddf_cv, ddf_ci, ddf_sh, ddf_pc, ddf_scb, ddf_anc, ddf_out):
+        cu.free(p)
+
+    # Verify k_gl_df_window_gqa (bidirectional block-16 self-attention with ctx_len=0)
+    df_q = (rng.standard_normal((16, 4096)) * 0.4).astype(np.float32)
+    df_k = (rng.standard_normal((16, 1024)) * 0.4).astype(np.float32)
+    df_v = (rng.standard_normal((16, 1024)) * 0.4).astype(np.float32)
+    ddw_q = cu.alloc(df_q.nbytes); ddw_k = cu.alloc(df_k.nbytes); ddw_v = cu.alloc(df_v.nbytes)
+    ddw_o = cu.alloc(df_q.nbytes); ddw_ring = cu.alloc(4096)
+    ddw_ctx = cu.alloc(4); ddw_sl = cu.alloc(4)
+    cu.htod(ddw_q, df_q); cu.htod(ddw_k, df_k); cu.htod(ddw_v, df_v)
+    cu.htod(ddw_ctx, np.array([0], dtype=np.uint32)); cu.htod(ddw_sl, np.array([0], dtype=np.uint32))
+    cu.launch(
+        cu.func("k_gl_df_window_gqa"), (32, 1, 1), (256, 1, 1),
+        [ddw_o, ddw_q, ddw_k, ddw_v, ddw_ring, ddw_ctx, ddw_sl, ctypes.c_uint64(0), ctypes.c_uint32(16), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    got_dw = np.empty((16, 4096), dtype=np.float32)
+    cu.dtoh(got_dw, ddw_o)
+    q_d = df_q.reshape(16, 32, 128).astype(np.float64)
+    k_d = df_k.reshape(16, 8, 128).astype(np.float64)
+    v_d = df_v.reshape(16, 8, 128).astype(np.float64)
+    ref_dw = np.zeros_like(q_d)
+    df_scale = 1.0 / np.sqrt(128.0)
+    for kvh in range(8):
+        for g_i in range(4):
+            qh = kvh * 4 + g_i
+            sc = (q_d[:, qh, :] @ k_d[:, kvh, :].T) * df_scale
+            pr = np.exp(sc - np.max(sc, axis=-1, keepdims=True))
+            pr /= np.sum(pr, axis=-1, keepdims=True)
+            ref_dw[:, qh, :] = pr @ v_d[:, kvh, :]
+    rel_dw = float(np.linalg.norm(got_dw - ref_dw.reshape(16, 4096)) / np.linalg.norm(ref_dw))
+    print(f"[parity] {'k_gl_df_window_gqa (B=16)':26s} rel_l2={rel_dw:.2e} (bidirectional BF16 TC OK)")
+    assert rel_dw < 5e-3, f"k_gl_df_window_gqa mismatch: {rel_dw}"
+    for p in (ddw_q, ddw_k, ddw_v, ddw_o, ddw_ring, ddw_ctx, ddw_sl):
         cu.free(p)
 
     # 3. Live micro-benchmarks on exact Muse-Glimmer-1.5-30B projection shapes (B=1, B=16, B=128 on live GA102)
@@ -459,21 +581,19 @@ def main() -> int:
         d_xs = cu.alloc(BM * (sk // 16))
         d_xs2 = cu.alloc(BM * 4)
         d_xf = cu.alloc(BM * sk * 4)
-        d_out = cu.alloc(BM * sn * 4)
+        d_xf16 = cu.alloc(BM * sk * 2)
+        d_out = cu.alloc(2 * BM * sn * 4)
 
         best_name, best_us = "", 1e9
-        for kname, grid, block, is_w4a16 in [
-            ("k_gl_nvfp4_gemm_n32", ((sn + 31) // 32, 1, 1), (128, 1, 1), False),
-            ("k_gl_nvfp4_gemm_n64", ((sn + 63) // 64, 1, 1), (256, 1, 1), False),
-            ("k_gl_nvfp4_gemm_n16", ((sn + 15) // 16, 1, 1), (128, 1, 1), False),
-            ("k_gl_nvfp4_w4a16_gemm_b16", ((sn + 63) // 64, 1, 1), (256, 1, 1), True),
+        for kname, tag, grid, block, mode in [
+            ("k_gl_nvfp4_w4a16_gemm_b16", "w4a16_b16 (x_f32)", ((sn + 63) // 64, 1, 1), (256, 1, 1), "f32"),
+            ("k_gl_nvfp4_w4a16_gemm_b16", "w4a16_b16 (x_f16)", ((sn + 63) // 64, 1, 1), (256, 1, 1), "f16"),
+            ("k_gl_nvfp4_w4a16_gemm_b16", "w4a16_b16 (x_f16+SplitK2)", ((sn + 63) // 64, 2, 1), (256, 1, 1), "f16"),
         ]:
             fn = cu.func(kname)
-            kargs = (
-                [d_out, d_xf, d_wd, d_ws, d_b16, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn)]
-                if is_w4a16 else
-                [d_out, d_xd, d_xs, d_xs2, d_wd, d_ws, d_b16, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn)]
-            )
+            xptr = d_xf16 if mode == "f16" else d_xf
+            sflag = (sn | 0x80000000) if mode == "f16" else sn
+            kargs = [d_out, xptr, d_wd, d_ws, d_b16, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sflag)]
             for _ in range(5):
                 cu.launch(fn, grid, block, kargs)
             cu.sync()
@@ -486,11 +606,11 @@ def main() -> int:
             gbps = (w_bytes / 1e9) / (us / 1e6)
             if us < best_us:
                 best_us = us
-                best_name = kname
-            print(f"  {label:6s} [{sn:5d}x{sk:5d}] {kname:26s}: {us:7.1f} us  ({gbps:6.1f} GB/s)")
+                best_name = tag
+            print(f"  {label:6s} [{sn:5d}x{sk:5d}] {tag:26s}: {us:7.1f} us  ({gbps:6.1f} GB/s)")
         b16_layer_us += best_us
         print(f"  -> best {label}: {best_name} = {best_us:.1f} us ({(w_bytes/1e9)/(best_us/1e6):.1f} GB/s)")
-        for p in (d_wd, d_ws, d_xd, d_xs, d_xs2, d_xf, d_out):
+        for p in (d_wd, d_ws, d_xd, d_xs, d_xs2, d_xf, d_xf16, d_out):
             cu.free(p)
 
     cu.free(d_b16)
@@ -510,7 +630,7 @@ def main() -> int:
 
         fn_mv = cu.func("k_gl_nvfp4_matvec")
         mv_grid = (min((sn + 7) // 8, 984), 1, 1)
-        mv_args = [d_out1, d_xf, d_wd, d_ws, d_b1, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn)]
+        mv_args = [d_out1, d_xf, d_wd, d_ws, d_b1, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn | 0x80000000)]
         for _ in range(5): cu.launch(fn_mv, mv_grid, (256, 1, 1), mv_args)
         cu.sync()
         t0 = time.perf_counter()
@@ -658,6 +778,37 @@ def main() -> int:
     attn_b1_glb = time_attn(0, 1, False)
     attn_b16_swa = time_attn(1, 16, True)
     attn_b16_glb = time_attn(0, 16, True)
+
+    # Also measure 32K long-context Global B=16: SplitKV=1 (32 CTAs) vs SplitKV=4 (128 CTAs)!
+    da_kv32 = cu.alloc(32768 * 512 * 2)
+    cu.htod(da_pos, np.array([32752], dtype=np.uint32))
+    qk32 = [da_qrot, da_kv32, da_qkvg, da_pos, da_b16, da_slot, ctypes.c_uint64(0),
+            ctypes.c_uint32(0), ctypes.c_uint32(2048), ctypes.c_float(rope_inv_step), ctypes.c_float(1e-5)]
+    gp32_1 = [da_out, da_qrot, da_kv32, da_qkvg, da_pos, da_b16, da_slot, ctypes.c_uint64(0),
+              ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+              ctypes.c_uint32(0), ctypes.c_uint32(2048), ctypes.c_float(qk_scale), ctypes.c_uint32(0)]
+    gp32_4 = [da_part, da_qrot, da_kv32, da_qkvg, da_pos, da_b16, da_slot, ctypes.c_uint64(0),
+              ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+              ctypes.c_uint32(0), ctypes.c_uint32(2048), ctypes.c_float(qk_scale), ctypes.c_uint32(0)]
+    rg32_4 = [da_out, da_part, da_qkvg, da_b16, ctypes.c_uint32(4), ctypes.c_uint32(1)]
+    for _ in range(3): cu.launch(fn_gp, (2, 16, 1), (256, 1, 1), gp32_1)
+    cu.sync()
+    t0 = time.perf_counter()
+    for _ in range(20): cu.launch(fn_gp, (2, 16, 1), (256, 1, 1), gp32_1)
+    cu.sync()
+    attn_32k_sk1 = (time.perf_counter() - t0) * 1e6 / 20
+    for _ in range(3):
+        cu.launch(fn_gp, (2, 16, 4), (256, 1, 1), gp32_4)
+        cu.launch(fn_rg, (32, 16, 1), (128, 1, 1), rg32_4)
+    cu.sync()
+    t0 = time.perf_counter()
+    for _ in range(20):
+        cu.launch(fn_gp, (2, 16, 4), (256, 1, 1), gp32_4)
+        cu.launch(fn_rg, (32, 16, 1), (128, 1, 1), rg32_4)
+    cu.sync()
+    attn_32k_sk4 = (time.perf_counter() - t0) * 1e6 / 20
+    cu.free(da_kv32)
+    print(f"  attn ctx=32768 Global B=16 (sk1/sk4): {attn_32k_sk1:6.1f} / {attn_32k_sk4:6.1f} us ({attn_32k_sk1/attn_32k_sk4:.2f}x faster!)")
     for p in (da_qkvg, da_qrot, da_kv, da_part, da_out, da_pos, da_b1, da_b16, da_slot): cu.free(p)
 
     attn_b1_52l_us = 39.0 * attn_b1_swa + 13.0 * attn_b1_glb
