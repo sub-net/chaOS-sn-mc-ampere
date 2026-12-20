@@ -746,13 +746,15 @@ def main() -> int:
     ze_diff = sum(1 for a, b in zip(got_ze1.tolist(), ref_draft) if a != b)
     print(f"[parity] {'k_gl_df_select_walk (ZE)':26s} deterministic=True diff_vs_greedy={ze_diff}/15 (ZE Gumbel OK)")
 
-    # Verify [51] k_gl_df_tree_build + [52] k_gl_df_tree_accept + [53] k_gl_tree_kv_compact!
+    # Verify [51] k_gl_df_tree_build + [52] k_gl_df_tree_accept + [53] k_gl_tree_kv_compact (v6: ReAnchor + Host Suffix + >16 depth!)
     d_ttok = cu.alloc(32 * 4); d_tpar = cu.alloc(32 * 4); d_tdep = cu.alloc(32 * 4)
     d_tanc = cu.alloc(32 * 4); d_tsd = cu.alloc(32 * 8); d_tit = cu.alloc(32 * 4)
+    # 1) Baseline DForkTree (no ReAnchor, no Suffix): exact spine + off-spine fork + ra_meta_out population!
     cu.launch(
         cu.func("k_gl_df_tree_build"), (1, 1, 1), (32, 1, 1),
         [d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, ddf_sc, ddf_ci, ddf_anc,
-         ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_float(1.0), ctypes.c_float(0.0),
+         ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+         ctypes.c_float(1.0), ctypes.c_float(0.0),
          ctypes.c_uint32(df_slots), ctypes.c_uint32(0)],
     )
     cu.sync()
@@ -765,9 +767,7 @@ def main() -> int:
         p = int(tpar_h[i])
         assert p < i and int(tdep_h[i]) == int(tdep_h[p]) + 1
         assert int(tanc_h[i]) == (int(tanc_h[p]) | (1 << i))
-    # Plant a target sequence that takes an off-spine fork node (node 16!) to prove fork acceptance > linear!
-    fork_p = int(tpar_h[16])
-    # Build path from 0 -> ... -> fork_p -> 16
+    # Plant a target sequence that takes an off-spine fork node (node 16!) to prove fork acceptance + ra_meta_out!
     fork_path = []
     c = 16
     while c != 0:
@@ -775,38 +775,54 @@ def main() -> int:
         c = int(tpar_h[c])
     fork_path.append(0)
     fork_path.reverse()
-    tgt_tok = np.full(32, 99999, dtype=np.uint32)
+    tgt_tok = np.full(32, 88888, dtype=np.uint32)
     for k_i in range(len(fork_path) - 1):
         tgt_tok[fork_path[k_i]] = ttok_h[fork_path[k_i + 1]]
     tgt_tok[16] = 77777  # bonus token after fork node 16
+    if len(fork_path) < 16:
+        rem_sp = 16 - len(fork_path)
+        exp_dshift = min(6, rem_sp)
+        tgt_tok[len(fork_path) + exp_dshift - 1] = 12345  # ReAnchor target token!
+    else:
+        exp_dshift = 0
     d_tgt = cu.alloc(32 * 4); cu.htod(d_tgt, tgt_tok)
-    d_emit = cu.alloc(16 * 4); d_apath = cu.alloc(16 * 4)
+    d_emit = cu.alloc(32 * 4); d_apath = cu.alloc(32 * 4); d_ra_meta = cu.alloc(16)
     d_tpos = cu.alloc(4); cu.htod(d_tpos, np.array([100], dtype=np.uint32))
     d_tacc = cu.alloc(4); d_tanchor = cu.alloc(4); d_tcb = cu.alloc(4); d_tcpos = cu.alloc(4); d_tctx = cu.alloc(4)
     cu.launch(
         cu.func("k_gl_df_tree_accept"), (1, 1, 1), (32, 1, 1),
         [d_ttok, d_tpar, d_tgt, d_emit, d_apath, d_tpos, d_tacc, d_tanchor, d_tcb, d_tcpos, d_tctx,
-         ctypes.c_uint32(32), ctypes.c_uint32(0)],
+         d_ra_meta, ctypes.c_uint32(32), ctypes.c_uint32(0)],
     )
     cu.sync()
     acc_h = np.empty(1, dtype=np.uint32); anc_h = np.empty(1, dtype=np.uint32)
-    apath_h = np.empty(16, dtype=np.uint32); emit_h = np.empty(16, dtype=np.uint32)
+    apath_h = np.empty(32, dtype=np.uint32); emit_h = np.empty(32, dtype=np.uint32)
+    ra_meta_h = np.empty(4, dtype=np.uint32)
     cu.dtoh(acc_h, d_tacc); cu.dtoh(anc_h, d_tanchor); cu.dtoh(apath_h, d_apath); cu.dtoh(emit_h, d_emit)
+    cu.dtoh(ra_meta_h, d_ra_meta)
     assert int(acc_h[0]) == len(fork_path) and int(anc_h[0]) == 77777
     assert apath_h[:len(fork_path)].tolist() == fork_path
-    # Verify [53] k_gl_tree_kv_compact copies accepted path rows cleanly into SWA, Global, and DF_TAPS
+    assert int(ra_meta_h[0]) == exp_dshift
+    if exp_dshift > 0:
+        assert int(ra_meta_h[1]) == 12345 and int(ra_meta_h[2]) == 100 + len(fork_path) and int(ra_meta_h[3]) == len(fork_path)
+    # Verify [53] k_gl_tree_kv_compact (grid=(62, 32, 1)) copies accepted SWA, Global, DF_TAPS, AND DF_RA_TAPS!
     d_swa_sl = cu.alloc(39 * 2048 * 1024); d_swa_tk = cu.alloc(39 * 32 * 1024)
     d_glb_sl = cu.alloc(13 * 256 * 448);   d_glb_tk = cu.alloc(13 * 32 * 448)
-    d_taps_d = cu.alloc(16 * 5 * 6656 * 4); d_taps_s = cu.alloc(32 * 5 * 6656 * 4)
+    d_taps_d = cu.alloc(32 * 5 * 6656 * 4); d_taps_s = cu.alloc(32 * 5 * 6656 * 4)
+    d_ra_taps = cu.alloc(6 * 5 * 6656 * 4)
     d_sl0 = cu.alloc(4); cu.htod(d_sl0, np.array([0], dtype=np.uint32))
-    # Fill distinct marker bytes in swa_tree_kv[layer=7, node=16] and glb_tree_kv[layer=3, node=16]
     swa_mark = np.full(1024, 0x5A, dtype=np.uint8)
     glb_mark = np.full(448, 0xA5, dtype=np.uint8)
+    ra_tap_mark = np.full(6656, 3.25, dtype=np.float32)
     cu.htod(ctypes.c_uint64(d_swa_tk.value + (7 * 32 + 16) * 1024), swa_mark)
     cu.htod(ctypes.c_uint64(d_glb_tk.value + (3 * 32 + 16) * 448), glb_mark)
+    if exp_dshift > 0:
+        src_ra_node = len(fork_path)
+        cu.htod(ctypes.c_uint64(d_taps_s.value + (src_ra_node * 5 + 2) * 6656 * 4), ra_tap_mark)
     cu.launch(
-        cu.func("k_gl_tree_kv_compact"), (57, 16, 1), (256, 1, 1),
+        cu.func("k_gl_tree_kv_compact"), (62, 32, 1), (256, 1, 1),
         [d_swa_sl, d_swa_tk, d_glb_sl, d_glb_tk, d_taps_d, d_taps_s,
+         d_ra_taps, d_ra_meta,
          d_apath, d_tacc, d_tcpos, d_sl0,
          ctypes.c_uint64(13 * 256 * 448), ctypes.c_uint64(256 * 448)],
     )
@@ -817,7 +833,77 @@ def main() -> int:
     cu.dtoh(got_swa_m, ctypes.c_uint64(d_swa_sl.value + (7 * 2048 + 100 + k_last) * 1024))
     cu.dtoh(got_glb_m, ctypes.c_uint64(d_glb_sl.value + (3 * 256 + 100 + k_last) * 448))
     assert np.all(got_swa_m == 0x5A) and np.all(got_glb_m == 0xA5), "TreeKvCompact mismatch!"
-    print(f"[parity] {'DForkTree B=32+Accept+KV':26s} spine=16/16 fork_acc={int(acc_h[0])} compact=OK (v5 tree OK)")
+    if exp_dshift > 0:
+        got_ra_tap = np.empty(6656, dtype=np.float32)
+        cu.dtoh(got_ra_tap, ctypes.c_uint64(d_ra_taps.value + (0 * 5 + 2) * 6656 * 4))
+        assert np.all(got_ra_tap == 3.25), "TreeKvCompact DF_RA_TAPS mismatch!"
+    print(f"[parity] {'DForkTree B=32+Accept+KV':26s} spine=16/16 fork_acc={int(acc_h[0])} ra_len={exp_dshift} compact=OK")
+
+    # 2) Unified v6 ReAnchor + Host Suffix Grafting -> prove acceptance > 16 tokens in ONE step!
+    #    ReAnchor matches spine node 10 and grafts 10 new tokens (depths 11..20 -> nodes 16..25)!
+    #    Host Suffix matches spine prefix 0..3 and grafts 4 new tokens (nodes 26..29)!
+    #    DForkTree fills nodes 30..31!
+    sc_32 = np.zeros((32, 16, 16), dtype=np.float32)
+    ci_32 = np.zeros((32, 16), dtype=np.uint32)
+    sc_base = np.empty((15, 16, 16), dtype=np.float32); cu.dtoh(sc_base, ddf_sc)
+    sc_32[:15] = sc_base
+    ci_32[:15] = cand_ids_h
+    # Construct ReAnchor slots 16..30 where argmax chain is 5000..5014 (all unique!)
+    for e in range(15):
+        ci_32[16 + e, :] = np.arange(5000 + e * 16, 5000 + (e + 1) * 16, dtype=np.uint32)
+        sc_32[16 + e, :, 0] = 100.0
+    d_sc32 = cu.alloc(sc_32.nbytes); cu.htod(d_sc32, sc_32)
+    d_ci32 = cu.alloc(ci_32.nbytes); cu.htod(d_ci32, ci_32)
+    ra_anchor_tok = int(ref_draft[10])  # matches spine node 10!
+    ra_in_meta = np.array([4, ra_anchor_tok, 100, 10], dtype=np.uint32)
+    d_ra_in = cu.alloc(16); cu.htod(d_ra_in, ra_in_meta)
+    suf_toks = [int(ref_draft[1]), int(ref_draft[2]), 60001, 60002, 60003, 60004]
+    suf_meta = np.array([len(suf_toks)] + suf_toks + [0] * (24 - len(suf_toks)), dtype=np.uint32)
+    d_suf_in = cu.alloc(suf_meta.nbytes); cu.htod(d_suf_in, suf_meta)
+    cu.launch(
+        cu.func("k_gl_df_tree_build"), (1, 1, 1), (32, 1, 1),
+        [d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, d_sc32, d_ci32, ddf_anc,
+         ctypes.c_uint64(0), ctypes.c_uint64(0), d_ra_in, d_suf_in,
+         ctypes.c_float(1.0), ctypes.c_float(0.0),
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    cu.dtoh(ttok_h, d_ttok); cu.dtoh(tpar_h, d_tpar); cu.dtoh(tdep_h, d_tdep); cu.dtoh(tanc_h, d_tanc)
+    # Verify topological invariants on all 32 nodes AND prove max depth == 20 (> 16!) via ReAnchor graft!
+    for i in range(1, 32):
+        p = int(tpar_h[i])
+        assert p < i and int(tdep_h[i]) == int(tdep_h[p]) + 1
+        assert int(tanc_h[i]) == (int(tanc_h[p]) | (1 << i))
+    max_depth = int(np.max(tdep_h))
+    deepest = int(np.argmax(tdep_h))
+    assert max_depth >= 20, f"ReAnchor graft failed to extend depth > 16: max_depth={max_depth}"
+    assert 60004 in ttok_h.tolist(), "Host Suffix graft tokens missing from tree!"
+    # Accept the entire 21-token ReAnchor-extended path in ONE step!
+    deep_path = []
+    c = deepest
+    while c != 0:
+        deep_path.append(c)
+        c = int(tpar_h[c])
+    deep_path.append(0)
+    deep_path.reverse()
+    tgt_deep = np.full(32, 99999, dtype=np.uint32)
+    for k_i in range(len(deep_path) - 1):
+        tgt_deep[deep_path[k_i]] = ttok_h[deep_path[k_i + 1]]
+    tgt_deep[deepest] = 55555
+    cu.htod(d_tgt, tgt_deep)
+    cu.htod(d_tpos, np.array([200], dtype=np.uint32))
+    cu.launch(
+        cu.func("k_gl_df_tree_accept"), (1, 1, 1), (32, 1, 1),
+        [d_ttok, d_tpar, d_tgt, d_emit, d_apath, d_tpos, d_tacc, d_tanchor, d_tcb, d_tcpos, d_tctx,
+         d_ra_meta, ctypes.c_uint32(32), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    cu.dtoh(acc_h, d_tacc); cu.dtoh(anc_h, d_tanchor); cu.dtoh(apath_h, d_apath); cu.dtoh(ra_meta_h, d_ra_meta)
+    assert int(acc_h[0]) == len(deep_path) and int(acc_h[0]) >= 21 and int(anc_h[0]) == 55555
+    assert int(ra_meta_h[0]) == 0  # acc >= 16 -> no rejected suffix
+    print(f"[parity] {'ReAnchor+Suffix Graft >16':26s} max_depth={max_depth} acc={int(acc_h[0])}/32 suffix_graft=OK")
+    for p in (d_sc32, d_ci32, d_ra_in, d_suf_in, d_ra_meta, d_ra_taps):
+        cu.free(p)
     for p in (d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, d_tgt, d_emit, d_apath, d_tpos, d_tacc,
               d_tanchor, d_tcb, d_tcpos, d_tctx, d_swa_sl, d_swa_tk, d_glb_sl, d_glb_tk, d_taps_d, d_taps_s, d_sl0):
         cu.free(p)
@@ -825,25 +911,40 @@ def main() -> int:
     for p in (ddf_sc, ddf_cv, ddf_ci, ddf_sh, ddf_pc, ddf_scb, ddf_anc, ddf_out):
         cu.free(p)
 
-    # Verify k_gl_df_window_gqa (bidirectional block-16 self-attention with ctx_len=0)
-    df_q = (rng.standard_normal((16, 4096)) * 0.4).astype(np.float32)
-    df_k = (rng.standard_normal((16, 1024)) * 0.4).astype(np.float32)
-    df_v = (rng.standard_normal((16, 1024)) * 0.4).astype(np.float32)
+    # Verify k_gl_df_window_gqa (B=32 dual-block: blk=0 baseline + blk=1 ReAnchor with DF_RA_KV!)
+    df_q = (rng.standard_normal((32, 4096)) * 0.4).astype(np.float32)
+    df_k = (rng.standard_normal((32, 1024)) * 0.4).astype(np.float32)
+    df_v = (rng.standard_normal((32, 1024)) * 0.4).astype(np.float32)
     ddw_q = cu.alloc(df_q.nbytes); ddw_k = cu.alloc(df_k.nbytes); ddw_v = cu.alloc(df_v.nbytes)
-    ddw_o = cu.alloc(df_q.nbytes); ddw_ring = cu.alloc(4096)
-    ddw_ctx = cu.alloc(4); ddw_sl = cu.alloc(4)
+    ddw_o = cu.alloc(df_q.nbytes); ddw_ring = cu.alloc(16 * 2112)
+    ddw_ra_kv = cu.alloc(6 * 2112)
+    ddw_ctx = cu.alloc(4); ddw_sl = cu.alloc(4); ddw_ralen = cu.alloc(4)
     cu.htod(ddw_q, df_q); cu.htod(ddw_k, df_k); cu.htod(ddw_v, df_v)
     cu.htod(ddw_ctx, np.array([0], dtype=np.uint32)); cu.htod(ddw_sl, np.array([0], dtype=np.uint32))
+    # Populate 4 ReAnchor FP8 KV rows via commit_only=2 in k_gl_df_qk_rope_ring!
+    ra_qkv = (rng.standard_normal((4, 2048)) * 0.5).astype(np.float32)
+    ra_knw = np.ones(128, dtype=np.float32)
+    d_ra_qkv = cu.alloc(ra_qkv.nbytes); cu.htod(d_ra_qkv, ra_qkv)
+    d_ra_knw = cu.alloc(ra_knw.nbytes); cu.htod(d_ra_knw, ra_knw)
+    d_ra_pos = cu.alloc(4); cu.htod(d_ra_pos, np.array([0], dtype=np.uint32))
+    cu.htod(ddw_ralen, np.array([4], dtype=np.uint32))
     cu.launch(
-        cu.func("k_gl_df_window_gqa"), (32, 1, 1), (256, 1, 1),
-        [ddw_o, ddw_q, ddw_k, ddw_v, ddw_ring, ddw_ctx, ddw_sl, ctypes.c_uint64(0), ctypes.c_uint32(16), ctypes.c_uint32(0)],
+        cu.func("k_gl_df_qk_rope_ring"), (40, 6, 1), (128, 1, 1),
+        [ddw_q, ddw_k, ddw_v, ddw_ra_kv, d_ra_qkv, d_ra_knw, d_ra_knw,
+         d_ra_pos, ddw_ralen, ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+         ctypes.c_uint32(2), ctypes.c_uint32(2048), ctypes.c_float(rope_inv_step), ctypes.c_float(1e-5)],
+    )
+    cu.launch(
+        cu.func("k_gl_df_window_gqa"), (32, 2, 1), (256, 1, 1),
+        [ddw_o, ddw_q, ddw_k, ddw_v, ddw_ring, ddw_ctx, ddw_sl, ctypes.c_uint64(0),
+         ddw_ra_kv, ddw_ralen, ctypes.c_uint32(16), ctypes.c_uint32(0)],
     )
     cu.sync()
-    got_dw = np.empty((16, 4096), dtype=np.float32)
+    got_dw = np.empty((32, 4096), dtype=np.float32)
     cu.dtoh(got_dw, ddw_o)
-    q_d = df_q.reshape(16, 32, 128).astype(np.float64)
-    k_d = df_k.reshape(16, 8, 128).astype(np.float64)
-    v_d = df_v.reshape(16, 8, 128).astype(np.float64)
+    q_d = df_q[:16].reshape(16, 32, 128).astype(np.float64)
+    k_d = df_k[:16].reshape(16, 8, 128).astype(np.float64)
+    v_d = df_v[:16].reshape(16, 8, 128).astype(np.float64)
     ref_dw = np.zeros_like(q_d)
     df_scale = 1.0 / np.sqrt(128.0)
     for kvh in range(8):
@@ -853,23 +954,77 @@ def main() -> int:
             pr = np.exp(sc - np.max(sc, axis=-1, keepdims=True))
             pr /= np.sum(pr, axis=-1, keepdims=True)
             ref_dw[:, qh, :] = pr @ v_d[:, kvh, :]
-    rel_dw = float(np.linalg.norm(got_dw - ref_dw.reshape(16, 4096)) / np.linalg.norm(ref_dw))
-    print(f"[parity] {'k_gl_df_window_gqa (B=16)':26s} rel_l2={rel_dw:.2e} (bidirectional BF16 TC OK)")
-    assert rel_dw < 5e-3, f"k_gl_df_window_gqa mismatch: {rel_dw}"
-    # Verify k_gl_df_window_gqa _pad=1 fused pre-scaled FP16 (v_out * 0.25)
-    ddw_o16 = cu.alloc(16 * 4096 * 2)
+    rel_dw = float(np.linalg.norm(got_dw[:16] - ref_dw.reshape(16, 4096)) / np.linalg.norm(ref_dw))
+    # Exact FP64 reference for blk=1 (ReAnchor block attending to 4 rotated ra_kv + 16 block KV!)
+    ra_k_raw = ra_qkv[:, :1024].reshape(4, 8, 128).astype(np.float64)
+    ra_v_raw = ra_qkv[:, 1024:2048].reshape(4, 8, 128).astype(np.float64)
+    ra_k_n = ra_k_raw / np.sqrt(np.mean(ra_k_raw * ra_k_raw, axis=-1, keepdims=True) + 1e-5)
+    ra_pos_arr = np.arange(4, dtype=np.float64)[:, None]
+    ra_ang = ra_pos_arr * freqs[None, :]
+    ra_cs, ra_sn = np.cos(ra_ang), np.sin(ra_ang)
+    ra_k_r = np.concatenate([
+        ra_k_n[..., :64] * ra_cs[:, None, :] - ra_k_n[..., 64:] * ra_sn[:, None, :],
+        ra_k_n[..., 64:] * ra_cs[:, None, :] + ra_k_n[..., :64] * ra_sn[:, None, :],
+    ], axis=-1)
+    q_d1 = df_q[16:].reshape(16, 32, 128).astype(np.float64)
+    k_d1 = np.concatenate([ra_k_r, df_k[16:].reshape(16, 8, 128).astype(np.float64)], axis=0)
+    v_d1 = np.concatenate([ra_v_raw, df_v[16:].reshape(16, 8, 128).astype(np.float64)], axis=0)
+    ref_dw1 = np.zeros_like(q_d1)
+    for kvh in range(8):
+        for g_i in range(4):
+            qh = kvh * 4 + g_i
+            sc = (q_d1[:, qh, :] @ k_d1[:, kvh, :].T) * df_scale
+            pr = np.exp(sc - np.max(sc, axis=-1, keepdims=True))
+            pr /= np.sum(pr, axis=-1, keepdims=True)
+            ref_dw1[:, qh, :] = pr @ v_d1[:, kvh, :]
+    rel_dw1 = float(np.linalg.norm(got_dw[16:] - ref_dw1.reshape(16, 4096)) / np.linalg.norm(ref_dw1))
+    print(f"[parity] {'k_gl_df_window_gqa (B=32)':26s} blk0={rel_dw:.2e} blk1_ra={rel_dw1:.2e} (ReAnchor FP8 KV OK)")
+    assert rel_dw < 5e-3 and rel_dw1 < 3e-2, f"k_gl_df_window_gqa mismatch: blk0={rel_dw}, blk1={rel_dw1}"
+    # Verify k_gl_df_window_gqa _pad=1 fused pre-scaled FP16 (v_out * 0.25) on both blocks!
+    ddw_o16 = cu.alloc(32 * 4096 * 2)
     cu.launch(
-        cu.func("k_gl_df_window_gqa"), (32, 1, 1), (256, 1, 1),
-        [ddw_o16, ddw_q, ddw_k, ddw_v, ddw_ring, ddw_ctx, ddw_sl, ctypes.c_uint64(0), ctypes.c_uint32(16), ctypes.c_uint32(1)],
+        cu.func("k_gl_df_window_gqa"), (32, 2, 1), (256, 1, 1),
+        [ddw_o16, ddw_q, ddw_k, ddw_v, ddw_ring, ddw_ctx, ddw_sl, ctypes.c_uint64(0),
+         ddw_ra_kv, ddw_ralen, ctypes.c_uint32(16), ctypes.c_uint32(1)],
     )
     cu.sync()
-    got_dw16 = np.empty((16, 4096), dtype=np.float16)
+    got_dw16 = np.empty((32, 4096), dtype=np.float16)
     cu.dtoh(got_dw16, ddw_o16)
     rel_dw16 = float(np.linalg.norm(got_dw16.astype(np.float32) * 4.0 - got_dw) / np.linalg.norm(got_dw))
-    print(f"[parity] {'k_gl_df_window_gqa (f16)':26s} rel_l2={rel_dw16:.2e} (fused x_f16*0.25 OK)")
+    print(f"[parity] {'k_gl_df_window_gqa (f16)':26s} rel_l2={rel_dw16:.2e} (dual-block x_f16*0.25 OK)")
     assert rel_dw16 < 2e-3, f"k_gl_df_window_gqa f16 mismatch: {rel_dw16}"
     cu.free(ddw_o16)
-    for p in (ddw_q, ddw_k, ddw_v, ddw_o, ddw_ring, ddw_ctx, ddw_sl):
+    for p in (d_ra_qkv, d_ra_knw, d_ra_pos, ddw_ra_kv, ddw_ralen, ddw_q, ddw_k, ddw_v, ddw_o, ddw_ring, ddw_ctx, ddw_sl):
+        cu.free(p)
+
+    # Verify [8] k_gl_nvfp4_gemm_pf Split-K (B=128, sk=3, x_f16) vs exact FP64 reference!
+    PF_B, PF_N, PF_K, PF_SK = 128, 6656, 4096, 3
+    pf_x_f32 = (rng.standard_normal((PF_B, PF_K)) * 0.5).astype(np.float32)
+    pf_x_f16 = (pf_x_f32 * 0.25).astype(np.float16)
+    pf_wd = rng.integers(0, 256, size=(PF_N, PF_K // 2), dtype=np.uint8)
+    pf_ws = rng.integers(0x28, 0x48, size=(PF_N, PF_K // 16), dtype=np.uint8)
+    pf_s2 = 0.05
+    pf_w_ref = dequant_nvfp4(pf_wd, pf_ws, pf_s2)
+    d_pf_x = cu.alloc(pf_x_f16.nbytes); cu.htod(d_pf_x, pf_x_f16)
+    d_pf_wd = cu.alloc(pf_wd.nbytes); cu.htod(d_pf_wd, pf_wd)
+    d_pf_ws = cu.alloc(pf_ws.nbytes); cu.htod(d_pf_ws, pf_ws)
+    d_pf_b = cu.alloc(4); cu.htod(d_pf_b, np.array([PF_B], dtype=np.uint32))
+    d_pf_out = cu.alloc(PF_SK * PF_B * PF_N * 4)
+    cu.launch(
+        cu.func("k_gl_nvfp4_gemm_pf"), (PF_N // 128, 1, PF_SK), (256, 1, 1),
+        [d_pf_out, d_pf_x, ctypes.c_uint64(0), ctypes.c_uint64(0), d_pf_wd, d_pf_ws, d_pf_b,
+         ctypes.c_uint32(PF_N), ctypes.c_uint32(PF_K), ctypes.c_float(pf_s2),
+         ctypes.c_uint32(PF_N | 0x80000000)],
+    )
+    cu.sync()
+    got_pf_sk = np.empty((PF_SK, PF_B, PF_N), dtype=np.float32)
+    cu.dtoh(got_pf_sk, d_pf_out)
+    got_pf_sum = got_pf_sk.sum(axis=0)
+    ref_pf_sum = (pf_x_f16.astype(np.float64) * 4.0) @ pf_w_ref.astype(np.float64).T
+    rel_pf_sk = float(np.linalg.norm(got_pf_sum - ref_pf_sum) / np.linalg.norm(ref_pf_sum))
+    print(f"[parity] {'k_gl_nvfp4_gemm_pf SK=3':26s} rel_l2={rel_pf_sk:.2e} (B=128 Split-K=3 vs FP64 ref)")
+    assert rel_pf_sk < 5e-3, f"k_gl_nvfp4_gemm_pf Split-K=3 mismatch: {rel_pf_sk}"
+    for p in (d_pf_x, d_pf_wd, d_pf_ws, d_pf_b, d_pf_out):
         cu.free(p)
 
     # Verify k_gl_df_conv2_apply write_nvfp4=2 (fused pre-scaled FP16) + k_gl_df_conv2_post_add_norm split_k_cnt=2
@@ -984,7 +1139,8 @@ def main() -> int:
         d_wd = cu.alloc(sn * (sk // 2)); d_ws = cu.alloc(sn * (sk // 16))
         d_xf = cu.alloc(sk * 4); d_out1 = cu.alloc(sn * 4)
         d_xd = cu.alloc(128 * (sk // 2)); d_xs = cu.alloc(128 * (sk // 16)); d_xs2 = cu.alloc(128 * 4)
-        d_out128 = cu.alloc(128 * sn * 4)
+        pf_sk = 3 if label in ("w_o", "w_down") else 1
+        d_out128 = cu.alloc(pf_sk * 128 * sn * 4)
 
         fn_mv = cu.func("k_gl_nvfp4_matvec")
         mv_grid = (min((sn + 7) // 8, 136), 1, 1)  # 2 persistent CTAs/SM on RTX 3080 (68 SMs -> 4x fewer s_xh2 loads!)
@@ -999,7 +1155,7 @@ def main() -> int:
         b1_layer_us += mv_us
 
         fn_pf = cu.func("k_gl_nvfp4_gemm_pf")
-        pf_grid = ((sn + 127) // 128, (128 + 127) // 128, 1)
+        pf_grid = ((sn + 127) // 128, (128 + 127) // 128, pf_sk)
         d_xf16_128 = cu.alloc(128 * sk * 2)
         pf_args = [d_out128, d_xf16_128, ctypes.c_uint64(0), ctypes.c_uint64(0), d_wd, d_ws, d_b128, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn | 0x80000000)]
         for _ in range(5): cu.launch(fn_pf, pf_grid, (256, 1, 1), pf_args)
@@ -1180,7 +1336,8 @@ def main() -> int:
     ddf_o = cu.alloc(16 * 4096 * 2); ddf_ring = cu.alloc(2048 * 2112); ddf_ctx = cu.alloc(4)
     cu.htod(ddf_ctx, np.array([2048], dtype=np.uint32))
     fn_dfw = cu.func("k_gl_df_window_gqa")
-    dfw_args = [ddf_o, ddf_q, ddf_k, ddf_v, ddf_ring, ddf_ctx, da_slot, ctypes.c_uint64(0), ctypes.c_uint32(16), ctypes.c_uint32(1)]
+    dfw_args = [ddf_o, ddf_q, ddf_k, ddf_v, ddf_ring, ddf_ctx, da_slot, ctypes.c_uint64(0),
+                ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint32(16), ctypes.c_uint32(1)]
     for _ in range(5): cu.launch(fn_dfw, (32, 1, 1), (256, 1, 1), dfw_args)
     cu.sync()
     t0 = time.perf_counter()

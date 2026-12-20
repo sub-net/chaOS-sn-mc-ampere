@@ -431,8 +431,9 @@ impl ActiveEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         anchor_tok: u32,
-    ) -> Result<(u32, [u32; 16], u64), ExecError> {
-        self.0.step_gl_df16(bar0, bar1, anchor_tok)
+        suffix_toks: &[u32],
+    ) -> Result<(u32, [u32; 32], u64), ExecError> {
+        self.0.step_gl_df16(bar0, bar1, anchor_tok, suffix_toks)
     }
 
     pub fn step_gl_mb_df16(

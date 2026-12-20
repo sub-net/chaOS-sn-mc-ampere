@@ -220,7 +220,7 @@ def main() -> int:
             raise RuntimeError(f"Non-zero spill/stack kernels: {detail}")
 
         buf = bytearray(code_cursor)
-        struct.pack_into("<8sII", buf, 0, b"CHGLKERN", 5, len(GLIMMER_KERNEL_NAMES))
+        struct.pack_into("<8sII", buf, 0, b"CHGLKERN", 6, len(GLIMMER_KERNEL_NAMES))
         for i, (off, sz, regs, bar, smem) in enumerate(entries):
             struct.pack_into("<IIHBxI", buf, 16 + i * 16, off, sz, regs, bar, smem)
         for off, code in blobs:

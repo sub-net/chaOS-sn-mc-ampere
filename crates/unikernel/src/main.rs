@@ -1710,10 +1710,31 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::ipc::STEP_MODE_GL_DF16 => {
-                                match eng.step_gl_df16(bar0, bar1.as_ref(), arg0) {
+                                let suffix_len = if p.len() >= 12 {
+                                    (u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize)
+                                        .min(24)
+                                } else {
+                                    0
+                                };
+                                let mut suffix_buf = [0u32; 24];
+                                if suffix_len > 0
+                                    && let Some(in_bulk) = shm_bulk_slice(shm, suffix_len * 4)
+                                {
+                                    for i in 0..suffix_len {
+                                        suffix_buf[i] = u32::from_le_bytes(
+                                            in_bulk[i * 4..i * 4 + 4].try_into().unwrap(),
+                                        );
+                                    }
+                                }
+                                match eng.step_gl_df16(
+                                    bar0,
+                                    bar1.as_ref(),
+                                    arg0,
+                                    &suffix_buf[..suffix_len],
+                                ) {
                                     Ok((accept, toks, gpu_ns)) => {
-                                        if let Some(out_bulk) = shm_bulk_slice_mut(shm, 64) {
-                                            for i in 0..16 {
+                                        if let Some(out_bulk) = shm_bulk_slice_mut(shm, 128) {
+                                            for i in 0..32 {
                                                 out_bulk[i * 4..i * 4 + 4]
                                                     .copy_from_slice(&toks[i].to_le_bytes());
                                             }

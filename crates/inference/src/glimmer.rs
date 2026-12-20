@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 5;
+pub const KERNEL_VERSION: u32 = 6;
 pub const NUM_KERNELS: usize = 54;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -408,6 +408,15 @@ pub mod scratch {
     pub const SCALAR_TREE_OUT_TOK: u64 = SCALARS + 3712; // u32[32] (3712..3840: raw target LM-head output tokens for 32 nodes)
     pub const SCALAR_TREE_SEED: u64 = SCALARS + 3840;    // u64[32] (3840..4096: per-node ZE RNG seed)
     pub const SCALAR_TREE_INV_TEMP: u64 = SCALARS + 4096;// f32[32] (4096..4224: per-node inv_temp)
+    pub const SCALAR_TREE_EMIT_TOK: u64 = SCALARS + 4224;// u32[32] (4224..4352: up to 32 emitted accepted tokens)
+    pub const SCALAR_TREE_ACCEPT_PATH_32: u64 = SCALARS + 4352; // u32[32] (4352..4480: up to 32 accepted node indices)
+    pub const SCALAR_SUFFIX_LEN: u64 = SCALARS + 4480;   // u32 (0..=24 host suffix/numeric/grammar draft length)
+    pub const SCALAR_SUFFIX_TOK: u64 = SCALARS + 4484;   // u32[24] (4484..4580: host suffix token IDs)
+    pub const SCALAR_RA_LEN: u64 = SCALARS + 4608;       // u32 (0..=6 ReAnchor rejected-suffix length)
+    pub const SCALAR_RA_ANCHOR: u64 = SCALARS + 4612;    // u32 (ReAnchor anchor token ID)
+    pub const SCALAR_RA_POS: u64 = SCALARS + 4616;       // u32 (RoPE start pos of rejected suffix)
+    pub const SCALAR_RA_SRC_START: u64 = SCALARS + 4620; // u32 (first rejected spine node in DF_TAPS[32..63])
+    pub const SCALAR_DF_BATCH_31: u64 = SCALARS + 4624;  // u32 (constant 31 for dual-block ReAnchor Q2 LM-head)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -426,43 +435,47 @@ pub mod scratch {
     pub const SAMPLE_VALS: u64 = 0x0DE0_0000;          // 64 KiB    [16, 680] FP32
     pub const SAMPLE_IDS: u64 = 0x0DE1_0000;           // 64 KiB    [16, 680] u32
 
-    // DFlash-2 scratch buffers (sized for B <= 512 context commit, B = 16 draft block)
+    // DFlash-2 scratch buffers (sized for B <= 512 context commit, B_df = 32 dual-block ReAnchor draft)
     pub const DF_TAPS: u64 = 0x0DF0_0000;              // 65.0 MiB  [512, 5 * 6656 = 33280] FP32 target taps
     pub const DF_CTX: u64 = 0x1200_0000;               // 13.0 MiB  [512, 6656] FP32 projected + normed target ctx
-    pub const DF_X: u64 = 0x12D0_0000;                 // 0.50 MiB  [16, 6656] FP32 draft block residual
-    pub const DF_XN: u64 = 0x12D8_0000;                // 0.50 MiB  [16, 6656] FP32 draft normed
-    pub const DF_CONV_COEFF: u64 = 0x12E0_0000;        // 128 KiB   [16, 1664] FP32 dynamic 2-tap conv coefficients
-    pub const DF_CONV_OUT: u64 = 0x12E2_0000;          // 0.50 MiB  [16, 6656] FP32 pre-convolved input
-    pub const DF_QKV: u64 = 0x12EA_0000;               // 12.0 MiB  [512, 6144] FP32 (Q|K|V for draft or K|V for ctx commit)
-    pub const DF_Q_ROT: u64 = 0x13AA_0000;             // 0.25 MiB  [16, 4096] FP32
-    pub const DF_K_BLK: u64 = 0x13AE_0000;             // 64 KiB    [16, 1024] FP32 (current block K for bidirectional self-attn)
-    pub const DF_V_BLK: u64 = 0x13AF_0000;             // 64 KiB    [16, 1024] FP32 (current block V for bidirectional self-attn)
-    pub const DF_ATTN_OUT: u64 = 0x13B0_0000;          // 0.25 MiB  [16, 4096] FP32
-    pub const DF_SUB_OUT: u64 = 0x13B4_0000;           // 0.50 MiB  [16, 6656] FP32 (o_proj or down_proj output)
-    pub const DF_GATE_UP: u64 = 0x13BC_0000;           // 2.50 MiB  [16, 39936] FP32
-    pub const DF_FFN_ACT: u64 = 0x13E4_0000;           // 1.25 MiB  [16, 19968] FP32
-    pub const DF_TOP16_STAGE1_VAL: u64 = 0x13F8_0000;  // 1.00 MiB  [15, 680, 16] FP32
-    pub const DF_TOP16_STAGE1_ID: u64 = 0x1408_0000;   // 1.00 MiB  [15, 680, 16] u32
-    pub const DF_CAND_VAL: u64 = 0x1418_0000;          // 1 KiB     [15, 16] FP32
-    pub const DF_CAND_ID: u64 = 0x1419_0000;           // 1 KiB     [15, 16] u32
-    pub const DF_SEL_H: u64 = 0x141A_0000;             // 16 KiB    [15, 256] FP32
-    pub const DF_PAIR_SCORES: u64 = 0x141B_0000;       // 16 KiB    [15, 16, 16] FP32
+    pub const DF_X: u64 = 0x12D0_0000;                 // 1.00 MiB  [32, 6656] FP32 draft block residual (baseline + ReAnchor)
+    pub const DF_XN: u64 = 0x12E0_0000;                // 1.00 MiB  [32, 6656] FP32 draft normed
+    pub const DF_CONV_COEFF: u64 = 0x12F0_0000;        // 256 KiB   [32, 1664] FP32 dynamic 2-tap conv coefficients
+    pub const DF_CONV_OUT: u64 = 0x12F4_0000;          // 1.00 MiB  [32, 6656] FP32 pre-convolved input
+    pub const DF_QKV: u64 = 0x1304_0000;               // 12.0 MiB  [512, 6144] FP32 (Q|K|V for draft or K|V for ctx commit)
+    pub const DF_Q_ROT: u64 = 0x13C4_0000;             // 0.50 MiB  [32, 4096] FP32
+    pub const DF_K_BLK: u64 = 0x13CC_0000;             // 128 KiB   [32, 1024] FP32 (current block K for bidirectional self-attn)
+    pub const DF_V_BLK: u64 = 0x13CE_0000;             // 128 KiB   [32, 1024] FP32 (current block V for bidirectional self-attn)
+    pub const DF_ATTN_OUT: u64 = 0x13D0_0000;          // 0.50 MiB  [32, 4096] FP32
+    pub const DF_SUB_OUT: u64 = 0x13D8_0000;           // 1.00 MiB  [32, 6656] FP32 (o_proj or down_proj output)
+    pub const DF_GATE_UP: u64 = 0x13E8_0000;           // 5.00 MiB  [32, 39936] FP32
+    pub const DF_FFN_ACT: u64 = 0x1438_0000;           // 2.50 MiB  [32, 19968] FP32
+    pub const DF_TOP16_STAGE1_VAL: u64 = 0x1460_0000;  // 1.00 MiB  [15, 680, 16] FP32
+    pub const DF_TOP16_STAGE1_ID: u64 = 0x1470_0000;   // 1.00 MiB  [15, 680, 16] u32
+    pub const DF_CAND_VAL: u64 = 0x1480_0000;          // 64 KiB    [32, 16] FP32 (2,048 B)
+    pub const DF_CAND_ID: u64 = 0x1481_0000;           // 64 KiB    [32, 16] u32 (2,048 B)
+    pub const DF_SEL_H: u64 = 0x1482_0000;             // 64 KiB    [32, 256] FP32 (32,768 B)
+    pub const DF_PAIR_SCORES: u64 = 0x1483_0000;       // 64 KiB    [32, 16, 16] FP32 (32,768 B)
     // Basalt Q2 LM-head proxy scratch buffers (~512 KiB total, 64 KiB aligned)
-    pub const Q2_X_I8: u64 = 0x1420_0000;              // 128 KiB   [208, 16, 8] int32 (106,496 B)
-    pub const Q2_X_D: u64 = 0x1422_0000;               // 16 KiB    [208, 16] FP32 (13,312 B)
-    pub const Q2_X_SUM: u64 = 0x1422_4000;             // 16 KiB    [208, 16] FP32 (13,312 B)
-    pub const Q2_X_BAD: u64 = 0x1422_8000;             // 64 B      [16] u32 (NaN/Inf flag per slot)
-    pub const Q2_CAND_VAL: u64 = 0x1423_0000;          // 128 KiB   [16, 680 * 2] FP32 (87,040 B)
-    pub const Q2_CAND_ID: u64 = 0x1425_0000;           // 128 KiB   [16, 680 * 2] u32 (87,040 B)
-    pub const DF_CONV_PART: u64 = 0x1428_0000;         // 512 KiB   [4, 16, 1664] FP32 Split-K partials (425,984 B)
-    // Basalt Q2 32-column scratch for B=32 Bilinear Lattice Draft Tree (~1.4 MiB, 64 KiB aligned)
-    pub const Q2_X32_I8: u64 = 0x1430_0000;            // 256 KiB   [208, 32, 8] int32 (212,992 B)
-    pub const Q2_X32_D: u64 = 0x1434_0000;             //  32 KiB   [208, 32] FP32 (26,624 B)
-    pub const Q2_X32_SUM: u64 = 0x1434_8000;           //  32 KiB   [208, 32] FP32 (26,624 B)
-    pub const Q2_X32_BAD: u64 = 0x1435_0000;           // 128 B     [32] u32
-    pub const Q2_CAND32_VAL: u64 = 0x1436_0000;        // 512 KiB   [32, 1020 * 2] FP32 (261,120 B)
-    pub const Q2_CAND32_ID: u64 = 0x143E_0000;         // 512 KiB   [32, 1020 * 2] u32 (261,120 B)
-    // End of scratch used: 0x1446_0000 (~324.4 MiB) < 384 MiB (0x1800_0000)
+    pub const Q2_X_I8: u64 = 0x1484_0000;              // 128 KiB   [208, 16, 8] int32 (106,496 B)
+    pub const Q2_X_D: u64 = 0x1486_0000;               // 16 KiB    [208, 16] FP32 (13,312 B)
+    pub const Q2_X_SUM: u64 = 0x1486_4000;             // 16 KiB    [208, 16] FP32 (13,312 B)
+    pub const Q2_X_BAD: u64 = 0x1486_8000;             // 64 B      [16] u32 (NaN/Inf flag per slot)
+    pub const Q2_CAND_VAL: u64 = 0x1487_0000;          // 128 KiB   [16, 680 * 2] FP32 (87,040 B)
+    pub const Q2_CAND_ID: u64 = 0x1489_0000;           // 128 KiB   [16, 680 * 2] u32 (87,040 B)
+    pub const DF_CONV_PART: u64 = 0x148B_0000;         // 1.00 MiB  [2, 4, 16, 1664] FP32 Split-K partials (851,968 B)
+    // Basalt Q2 32-column scratch for B=32 Bilinear Lattice Draft Tree & Dual-Block ReAnchor (~1.4 MiB)
+    pub const Q2_X32_I8: u64 = 0x149B_0000;            // 256 KiB   [208, 32, 8] int32 (212,992 B)
+    pub const Q2_X32_D: u64 = 0x149F_0000;             //  32 KiB   [208, 32] FP32 (26,624 B)
+    pub const Q2_X32_SUM: u64 = 0x149F_8000;           //  32 KiB   [208, 32] FP32 (26,624 B)
+    pub const Q2_X32_BAD: u64 = 0x14A0_0000;           // 128 B     [32] u32
+    pub const Q2_CAND32_VAL: u64 = 0x14A1_0000;        // 512 KiB   [32, 1020 * 2] FP32 (261,120 B)
+    pub const Q2_CAND32_ID: u64 = 0x14A9_0000;         // 512 KiB   [32, 1020 * 2] u32 (261,120 B)
+    // ReAnchor (arXiv:2610.26531) temporary rejected-suffix context scratch (~1.31 MiB)
+    pub const DF_RA_TAPS: u64 = 0x14B1_0000;           // 1.00 MiB  [6, 5 * 6656] FP32 (798,720 B)
+    pub const DF_RA_CTX: u64 = 0x14C1_0000;            // 256 KiB   [6, 6656] FP32 (159,744 B)
+    pub const DF_RA_KV: u64 = 0x14C5_0000;             //  64 KiB   [5, 6, 2112 B] FP8 E4M3FN KV (63,360 B)
+    // End of scratch used: 0x14C6_0000 (~332.4 MiB) < 384 MiB (0x1800_0000)
 }
 
 /// Meta Muse Glimmer 1.5 50-layer Ring-0 ViT (`muse_glimmer_vision` + `vision_adapter` + `vision_projection`)
@@ -794,6 +807,8 @@ pub struct PGlDfTreeBuild {
     pub anchor_ptr: u64,
     pub inv_temp_ptr: u64,
     pub seed_ptr: u64,
+    pub ra_meta_ptr: u64,
+    pub suffix_meta_ptr: u64,
     pub out_mult: f32,
     pub softcap: f32,
     pub num_slots: u32,
@@ -814,6 +829,7 @@ pub struct PGlDfTreeAccept {
     pub commit_b_out: u64,
     pub commit_pos_out: u64,
     pub ctx_len_inout: u64,
+    pub ra_meta_out: u64,
     pub tree_size: u32,
     pub _pad: u32,
 }
@@ -827,6 +843,8 @@ pub struct PGlTreeKvCompact {
     pub glb_tree_kv: u64,
     pub df_taps_dst: u64,
     pub df_taps_src: u64,
+    pub df_ra_taps_dst: u64,
+    pub ra_meta_ptr: u64,
     pub accept_path: u64,
     pub accept_out: u64,
     pub commit_pos_ptr: u64,
@@ -943,6 +961,7 @@ pub struct PGlMbLmHeadSample1 {
 pub struct PGlDfInitBlock {
     pub x_out: u64,
     pub anchor_ptr: u64,
+    pub ra_meta_ptr: u64,
     pub embed_data: u64,
     pub embed_scales: u64,
     pub embed_s2: f32,
@@ -1009,6 +1028,7 @@ pub struct PGlDfQkRopeRing {
     pub batch_ptr: u64,
     pub active_slot_ptr: u64,
     pub ring_slot_stride: u64,
+    pub ra_len_ptr: u64,
     pub commit_only: u32,
     pub qkv_stride: u32,
     pub rope_inv_step: f32,
@@ -1026,6 +1046,8 @@ pub struct PGlDfWindowGqa {
     pub ctx_len_ptr: u64,
     pub active_slot_ptr: u64,
     pub ring_slot_stride: u64,
+    pub ra_kv_layer: u64,
+    pub ra_len_ptr: u64,
     pub block_size: u32,
     pub _pad: u32,
 }
@@ -1390,9 +1412,26 @@ mod tests {
         assert!(size_of::<PGlMbVerGqa>() <= 128);
         assert!(size_of::<PGlGqaReduceGate>() <= 128);
         assert!(size_of::<PGlGqaVerSplitk>() <= 128);
+        assert!(size_of::<PGlDfInitBlock>() <= 128);
         assert!(size_of::<PGlDfTreeBuild>() <= 128);
         assert!(size_of::<PGlDfTreeAccept>() <= 128);
         assert!(size_of::<PGlTreeKvCompact>() <= 128);
-        assert!(scratch::Q2_CAND32_ID + 512 * 1024 <= scratch::ARENA_BYTES);
+        assert!(scratch::SCALAR_DF_BATCH_31 + 4 <= scratch::EMBED_BF16);
+        assert!(scratch::DF_X + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_XN);
+        assert!(scratch::DF_XN + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_CONV_COEFF);
+        assert!(scratch::DF_CONV_COEFF + (32 * DF_CONV_PROJ_DIM * 4) as u64 <= scratch::DF_CONV_OUT);
+        assert!(scratch::DF_CONV_OUT + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_QKV);
+        assert!(scratch::DF_QKV + (GL_MAX_BATCH * DF_QKV_DIM * 4) as u64 <= scratch::DF_Q_ROT);
+        assert!(scratch::DF_Q_ROT + (32 * DF_Q_DIM * 4) as u64 <= scratch::DF_K_BLK);
+        assert!(scratch::DF_K_BLK + (32 * DF_KV_DIM * 4) as u64 <= scratch::DF_V_BLK);
+        assert!(scratch::DF_V_BLK + (32 * DF_KV_DIM * 4) as u64 <= scratch::DF_ATTN_OUT);
+        assert!(scratch::DF_ATTN_OUT + (32 * DF_Q_DIM * 4) as u64 <= scratch::DF_SUB_OUT);
+        assert!(scratch::DF_SUB_OUT + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_GATE_UP);
+        assert!(scratch::DF_GATE_UP + (32 * GATE_UP_DIM * 4) as u64 <= scratch::DF_FFN_ACT);
+        assert!(scratch::DF_FFN_ACT + (32 * INTERMEDIATE_SIZE * 4) as u64 <= scratch::DF_TOP16_STAGE1_VAL);
+        assert!(scratch::DF_CONV_PART + (2 * 4 * 16 * DF_CONV_PROJ_DIM * 4) as u64 <= scratch::Q2_X32_I8);
+        assert!(scratch::DF_RA_TAPS + (6 * 5 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_RA_CTX);
+        assert!(scratch::DF_RA_CTX + (6 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_RA_KV);
+        assert!(scratch::DF_RA_KV + (DF_NUM_LAYERS * 6 * DF_KV_ROW_BYTES) as u64 <= scratch::ARENA_BYTES);
     }
 }

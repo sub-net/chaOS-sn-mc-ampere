@@ -2183,19 +2183,31 @@ impl ShmClient {
         Ok((toks, gpu_ns))
     }
 
-    /// Single-RPC, single-GPU-submit fused DFlash-2 (`block_size=16`) draft + target verify +
-    /// accept + chained KV ring commit for Muse Glimmer 1.5 (zero host embedding lookups!).
-    pub fn step_gl_df16(&mut self, anchor: u32) -> Result<(Vec<u32>, u64), String> {
+    /// Single-RPC, single-GPU-submit fused DFlash-2 + ReAnchor + Host Suffix Tree (`B=32`)
+    /// draft + target verify + accept (1..=32 tokens) + chained KV ring commit for Muse Glimmer 1.5.
+    pub fn step_gl_df16(
+        &mut self,
+        anchor: u32,
+        suffix_toks: &[u32],
+    ) -> Result<(Vec<u32>, u64), String> {
+        let slen = suffix_toks.len().min(24);
+        if slen > 0 {
+            let mut raw = [0u8; 24 * 4];
+            for (i, &t) in suffix_toks[..slen].iter().enumerate() {
+                raw[i * 4..i * 4 + 4].copy_from_slice(&t.to_le_bytes());
+            }
+            self.bulk_slice_mut(slen * 4).copy_from_slice(&raw[..slen * 4]);
+        }
         let mut dp = PayloadWriter::new();
-        dp.u32(anchor).u32(STEP_MODE_GL_DF16);
+        dp.u32(anchor).u32(STEP_MODE_GL_DF16).u32(slen as u32);
         let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
         let rp = ReplySlice(resp.payload_slice());
         if rp.len() < 12 {
             return Err("truncated GlDf16 reply".into());
         }
-        let accept = (rp.u32_at(0) as usize).clamp(1, 16);
+        let accept = (rp.u32_at(0) as usize).clamp(1, 32);
         let gpu_ns = rp.u64_at(4);
-        let out_bulk = self.bulk_slice(64);
+        let out_bulk = self.bulk_slice(128);
         let mut toks = Vec::with_capacity(accept);
         for i in 0..accept {
             toks.push(u32::from_le_bytes(out_bulk[i * 4..i * 4 + 4].try_into().unwrap()));
@@ -2258,8 +2270,9 @@ impl ShmClient {
         let gpu_ns = rp.u64_at(4);
         let obulk = ReplySlice(self.bulk_slice(256));
         let mut results = Vec::with_capacity(l_cnt);
+        let max_acc = if l_cnt == 1 { 32 } else { 16 };
         for (li, &(_, mut p2, mut p1, mut cur)) in lanes.iter().enumerate() {
-            let acc = (acc_raw[li] as usize).clamp(1, 16);
+            let acc = (acc_raw[li] as usize).clamp(1, max_acc);
             let mut toks = Vec::with_capacity(acc);
             for r in 0..acc {
                 let t = obulk.u32_at((li * 16 + r) * 4);
@@ -2780,6 +2793,12 @@ impl ShmClient {
     fn bulk_slice(&self, len: usize) -> &[u8] {
         assert!(BULK_OFFSET + len <= self.len);
         unsafe { std::slice::from_raw_parts(self.base_ptr.add(BULK_OFFSET), len) }
+    }
+
+    #[inline]
+    fn bulk_slice_mut(&mut self, len: usize) -> &mut [u8] {
+        assert!(BULK_OFFSET + len <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.base_ptr.add(BULK_OFFSET), len) }
     }
 
     #[inline]

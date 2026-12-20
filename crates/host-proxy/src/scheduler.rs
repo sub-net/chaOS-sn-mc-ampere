@@ -957,8 +957,15 @@ impl Scheduler {
                     rem.min(max_spec_batch).min(seq_headroom)
                 };
                 let max_emit_16 = rem.min(16).min(seq_headroom);
-                let mut host_buf = [0u32; 15];
-                let max_host_k = max_emit_16.saturating_sub(1).min(15);
+                let is_nc = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
+                let is_gl = self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
+                    && self.spec_draft_len > 0;
+                let mut host_buf = [0u32; 24];
+                let max_host_k = if is_gl {
+                    rem.min(seq_headroom).saturating_sub(1).min(24)
+                } else {
+                    max_emit_16.saturating_sub(1).min(15)
+                };
                 let (mut host_k, host_src) = if self.host_draft_enabled && max_host_k >= 2 {
                     aj.drafter.propose_after(&[last_tok], max_host_k, &mut host_buf)
                 } else {
@@ -986,13 +993,10 @@ impl Scheduler {
                         host_k += ext_k;
                     }
                 }
-                let is_nc = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
-                let is_gl = self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
-                    && self.spec_draft_len > 0;
-                // DFlash-2 (block_size=16) averages 8-10 tok/step on code/math/tools; only
-                // let the host suffix drafter preempt it on long exact-copy bursts (>=12 tok).
+                // For Glimmer, host suffix/numeric/grammar drafts are grafted directly into the
+                // B=32 DFlash-2 + ReAnchor + DForkTree lattice in one submit (no preemption needed!).
                 let use_host = if is_gl {
-                    host_k >= 12
+                    false
                 } else if is_nc && self.nc_df_verify_b >= 2 {
                     false
                 } else {
@@ -1004,25 +1008,25 @@ impl Scheduler {
                 let mut df2_verify_batch = 0usize;
                 let mut nc_used_depth = 0u32;
                 let step_res = if use_host {
+                    let mut host_15 = [0u32; 15];
+                    host_15.copy_from_slice(&host_buf[..15]);
                     self.client.verify_draft_tokens(
-                        &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
+                        &self.model, aj.prev2, aj.prev1, last_tok, &host_15, host_k.min(15) + 1, eos_id,
                     )
-                } else if self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
-                    && self.spec_draft_len > 0
-                    && rem >= 2
-                    && seq_headroom >= 16
-                {
-                    // Single-RPC, single-GPU-submit fused DFlash-2 (block_size=16) draft + verify + ring commit.
-                    self.client.step_gl_df16(last_tok).map(|(toks, dt_ns)| {
-                        let (mut p2, mut p1) = (aj.prev2, aj.prev1);
-                        let mut cur = last_tok;
-                        for &t in &toks {
-                            p2 = p1;
-                            p1 = cur;
-                            cur = t;
-                        }
-                        (toks, dt_ns, p2, p1)
-                    })
+                } else if is_gl && rem >= 2 && seq_headroom >= 32 {
+                    // Single-RPC, single-GPU-submit fused DFlash-2 + ReAnchor + Host Suffix Tree (B=32).
+                    self.client
+                        .step_gl_df16(last_tok, &host_buf[..host_k.min(24)])
+                        .map(|(toks, dt_ns)| {
+                            let (mut p2, mut p1) = (aj.prev2, aj.prev1);
+                            let mut cur = last_tok;
+                            for &t in &toks {
+                                p2 = p1;
+                                p1 = cur;
+                                cur = t;
+                            }
+                            (toks, dt_ns, p2, p1)
+                        })
                 } else if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
                     && self.nc_df_verify_b >= 2
                     && rem >= 2
