@@ -178,7 +178,6 @@ def main() -> int:
         ("k_gl_nvfp4_gemm_n32", (N // 32, 1, 1), (128, 1, 1)),
         ("k_gl_nvfp4_gemm_n64", (N // 64, 1, 1), (256, 1, 1)),
         ("k_gl_nvfp4_gemm_n16", (N // 16, 1, 1), (128, 1, 1)),
-        ("k_gl_nvfp4_gemm_pf", ((N + 127) // 128, (M + 63) // 64, 1), (256, 1, 1)),
     ]:
         cu.launch(
             cu.func(kname), grid, block,
@@ -191,6 +190,28 @@ def main() -> int:
         rel_err = float(np.linalg.norm(got - ref_w4a4) / np.linalg.norm(ref_w4a4))
         print(f"[parity] {kname:26s} max_abs={max_err:.2e} rel_l2={rel_err:.2e}")
         assert max_err < 1e-3, f"{kname} mismatch: max_err={max_err}"
+
+    # W4A16 prefill GEMM (k_gl_nvfp4_gemm_pf: both x_f32 and pre-scaled x_f16 via bit 31!)
+    xf16_pf = (x_f32 * 0.25).astype(np.float16)
+    d_xf16_pf = cu.alloc(xf16_pf.nbytes)
+    cu.htod(d_xf16_pf, xf16_pf)
+    for label, x_ptr, stride_arg in [
+        ("k_gl_nvfp4_gemm_pf (f32)", d_xf, N),
+        ("k_gl_nvfp4_gemm_pf (f16)", d_xf16_pf, N | 0x80000000),
+    ]:
+        cu.launch(
+            cu.func("k_gl_nvfp4_gemm_pf"), ((N + 127) // 128, (M + 127) // 128, 1), (256, 1, 1),
+            [d_out, x_ptr, ctypes.c_uint64(0), ctypes.c_uint64(0), d_wd, d_ws, d_b,
+             ctypes.c_uint32(N), ctypes.c_uint32(K), ctypes.c_float(float(w_s2)), ctypes.c_uint32(stride_arg)],
+        )
+        cu.sync()
+        got = np.empty((M, N), dtype=np.float32)
+        cu.dtoh(got, d_out)
+        max_err = float(np.max(np.abs(got - ref_w4a16)))
+        rel_err = float(np.linalg.norm(got - ref_w4a16) / np.linalg.norm(ref_w4a16))
+        print(f"[parity] {label:26s} max_abs={max_err:.2e} rel_l2={rel_err:.2e}")
+        assert rel_err < 5e-3, f"{label} mismatch: rel_err={rel_err}"
+    cu.free(d_xf16_pf)
 
     # W4A16 B=16 (x_f32, pre-scaled x_f16 via bit 31, and Split-K=2 via gridDim.y=2)
     cu.launch(
@@ -717,7 +738,8 @@ def main() -> int:
 
         fn_pf = cu.func("k_gl_nvfp4_gemm_pf")
         pf_grid = ((sn + 127) // 128, (128 + 127) // 128, 1)
-        pf_args = [d_out128, d_xd, d_xs, d_xs2, d_wd, d_ws, d_b128, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn)]
+        d_xf16_128 = cu.alloc(128 * sk * 2)
+        pf_args = [d_out128, d_xf16_128, ctypes.c_uint64(0), ctypes.c_uint64(0), d_wd, d_ws, d_b128, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn | 0x80000000)]
         for _ in range(5): cu.launch(fn_pf, pf_grid, (256, 1, 1), pf_args)
         cu.sync()
         t0 = time.perf_counter()
@@ -727,6 +749,7 @@ def main() -> int:
         pf_tflops = (2.0 * 128 * sn * sk / 1e12) / (pf_us / 1e6)
         pf128_layer_us += pf_us
         print(f"  {label:6s} [{sn:5d}x{sk:5d}] B=1 matvec: {mv_us:6.1f} us ({mv_gbps:5.1f} GB/s) | B=128 pf: {pf_us:7.1f} us ({pf_tflops:5.1f} TFLOPS)")
+        cu.free(d_xf16_128)
         for p in (d_wd, d_ws, d_xf, d_out1, d_xd, d_xs, d_xs2, d_out128):
             cu.free(p)
     cu.free(d_b1); cu.free(d_b128)

@@ -1223,7 +1223,7 @@ impl ShmClient {
                     let dt = t0.elapsed().as_secs_f64().max(1e-6);
                     let gbps = (off as f64) / (1024.0 * 1024.0 * 1024.0) / dt;
                     eprintln!(
-                        "[load] {:.2}/{:.2} GiB streamed to GB202 GDDR7 ({:.2} GiB/s)",
+                        "[load] {:.2}/{:.2} GiB streamed to GA102 GDDR6X ({:.2} GiB/s)",
                         (off as f64) / (1024.0 * 1024.0 * 1024.0),
                         (total as f64) / (1024.0 * 1024.0 * 1024.0),
                         gbps
@@ -1261,7 +1261,7 @@ impl ShmClient {
                     }
                     let edt = te.elapsed().as_secs_f64().max(1e-6);
                     eprintln!(
-                        "[load] {:.2} MiB BF16 tok_embeddings streamed to GB202 GDDR7 ({:.2} GiB/s)",
+                        "[load] {:.2} MiB BF16 tok_embeddings streamed to GA102 GDDR6X ({:.2} GiB/s)",
                         (etotal as f64) / (1024.0 * 1024.0),
                         (etotal as f64) / (1024.0 * 1024.0 * 1024.0) / edt,
                     );
@@ -1288,7 +1288,7 @@ impl ShmClient {
                 }
                 let vdt = tv.elapsed().as_secs_f64().max(1e-6);
                 eprintln!(
-                    "[load] {:.2} MiB Ring-0 ViT weights streamed to GB202 GDDR7 ({:.2} GiB/s)",
+                    "[load] {:.2} MiB Ring-0 ViT weights streamed to GA102 GDDR6X ({:.2} GiB/s)",
                     (vtotal as f64) / (1024.0 * 1024.0),
                     (vtotal as f64) / (1024.0 * 1024.0 * 1024.0) / vdt,
                 );
