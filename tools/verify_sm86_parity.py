@@ -192,7 +192,7 @@ def main() -> int:
         print(f"[parity] {kname:26s} max_abs={max_err:.2e} rel_l2={rel_err:.2e}")
         assert max_err < 1e-3, f"{kname} mismatch: max_err={max_err}"
 
-    # W4A16 B=16
+    # W4A16 B=16 (BN=64, BK=512, block=256, cp.async.cg.16 + branchless UE4M3 scales)
     cu.launch(
         cu.func("k_gl_nvfp4_w4a16_gemm_b16"), ((N + 63) // 64, 1, 1), (256, 1, 1),
         [d_out, d_xf, d_wd, d_ws, d_b, ctypes.c_uint32(N), ctypes.c_uint32(K), ctypes.c_float(float(w_s2)), ctypes.c_uint32(N)],
@@ -375,6 +375,7 @@ def main() -> int:
     d_b16 = cu.alloc(4)
     cu.htod(d_b16, b16)
 
+    b16_layer_us = 0.0
     for label, sn, sk in shapes:
         w_bytes = sn * (sk // 2) + sn * (sk // 16)
         d_wd = cu.alloc(sn * (sk // 2))
@@ -412,6 +413,7 @@ def main() -> int:
                 best_us = us
                 best_name = kname
             print(f"  {label:6s} [{sn:5d}x{sk:5d}] {kname:26s}: {us:7.1f} us  ({gbps:6.1f} GB/s)")
+        b16_layer_us += best_us
         print(f"  -> best {label}: {best_name} = {best_us:.1f} us ({(w_bytes/1e9)/(best_us/1e6):.1f} GB/s)")
         for p in (d_wd, d_ws, d_xd, d_xs, d_xs2, d_xf, d_out):
             cu.free(p)
@@ -419,9 +421,11 @@ def main() -> int:
     cu.free(d_b16)
 
     # 4. B=1 decode matvec + B=128 prefill benchmark on live GA102
-    print("\n[bench] Muse-Glimmer-1.5-30B B=1 matvec & B=128 prefill (full-rate FP16-acc MMA):")
+    print("\n[bench] Muse-Glimmer-1.5-30B B=1 matvec & B=128 prefill (hoisted E2M1 + full-rate FP16-acc MMA):")
     d_b1 = cu.alloc(4); cu.htod(d_b1, np.array([1], dtype=np.uint32))
     d_b128 = cu.alloc(4); cu.htod(d_b128, np.array([128], dtype=np.uint32))
+    b1_layer_us = 0.0
+    pf128_layer_us = 0.0
     for label, sn, sk in shapes:
         w_bytes = sn * (sk // 2) + sn * (sk // 16)
         d_wd = cu.alloc(sn * (sk // 2)); d_ws = cu.alloc(sn * (sk // 16))
@@ -439,6 +443,7 @@ def main() -> int:
         cu.sync()
         mv_us = (time.perf_counter() - t0) * 1e6 / 40
         mv_gbps = (w_bytes / 1e9) / (mv_us / 1e6)
+        b1_layer_us += mv_us
 
         fn_pf = cu.func("k_gl_nvfp4_gemm_pf")
         pf_grid = ((sn + 127) // 128, 1, 1)
@@ -450,10 +455,95 @@ def main() -> int:
         cu.sync()
         pf_us = (time.perf_counter() - t0) * 1e6 / 20
         pf_tflops = (2.0 * 128 * sn * sk / 1e12) / (pf_us / 1e6)
+        pf128_layer_us += pf_us
         print(f"  {label:6s} [{sn:5d}x{sk:5d}] B=1 matvec: {mv_us:6.1f} us ({mv_gbps:5.1f} GB/s) | B=128 pf: {pf_us:7.1f} us ({pf_tflops:5.1f} TFLOPS)")
         for p in (d_wd, d_ws, d_xf, d_out1, d_xd, d_xs, d_xs2, d_out128):
             cu.free(p)
     cu.free(d_b1); cu.free(d_b128)
+
+    # 5. ViT MXFP8 (B=1024 patches, QKV [4608 x 1536]) & Full Basalt Q2 LM-Head (202,048 x 6,656) live timings
+    print("\n[bench] ViT 50L MXFP8 QKV (1024 patches) + Full Basalt Q2 LM-Head (202,048 vocab) + 52L tok/s projection:")
+    vbm, vbn, vbk = 1024, 4608, 1536
+    dv_xd = cu.alloc(vbm * vbk); dv_xs = cu.alloc(vbm * (vbk // 32))
+    dv_wd = cu.alloc(vbn * vbk); dv_ws = cu.alloc(vbn * (vbk // 32))
+    dv_bias = cu.alloc(vbn * 4); dv_out = cu.alloc(vbm * vbn * 4)
+    dv_b = cu.alloc(4); cu.htod(dv_b, np.array([vbm], dtype=np.uint32))
+    fn_vis = cu.func("k_gl_vis_mxfp8_gemm")
+    vis_args = [dv_out, dv_xd, dv_xs, dv_wd, dv_ws, dv_bias, dv_b, ctypes.c_uint32(vbn), ctypes.c_uint32(vbk)]
+    vis_grid = ((vbn + 63) // 64, (vbm + 63) // 64, 1)
+    for _ in range(5): cu.launch(fn_vis, vis_grid, (256, 1, 1), vis_args)
+    cu.sync()
+    t0 = time.perf_counter()
+    for _ in range(20): cu.launch(fn_vis, vis_grid, (256, 1, 1), vis_args)
+    cu.sync()
+    vis_us = (time.perf_counter() - t0) * 1e6 / 20
+    vis_tflops = (2.0 * vbm * vbn * vbk / 1e12) / (vis_us / 1e6)
+    print(f"  vit_qkv [ 4608x 1536] B=1024 MXFP8: {vis_us:7.1f} us ({vis_tflops:5.1f} TFLOPS)")
+    for p in (dv_xd, dv_xs, dv_wd, dv_ws, dv_bias, dv_out, dv_b): cu.free(p)
+
+    # Full-vocab Basalt Q2 screen1 (202,048 x 6,656 -> 6,314 tiles, 400.8 MiB Q2 proxy!)
+    q_full_tiles = 202048 // 32
+    q_full_gx = 680
+    dq_wq = cu.alloc(q_full_tiles * (6656 // 64) * 32 * 16)
+    dq_sc = cu.alloc(q_full_tiles * (6656 // 64) * 32 * 4)
+    dq_xi = cu.alloc((6656 // 32) * 16 * 8 * 4)
+    dq_xd = cu.alloc((6656 // 32) * 16 * 4)
+    dq_xs = cu.alloc((6656 // 32) * 16 * 4)
+    dq_cval = cu.alloc(16 * q_full_gx * 2 * 4)
+    dq_cid = cu.alloc(16 * q_full_gx * 2 * 4)
+    dq_scnt = cu.alloc(4); dq_invt = cu.alloc(4); dq_seed = cu.alloc(8)
+    cu.htod(dq_scnt, np.array([16], dtype=np.uint32))
+    cu.htod(dq_invt, np.array([0.0], dtype=np.float32))
+    cu.htod(dq_seed, np.array([42], dtype=np.uint64))
+    fn_q2 = cu.func("k_gl_lm_head_screen1_q2")
+    q2_args = [dq_cval, dq_cid, dq_xi, dq_xd, dq_xs, dq_wq, dq_sc, dq_scnt, dq_invt, dq_seed,
+               ctypes.c_float(1.0), ctypes.c_float(0.0), ctypes.c_uint32(16), ctypes.c_uint32(0),
+               ctypes.c_uint32(q_full_tiles), ctypes.c_uint32(q_full_gx)]
+    for _ in range(5): cu.launch(fn_q2, (q_full_gx, 1, 1), (128, 1, 1), q2_args)
+    cu.sync()
+    t0 = time.perf_counter()
+    for _ in range(20): cu.launch(fn_q2, (q_full_gx, 1, 1), (128, 1, 1), q2_args)
+    cu.sync()
+    q2_us = (time.perf_counter() - t0) * 1e6 / 20
+    q2_bytes = q_full_tiles * (6656 // 64) * 32 * 20
+    print(f"  lm_head [202048x6656] B=16 Basalt Q2: {q2_us:6.1f} us ({(q2_bytes/1e9)/(q2_us/1e6):5.1f} GB/s)")
+    for p in (dq_wq, dq_sc, dq_xi, dq_xd, dq_xs, dq_cval, dq_cid, dq_scnt, dq_invt, dq_seed): cu.free(p)
+
+    # Full-layer auxiliary ops (2x post_norm_add_pre_norm + SwiGLU at B=16) for realistic 52L tok/s projection
+    d_h = cu.alloc(16 * 6656 * 4); d_d = cu.alloc(16 * 6656 * 4); d_n = cu.alloc(16 * 6656 * 4)
+    d_w1 = cu.alloc(6656 * 4); d_w2 = cu.alloc(6656 * 4); d_dum = cu.alloc(64)
+    d_gu = cu.alloc(16 * 39936 * 4); d_ffn = cu.alloc(16 * 19968 * 4)
+    d_b16_p = cu.alloc(4); cu.htod(d_b16_p, np.array([16], dtype=np.uint32))
+    fn_rn = cu.func("k_gl_post_norm_add_pre_norm")
+    fn_sw = cu.func("k_gl_swiglu_quant_nvfp4")
+    rn_args = [d_h, d_n, d_d, d_w1, d_w2, d_b16_p, d_dum, d_dum, d_dum,
+               ctypes.c_uint32(6656), ctypes.c_float(1e-8), ctypes.c_float(1e-5),
+               ctypes.c_uint32(1), ctypes.c_uint32(1), ctypes.c_uint32(0), ctypes.c_uint32(0)]
+    sw_args = [d_ffn, d_dum, d_dum, d_dum, d_gu, d_b16_p, ctypes.c_uint32(19968), ctypes.c_uint32(0)]
+    for _ in range(5):
+        cu.launch(fn_rn, (16, 1, 1), (1024, 1, 1), rn_args)
+        cu.launch(fn_rn, (16, 1, 1), (1024, 1, 1), rn_args)
+        cu.launch(fn_sw, (16, 1, 1), (256, 1, 1), sw_args)
+    cu.sync()
+    t0 = time.perf_counter()
+    for _ in range(40):
+        cu.launch(fn_rn, (16, 1, 1), (1024, 1, 1), rn_args)
+        cu.launch(fn_rn, (16, 1, 1), (1024, 1, 1), rn_args)
+        cu.launch(fn_sw, (16, 1, 1), (256, 1, 1), sw_args)
+    cu.sync()
+    aux16_us = (time.perf_counter() - t0) * 1e6 / 40
+    for p in (d_h, d_d, d_n, d_w1, d_w2, d_dum, d_gu, d_ffn, d_b16_p): cu.free(p)
+
+    b1_52l_ms = (52.0 * (b1_layer_us + aux16_us * 0.25) + q2_us) / 1000.0
+    b16_52l_ms = (52.0 * (b16_layer_us + aux16_us) + 5.0 * (b16_layer_us + aux16_us) + q2_us) / 1000.0
+    pf128_52l_ms = (52.0 * (pf128_layer_us + aux16_us * 4.0)) / 1000.0
+    bw_scale_3090 = 936.0 / 760.0  # GDDR6X 3090 vs 3080
+    sm_scale_3090 = 82.0 / 68.0    # GA102 SMs 3090 vs 3080
+    print(f"  layer_aux (2x norm + SwiGLU, B=16):   {aux16_us:6.1f} us/layer")
+    print(f"  [proj] 52L B=1 greedy:          {b1_52l_ms:5.1f} ms ({1000.0/b1_52l_ms:5.1f} tok/s on 3080 -> ~{1000.0/b1_52l_ms*bw_scale_3090:5.1f} tok/s on RTX 3090)")
+    print(f"  [proj] 52L+5L DF2 B=16 (acc=6): {b16_52l_ms:5.1f} ms ({6000.0/b16_52l_ms:5.1f} tok/s on 3080 -> ~{6000.0/b16_52l_ms*bw_scale_3090:5.1f} tok/s on RTX 3090)")
+    print(f"  [proj] 52L B=128 prefill:       {pf128_52l_ms:5.1f} ms ({128000.0/pf128_52l_ms:5.1f} tok/s on 3080 -> ~{128000.0/pf128_52l_ms*sm_scale_3090:5.1f} tok/s on RTX 3090)")
+
     print("\n[parity] ALL CHECKS PASSED ON LIVE GA102 SILICON!")
     return 0
 

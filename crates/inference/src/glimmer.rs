@@ -263,7 +263,8 @@ impl GlimmerHeader {
         }
         // SAFETY: `GlimmerHeader` is `#[repr(C)]` POD with validated magic/version and length.
         let hdr = unsafe { &*(bytes.as_ptr() as *const Self) };
-        if hdr.num_layers as usize != NUM_LAYERS
+        if hdr.num_layers == 0
+            || hdr.num_layers as usize > NUM_LAYERS
             || hdr.hidden_size as usize != HIDDEN_SIZE
             || hdr.intermediate_size as usize != INTERMEDIATE_SIZE
             || hdr.vocab_size as usize != VOCAB_SIZE

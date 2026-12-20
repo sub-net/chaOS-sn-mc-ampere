@@ -34,8 +34,11 @@ jobs:
       - name: Run host crate tests
         run: cargo test --locked
 
-      - name: Self-test GA102 initrd stager
-        run: python3 tools/stage_ga102_initrd.py --self-test
+      - name: Self-test GA102 initrd, firmware extractor, and 10G slicer tools
+        run: |
+          python3 tools/stage_ga102_initrd.py --self-test
+          python3 tools/extract_ga102_fw.py --self-test
+          python3 tools/slice_glimmer_10g.py --self-test
 
       - name: Run live QEMU PVH direct-boot ivshmem smoke test
         run: |

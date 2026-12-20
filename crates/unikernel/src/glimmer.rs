@@ -593,7 +593,8 @@ impl GlimmerEngine {
             )?;
         }
 
-        for li in 0..NUM_LAYERS {
+        let n_layers = (hdr.num_layers as usize).min(NUM_LAYERS);
+        for li in 0..n_layers {
             let l = &hdr.layers[li];
             let is_swa = u32::from(l.layer_kind == LAYER_KIND_SWA);
             let (kv_va, slot_kv_stride) = if l.layer_kind == LAYER_KIND_SWA {
@@ -1118,12 +1119,12 @@ impl GlimmerEngine {
 
             // 6. Fused post_feedforward_layernorm (eps=1e-8) + residual add + next input_layernorm (or final norm!)
             //    (+ fused NVFP4 quant for next layer's w_qkvg!)
-            let next_norm_va = if li + 1 < NUM_LAYERS {
+            let next_norm_va = if li + 1 < n_layers {
                 wb + hdr.layers[li + 1].in_norm
             } else {
                 wb + hdr.final_norm_off
             };
-            let fuse_next_qkv_quant = needs_nvfp4_act && (li + 1 < NUM_LAYERS);
+            let fuse_next_qkv_quant = needs_nvfp4_act && (li + 1 < n_layers);
             self.push_k(
                 GlKernelId::PostNormAddPreNorm,
                 [max_b, 1, 1],
