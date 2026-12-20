@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Live GA102 (RTX 3080 / RTX 3090) numerical parity & micro-benchmark harness for glimmer_sm86.cubin.
+
+Uses only stdlib ctypes + libcuda.so.1 + numpy (zero PyTorch/CuPy dependency).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import math
+import time
+import numpy as np
+
+E2M1_LUT = np.array(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=np.float64,
+)
+
+
+def e4m3_byte_to_f64(b: int) -> float:
+    sign = -1.0 if (b & 0x80) else 1.0
+    exp = (b >> 3) & 0xF
+    mant = b & 0x7
+    if exp == 0xF and mant == 0x7:
+        return math.nan
+    if exp == 0:
+        return sign * (mant / 512.0)
+    return sign * (1.0 + mant / 8.0) * (2.0 ** (exp - 7))
+
+
+E4M3_LUT = np.array([e4m3_byte_to_f64(i) for i in range(256)], dtype=np.float64)
+
+
+def dequant_nvfp4(data_u8: np.ndarray, scales_u8: np.ndarray, s2: np.ndarray | float) -> np.ndarray:
+    rows, k_half = data_u8.shape
+    lo = E2M1_LUT[data_u8 & 0xF]
+    hi = E2M1_LUT[(data_u8 >> 4) & 0xF]
+    vals = np.stack([lo, hi], axis=-1).reshape(rows, k_half * 2 // 16, 16)
+    sc = E4M3_LUT[scales_u8 & 0x7F]
+    if np.ndim(s2) == 1:
+        sc = sc * s2[:, None]
+    else:
+        sc = sc * float(s2)
+    return (vals * sc[:, :, None]).reshape(rows, k_half * 2)
+
+
+def dequant_mxfp8(data_u8: np.ndarray, scales_u8: np.ndarray) -> np.ndarray:
+    rows, k = data_u8.shape
+    vals = E4M3_LUT[data_u8].reshape(rows, k // 32, 32)
+    sc = np.where(scales_u8 == 0, 0.0, np.ldexp(1.0, scales_u8.astype(np.int32) - 127))
+    return (vals * sc[:, :, None]).reshape(rows, k)
+
+
+class CudaDriver:
+    def __init__(self, device_index: int = 0):
+        self.lib = ctypes.CDLL("libcuda.so.1")
+        self._chk(self.lib.cuInit(0), "cuInit")
+        dev = ctypes.c_int()
+        self._chk(self.lib.cuDeviceGet(ctypes.byref(dev), device_index), "cuDeviceGet")
+        name = ctypes.create_string_buffer(256)
+        self._chk(self.lib.cuDeviceGetName(name, 256, dev), "cuDeviceGetName")
+        self.device_name = name.value.decode()
+        self.ctx = ctypes.c_void_p()
+        self._chk(self.lib.cuCtxCreate_v2(ctypes.byref(self.ctx), 0, dev), "cuCtxCreate")
+        self.mod = ctypes.c_void_p()
+
+    def _chk(self, rc: int, op: str):
+        if rc != 0:
+            raise RuntimeError(f"{op} failed with CUDA error {rc}")
+
+    def load_cubin(self, path: str):
+        self._chk(self.lib.cuModuleLoad(ctypes.byref(self.mod), path.encode()), "cuModuleLoad")
+
+    def func(self, name: str) -> ctypes.c_void_p:
+        f = ctypes.c_void_p()
+        self._chk(self.lib.cuModuleGetFunction(ctypes.byref(f), self.mod, name.encode()), f"cuModuleGetFunction({name})")
+        return f
+
+    def alloc(self, nbytes: int) -> ctypes.c_uint64:
+        p = ctypes.c_uint64()
+        self._chk(self.lib.cuMemAlloc_v2(ctypes.byref(p), ctypes.c_size_t(max(nbytes, 16))), "cuMemAlloc")
+        return p
+
+    def free(self, ptr: ctypes.c_uint64):
+        self._chk(self.lib.cuMemFree_v2(ptr), "cuMemFree")
+
+    def htod(self, dst: ctypes.c_uint64, arr: np.ndarray):
+        arr = np.ascontiguousarray(arr)
+        self._chk(
+            self.lib.cuMemcpyHtoD_v2(dst, ctypes.c_void_p(arr.ctypes.data), ctypes.c_size_t(arr.nbytes)),
+            "cuMemcpyHtoD",
+        )
+
+    def dtoh(self, dst: np.ndarray, src: ctypes.c_uint64):
+        self._chk(
+            self.lib.cuMemcpyDtoH_v2(ctypes.c_void_p(dst.ctypes.data), src, ctypes.c_size_t(dst.nbytes)),
+            "cuMemcpyDtoH",
+        )
+
+    def launch(self, fn, grid, block, args, smem: int = 0):
+        c_args = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
+        self._chk(
+            self.lib.cuLaunchKernel(
+                fn,
+                grid[0], grid[1], grid[2],
+                block[0], block[1], block[2],
+                smem, None, c_args, None,
+            ),
+            "cuLaunchKernel",
+        )
+
+    def sync(self):
+        self._chk(self.lib.cuCtxSynchronize(), "cuCtxSynchronize")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cubin", required=True)
+    ap.add_argument("--device", type=int, default=0)
+    args = ap.parse_args()
+
+    cu = CudaDriver(args.device)
+    cu.load_cubin(args.cubin)
+    print(f"[parity] GPU: {cu.device_name}")
+
+    rng = np.random.default_rng(42)
+
+    # 1. Test k_gl_quant_nvfp4 + all 4 W4A4 NVFP4 GEMMs + W4A16 GEMM
+    M, N, K = 16, 256, 512
+    x_f32 = rng.standard_normal((M, K)).astype(np.float32) * 1.5
+    w_data = rng.integers(0, 256, size=(N, K // 2), dtype=np.uint8)
+    w_scales = rng.integers(8, 0x58, size=(N, K // 16), dtype=np.uint8)
+    w_s2 = np.float32(0.125)
+    batch_arr = np.array([M], dtype=np.uint32)
+
+    d_xf = cu.alloc(x_f32.nbytes)
+    d_xd = cu.alloc(M * (K // 2))
+    d_xs = cu.alloc(M * (K // 16))
+    d_xs2 = cu.alloc(M * 4)
+    d_wd = cu.alloc(w_data.nbytes)
+    d_ws = cu.alloc(w_scales.nbytes)
+    d_b = cu.alloc(4)
+    d_out = cu.alloc(M * N * 4)
+
+    cu.htod(d_xf, x_f32)
+    cu.htod(d_wd, w_data)
+    cu.htod(d_ws, w_scales)
+    cu.htod(d_b, batch_arr)
+
+    # Quantize x_f32 on GPU
+    cu.launch(
+        cu.func("k_gl_quant_nvfp4"),
+        (M, 1, 1), (256, 1, 1),
+        [d_xd, d_xs, d_xs2, d_xf, d_b, ctypes.c_uint32(K), ctypes.c_uint32(K)],
+    )
+    cu.sync()
+
+    xd_h = np.empty((M, K // 2), dtype=np.uint8)
+    xs_h = np.empty((M, K // 16), dtype=np.uint8)
+    xs2_h = np.empty((M,), dtype=np.float32)
+    cu.dtoh(xd_h, d_xd)
+    cu.dtoh(xs_h, d_xs)
+    cu.dtoh(xs2_h, d_xs2)
+
+    xq_f64 = dequant_nvfp4(xd_h, xs_h, xs2_h)
+    wq_f64 = dequant_nvfp4(w_data, w_scales, float(w_s2))
+    q_rel = np.linalg.norm(xq_f64 - x_f32) / np.linalg.norm(x_f32)
+    print(f"[parity] k_gl_quant_nvfp4 rel_l2={q_rel:.5f} (expect ~0.12 for E2M1)")
+    assert q_rel < 0.20
+
+    ref_w4a4 = xq_f64 @ wq_f64.T
+    ref_w4a16 = x_f32.astype(np.float64) @ wq_f64.T
+
+    for kname, grid, block in [
+        ("k_gl_nvfp4_gemm_n32", (N // 32, 1, 1), (128, 1, 1)),
+        ("k_gl_nvfp4_gemm_n64", (N // 64, 1, 1), (256, 1, 1)),
+        ("k_gl_nvfp4_gemm_n16", (N // 16, 1, 1), (128, 1, 1)),
+        ("k_gl_nvfp4_gemm_pf", ((N + 127) // 128, (M + 63) // 64, 1), (256, 1, 1)),
+    ]:
+        cu.launch(
+            cu.func(kname), grid, block,
+            [d_out, d_xd, d_xs, d_xs2, d_wd, d_ws, d_b, ctypes.c_uint32(N), ctypes.c_uint32(K), ctypes.c_float(float(w_s2)), ctypes.c_uint32(N)],
+        )
+        cu.sync()
+        got = np.empty((M, N), dtype=np.float32)
+        cu.dtoh(got, d_out)
+        max_err = float(np.max(np.abs(got - ref_w4a4)))
+        rel_err = float(np.linalg.norm(got - ref_w4a4) / np.linalg.norm(ref_w4a4))
+        print(f"[parity] {kname:26s} max_abs={max_err:.2e} rel_l2={rel_err:.2e}")
+        assert max_err < 1e-3, f"{kname} mismatch: max_err={max_err}"
+
+    # W4A16 B=16
+    cu.launch(
+        cu.func("k_gl_nvfp4_w4a16_gemm_b16"), ((N + 31) // 32, 1, 1), (256, 1, 1),
+        [d_out, d_xf, d_wd, d_ws, d_b, ctypes.c_uint32(N), ctypes.c_uint32(K), ctypes.c_float(float(w_s2)), ctypes.c_uint32(N)],
+    )
+    cu.sync()
+    got = np.empty((M, N), dtype=np.float32)
+    cu.dtoh(got, d_out)
+    max_err = float(np.max(np.abs(got - ref_w4a16)))
+    rel_err = float(np.linalg.norm(got - ref_w4a16) / np.linalg.norm(ref_w4a16))
+    print(f"[parity] {'k_gl_nvfp4_w4a16_gemm_b16':26s} max_abs={max_err:.2e} rel_l2={rel_err:.2e}")
+    assert rel_err < 5e-3
+
+    # 2. Test ViT MXFP8 quant + GEMM (k_gl_vis_quant_mxfp8 + k_gl_vis_mxfp8_gemm)
+    VM, VN, VK = 64, 128, 256
+    vx = rng.standard_normal((VM, VK)).astype(np.float32) * 1.2
+    vw_d = rng.integers(0, 0x7E, size=(VN, VK), dtype=np.uint8)
+    # Random valid E4M3FN bytes (avoid 0x7F/0xFF)
+    vw_d = np.where((vw_d & 0x7F) == 0x7F, 0x7E, vw_d).astype(np.uint8)
+    vw_s = rng.integers(123, 131, size=(VN, VK // 32), dtype=np.uint8)
+    vbias = rng.standard_normal((VN,)).astype(np.float32) * 0.1
+    vb = np.array([VM], dtype=np.uint32)
+
+    d_vxf = cu.alloc(vx.nbytes)
+    d_vxd = cu.alloc(VM * VK)
+    d_vxs = cu.alloc(VM * (VK // 32))
+    d_vwd = cu.alloc(vw_d.nbytes)
+    d_vws = cu.alloc(vw_s.nbytes)
+    d_vbias = cu.alloc(vbias.nbytes)
+    d_vb = cu.alloc(4)
+    d_vout = cu.alloc(VM * VN * 4)
+    cu.htod(d_vxf, vx)
+    cu.htod(d_vwd, vw_d)
+    cu.htod(d_vws, vw_s)
+    cu.htod(d_vbias, vbias)
+    cu.htod(d_vb, vb)
+
+    cu.launch(
+        cu.func("k_gl_vis_quant_mxfp8"),
+        ((VK + 127) // 128, VM, 1), (128, 1, 1),
+        [d_vxd, d_vxs, d_vxf, d_vb, ctypes.c_uint32(VK), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    vxd_h = np.empty((VM, VK), dtype=np.uint8)
+    vxs_h = np.empty((VM, VK // 32), dtype=np.uint8)
+    cu.dtoh(vxd_h, d_vxd)
+    cu.dtoh(vxs_h, d_vxs)
+    ref_vis = dequant_mxfp8(vxd_h, vxs_h) @ dequant_mxfp8(vw_d, vw_s).T + vbias[None, :]
+
+    cu.launch(
+        cu.func("k_gl_vis_mxfp8_gemm"),
+        ((VN + 63) // 64, (VM + 63) // 64, 1), (256, 1, 1),
+        [d_vout, d_vxd, d_vxs, d_vwd, d_vws, d_vbias, d_vb, ctypes.c_uint32(VN), ctypes.c_uint32(VK)],
+    )
+    cu.sync()
+    vgot = np.empty((VM, VN), dtype=np.float32)
+    cu.dtoh(vgot, d_vout)
+    vmax = float(np.max(np.abs(vgot - ref_vis)))
+    vrel = float(np.linalg.norm(vgot - ref_vis) / np.linalg.norm(ref_vis))
+    print(f"[parity] {'k_gl_vis_mxfp8_gemm':26s} max_abs={vmax:.2e} rel_l2={vrel:.2e}")
+    assert vrel < 1e-6, f"k_gl_vis_mxfp8_gemm mismatch: vrel={vrel}"
+
+    # Free small test buffers
+    for p in (d_xf, d_xd, d_xs, d_xs2, d_wd, d_ws, d_b, d_out, d_vxf, d_vxd, d_vxs, d_vwd, d_vws, d_vbias, d_vb, d_vout):
+        cu.free(p)
+
+    # 3. Live micro-benchmarks on exact Muse-Glimmer-1.5-30B projection shapes (B=16 DFlash-2 verify!)
+    print("\n[bench] Muse-Glimmer-1.5-30B B=16 verify shapes (W4A4 vs W4A16 on live GA102):")
+    shapes = [
+        ("w_qkvg", 8704, 6656),
+        ("w_o",    6656, 4096),
+        ("w_gu",  39936, 6656),
+        ("w_down", 6656, 19968),
+    ]
+    BM = 16
+    b16 = np.array([BM], dtype=np.uint32)
+    d_b16 = cu.alloc(4)
+    cu.htod(d_b16, b16)
+
+    for label, sn, sk in shapes:
+        w_bytes = sn * (sk // 2) + sn * (sk // 16)
+        d_wd = cu.alloc(sn * (sk // 2))
+        d_ws = cu.alloc(sn * (sk // 16))
+        d_xd = cu.alloc(BM * (sk // 2))
+        d_xs = cu.alloc(BM * (sk // 16))
+        d_xs2 = cu.alloc(BM * 4)
+        d_xf = cu.alloc(BM * sk * 4)
+        d_out = cu.alloc(BM * sn * 4)
+
+        best_name, best_us = "", 1e9
+        for kname, grid, block, is_w4a16 in [
+            ("k_gl_nvfp4_gemm_n32", ((sn + 31) // 32, 1, 1), (128, 1, 1), False),
+            ("k_gl_nvfp4_gemm_n64", ((sn + 63) // 64, 1, 1), (256, 1, 1), False),
+            ("k_gl_nvfp4_gemm_n16", ((sn + 15) // 16, 1, 1), (128, 1, 1), False),
+            ("k_gl_nvfp4_w4a16_gemm_b16", ((sn + 31) // 32, 1, 1), (256, 1, 1), True),
+        ]:
+            fn = cu.func(kname)
+            kargs = (
+                [d_out, d_xf, d_wd, d_ws, d_b16, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn)]
+                if is_w4a16 else
+                [d_out, d_xd, d_xs, d_xs2, d_wd, d_ws, d_b16, ctypes.c_uint32(sn), ctypes.c_uint32(sk), ctypes.c_float(1.0), ctypes.c_uint32(sn)]
+            )
+            for _ in range(5):
+                cu.launch(fn, grid, block, kargs)
+            cu.sync()
+            iters = 40
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                cu.launch(fn, grid, block, kargs)
+            cu.sync()
+            us = (time.perf_counter() - t0) * 1e6 / iters
+            gbps = (w_bytes / 1e9) / (us / 1e6)
+            if us < best_us:
+                best_us = us
+                best_name = kname
+            print(f"  {label:6s} [{sn:5d}x{sk:5d}] {kname:26s}: {us:7.1f} us  ({gbps:6.1f} GB/s)")
+        print(f"  -> best {label}: {best_name} = {best_us:.1f} us ({(w_bytes/1e9)/(best_us/1e6):.1f} GB/s)")
+        for p in (d_wd, d_ws, d_xd, d_xs, d_xs2, d_xf, d_out):
+            cu.free(p)
+
+    cu.free(d_b16)
+    print("\n[parity] ALL CHECKS PASSED ON LIVE GA102 SILICON!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
