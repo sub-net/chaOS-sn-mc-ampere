@@ -3850,7 +3850,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_gl_df_window_gqa(
                     if (s_l[w][ri] > 0.0f) lr += s_l[w][ri] * __expf(s_m[w][ri] - mr);
                     sum += sm.o[w][ri][d_ch];
                 }
-                attn_out[(size_t)ri * DF_Q_DIM + qh * GL_HD + d_ch] = (lr > 0.0f) ? (sum / lr) : 0.0f;
+                const float v_out = (lr > 0.0f) ? (sum / lr) : 0.0f;
+                const size_t o_idx = (size_t)ri * DF_Q_DIM + qh * GL_HD + d_ch;
+                if (_pad == 1u) {
+                    reinterpret_cast<__half*>(attn_out)[o_idx] = __float2half_rn(v_out * 0.25f);
+                } else {
+                    attn_out[o_idx] = v_out;
+                }
             }
         }
         __syncthreads();
@@ -3877,7 +3883,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_gl_df_window_gqa(
                     if (s_l[w][ri] > 0.0f) lr += s_l[w][ri] * __expf(s_m[w][ri] - mr);
                     sum += sm.o[w][rl][d_ch];
                 }
-                attn_out[(size_t)ri * DF_Q_DIM + qh * GL_HD + d_ch] = (lr > 0.0f) ? (sum / lr) : 0.0f;
+                const float v_out = (lr > 0.0f) ? (sum / lr) : 0.0f;
+                const size_t o_idx = (size_t)ri * DF_Q_DIM + qh * GL_HD + d_ch;
+                if (_pad == 1u) {
+                    reinterpret_cast<__half*>(attn_out)[o_idx] = __float2half_rn(v_out * 0.25f);
+                } else {
+                    attn_out[o_idx] = v_out;
+                }
             }
         }
     }
@@ -5530,15 +5542,16 @@ extern "C" __global__ void __launch_bounds__(512, 3) k_gl_df_conv2_apply(
     }
     __syncthreads();
 
-    // 2. Single-pass side=0 2-tap group-16 conv + optional direct NVFP4 quant (0 s_buf, 1 barrier!)
+    // 2. Single-pass side=0 2-tap group-16 conv + optional direct NVFP4 (1) or pre-scaled FP16 (2)
     const float* x_cur = x_in + (size_t)r * hidden_size;
     const float* x_prev = (r > 0u) ? (x_in + (size_t)(r - 1u) * hidden_size) : x_cur;
-    float* dst_f32 = (write_nvfp4 != 1u) ? (conv_out + (size_t)r * hidden_size) : nullptr;
-    if (write_nvfp4 != 0u && tid == 0u) {
+    float* dst_f32 = (write_nvfp4 == 0u) ? (conv_out + (size_t)r * hidden_size) : nullptr;
+    __half* dst_f16 = (write_nvfp4 == 2u) ? (reinterpret_cast<__half*>(out_data) + (size_t)r * hidden_size) : nullptr;
+    if (write_nvfp4 == 1u && tid == 0u) {
         out_s2[r] = 0.0625f;
     }
-    uint8_t* dst_d = (write_nvfp4 != 0u) ? (out_data + (size_t)r * (hidden_size >> 1)) : nullptr;
-    uint16_t* dst_s16 = (write_nvfp4 != 0u)
+    uint8_t* dst_d = (write_nvfp4 == 1u) ? (out_data + (size_t)r * (hidden_size >> 1)) : nullptr;
+    uint16_t* dst_s16 = (write_nvfp4 == 1u)
         ? reinterpret_cast<uint16_t*>(out_scales + (size_t)r * (hidden_size >> 4))
         : nullptr;
     const uint32_t n_blk32 = hidden_size >> 5;
@@ -5552,6 +5565,9 @@ extern "C" __global__ void __launch_bounds__(512, 3) k_gl_df_conv2_apply(
         }
         if (dst_f32 != nullptr) {
             dst_f32[c] = o;
+        }
+        if (dst_f16 != nullptr) {
+            dst_f16[c] = __float2half_rn(o * 0.25f);
         }
         if (dst_d != nullptr) {
             const float v = o * 16.0f;

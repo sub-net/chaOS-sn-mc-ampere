@@ -556,7 +556,78 @@ def main() -> int:
     rel_dw = float(np.linalg.norm(got_dw - ref_dw.reshape(16, 4096)) / np.linalg.norm(ref_dw))
     print(f"[parity] {'k_gl_df_window_gqa (B=16)':26s} rel_l2={rel_dw:.2e} (bidirectional BF16 TC OK)")
     assert rel_dw < 5e-3, f"k_gl_df_window_gqa mismatch: {rel_dw}"
+    # Verify k_gl_df_window_gqa _pad=1 fused pre-scaled FP16 (v_out * 0.25)
+    ddw_o16 = cu.alloc(16 * 4096 * 2)
+    cu.launch(
+        cu.func("k_gl_df_window_gqa"), (32, 1, 1), (256, 1, 1),
+        [ddw_o16, ddw_q, ddw_k, ddw_v, ddw_ring, ddw_ctx, ddw_sl, ctypes.c_uint64(0), ctypes.c_uint32(16), ctypes.c_uint32(1)],
+    )
+    cu.sync()
+    got_dw16 = np.empty((16, 4096), dtype=np.float16)
+    cu.dtoh(got_dw16, ddw_o16)
+    rel_dw16 = float(np.linalg.norm(got_dw16.astype(np.float32) * 4.0 - got_dw) / np.linalg.norm(got_dw))
+    print(f"[parity] {'k_gl_df_window_gqa (f16)':26s} rel_l2={rel_dw16:.2e} (fused x_f16*0.25 OK)")
+    assert rel_dw16 < 2e-3, f"k_gl_df_window_gqa f16 mismatch: {rel_dw16}"
+    cu.free(ddw_o16)
     for p in (ddw_q, ddw_k, ddw_v, ddw_o, ddw_ring, ddw_ctx, ddw_sl):
+        cu.free(p)
+
+    # Verify k_gl_df_conv2_apply write_nvfp4=2 (fused pre-scaled FP16) + k_gl_df_conv2_post_add_norm split_k_cnt=2
+    dc_h = 6656
+    dc_x = (rng.standard_normal((16, dc_h)) * 0.5).astype(np.float32)
+    dc_part = (rng.standard_normal((2, 16, 1664)) * 0.1).astype(np.float32)
+    dc_base_f32 = (rng.standard_normal((4, dc_h)) * 0.2).astype(np.float32)
+    dc_base_bf16 = (dc_base_f32.view(np.uint32) >> 16).astype(np.uint16)
+    d_dc_x = cu.alloc(dc_x.nbytes); cu.htod(d_dc_x, dc_x)
+    d_dc_part = cu.alloc(dc_part.nbytes); cu.htod(d_dc_part, dc_part)
+    d_dc_base = cu.alloc(dc_base_bf16.nbytes); cu.htod(d_dc_base, dc_base_bf16)
+    d_dc_f32 = cu.alloc(16 * dc_h * 4); d_dc_f16 = cu.alloc(16 * dc_h * 2)
+    d_dc_coeff = cu.alloc(16 * 1664 * 4)
+    cu.launch(
+        cu.func("k_gl_df_conv2_apply"), (16, 1, 1), (512, 1, 1),
+        [d_dc_f32, d_dc_coeff, d_dc_part, d_dc_x, d_dc_base, ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+         ctypes.c_uint32(dc_h), ctypes.c_uint32(16), ctypes.c_uint32(2), ctypes.c_uint32(0)],
+    )
+    cu.launch(
+        cu.func("k_gl_df_conv2_apply"), (16, 1, 1), (512, 1, 1),
+        [d_dc_f32, d_dc_coeff, d_dc_part, d_dc_x, d_dc_base, d_dc_f16, ctypes.c_uint64(0), ctypes.c_uint64(0),
+         ctypes.c_uint32(dc_h), ctypes.c_uint32(16), ctypes.c_uint32(2), ctypes.c_uint32(2)],
+    )
+    cu.sync()
+    got_dc32 = np.empty((16, dc_h), dtype=np.float32); cu.dtoh(got_dc32, d_dc_f32)
+    got_dc16 = np.empty((16, dc_h), dtype=np.float16); cu.dtoh(got_dc16, d_dc_f16)
+    rel_dc16 = float(np.linalg.norm(got_dc16.astype(np.float32) * 4.0 - got_dc32) / np.linalg.norm(got_dc32))
+    print(f"[parity] {'k_gl_df_conv2_apply (f16)':26s} rel_l2={rel_dc16:.2e} (fused x_f16*0.25 OK)")
+    assert rel_dc16 < 2e-3, f"k_gl_df_conv2_apply f16 mismatch: {rel_dc16}"
+
+    dc_sub0 = (rng.standard_normal((16, dc_h)) * 0.3).astype(np.float32)
+    dc_sub1 = (rng.standard_normal((16, dc_h)) * 0.3).astype(np.float32)
+    dc_sub_sum = dc_sub0 + dc_sub1
+    dc_sub_sk2 = np.concatenate([dc_sub0, dc_sub1], axis=0)
+    dc_nw = (np.ones(dc_h, dtype=np.float32) + rng.standard_normal(dc_h).astype(np.float32) * 0.05)
+    d_res1 = cu.alloc(dc_x.nbytes); cu.htod(d_res1, dc_x)
+    d_res2 = cu.alloc(dc_x.nbytes); cu.htod(d_res2, dc_x)
+    d_ho1 = cu.alloc(dc_x.nbytes); d_ho2 = cu.alloc(dc_x.nbytes)
+    d_sub1 = cu.alloc(dc_sub_sum.nbytes); cu.htod(d_sub1, dc_sub_sum)
+    d_sub2 = cu.alloc(dc_sub_sk2.nbytes); cu.htod(d_sub2, dc_sub_sk2)
+    d_nw = cu.alloc(dc_nw.nbytes); cu.htod(d_nw, dc_nw)
+    cu.launch(
+        cu.func("k_gl_df_conv2_post_add_norm"), (16, 1, 1), (512, 1, 1),
+        [d_res1, d_ho1, d_sub1, d_dc_coeff, d_dc_base, d_nw, ctypes.c_uint32(dc_h), ctypes.c_uint32(16),
+         ctypes.c_float(1e-5), ctypes.c_uint32(1), ctypes.c_uint32(1), ctypes.c_uint32(0)],
+    )
+    cu.launch(
+        cu.func("k_gl_df_conv2_post_add_norm"), (16, 1, 1), (512, 1, 1),
+        [d_res2, d_ho2, d_sub2, d_dc_coeff, d_dc_base, d_nw, ctypes.c_uint32(dc_h), ctypes.c_uint32(16),
+         ctypes.c_float(1e-5), ctypes.c_uint32(1), ctypes.c_uint32(2), ctypes.c_uint32(16 * dc_h)],
+    )
+    cu.sync()
+    got_ho1 = np.empty((16, dc_h), dtype=np.float32); cu.dtoh(got_ho1, d_ho1)
+    got_ho2 = np.empty((16, dc_h), dtype=np.float32); cu.dtoh(got_ho2, d_ho2)
+    rel_dsk = float(np.linalg.norm(got_ho2 - got_ho1) / np.linalg.norm(got_ho1))
+    print(f"[parity] {'k_gl_df_conv2_post (sk2)':26s} rel_l2={rel_dsk:.2e} (Split-K=2 drafter reduce OK)")
+    assert rel_dsk < 1e-6, f"k_gl_df_conv2_post_add_norm sk2 mismatch: {rel_dsk}"
+    for p in (d_dc_x, d_dc_part, d_dc_base, d_dc_f32, d_dc_f16, d_dc_coeff, d_res1, d_res2, d_ho1, d_ho2, d_sub1, d_sub2, d_nw):
         cu.free(p)
 
     # 3. Live micro-benchmarks on exact Muse-Glimmer-1.5-30B projection shapes (B=1, B=16, B=128 on live GA102)
