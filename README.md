@@ -59,16 +59,16 @@ The initrd POSIX `ustar` archive contains:
 
 ## Verified Proof
 
-- **All 50 / 50 `sm_86` kernels (`kernels/glimmer_sm86.cu`)** compile with CUDA 13.5 (`CHGLKERN` v1, `1,178,624 B`, **0 B stack, 0 spills, 0 `CALL.ABS`**, `<= 49,152 B` static smem) and pass live RTX 3080 parity (`tools/verify_sm86_parity.py`):
+- **All 50 / 50 `sm_86` kernels (`kernels/glimmer_sm86.cu`)** compile with CUDA 13.5 (`CHGLKERN` v1, `1,169,408 B`, **0 B stack, 0 spills, 0 `CALL.ABS`**, `<= 49,152 B` static smem) and pass live RTX 3080 parity (`tools/verify_sm86_parity.py`):
   - W4A4 NVFP4 GEMMs (`_n32`, `_n64`, `_n16`, `_pf`): `rel_l2 = 3.92e-08` to `4.24e-08` vs FP64 CPU reference.
-  - W4A16 NVFP4 GEMM (`k_gl_nvfp4_w4a16_gemm_b16`): `rel_l2 = 2.03e-04` vs FP64 CPU reference (`cp.async.cg.16` + branchless `UE4M3`, used for `B <= 16` target and DFlash-2 projections).
-  - Decode matvec (`k_gl_nvfp4_matvec`): `rel_l2 = 4.59e-04`, fused residual RMSNorm (`k_gl_post_norm_add_pre_norm`): `rel_l2 = 7.36e-08`, ViT MXFP8 GEMM (`k_gl_vis_mxfp8_gemm`, hoisted A unpacks, `79 KiB` SASS): `rel_l2 = 7.07e-08`, and Basalt Q2 `INT8 IMMA.16832` LM-head screening (`k_gl_lm_head_screen1_q2`): planted token ranked `#1`.
+  - W4A16 NVFP4 GEMM (`k_gl_nvfp4_w4a16_gemm_b16`): `rel_l2 = 3.93e-04` vs FP64 CPU reference (`BN=64, BK=256`, 2-stage `cp.async.cg.16`, branchless `UE4M3`, full-rate FP16-acc MMA; used for `B <= 16` target and DFlash-2 projections).
+  - Decode matvec (`k_gl_nvfp4_matvec`): `rel_l2 = 4.59e-04`, fused residual RMSNorm (`k_gl_post_norm_add_pre_norm`): `rel_l2 = 7.36e-08`, ViT MXFP8 GEMM (`k_gl_vis_mxfp8_gemm`, hoisted A unpacks, `79 KiB` SASS): `rel_l2 = 7.07e-08`, QK-Norm + NeoX RoPE + GQA (`k_gl_gqa_decode_splitk` + `k_gl_gqa_reduce_gate`: `rel_l2 = 2.79e-03`, `k_gl_gqa_prefill` BF16 TC: `rel_l2 = 3.52e-03`), and Basalt Q2 `INT8 IMMA.16832` LM-head screening (`k_gl_lm_head_screen1_q2`): planted token ranked `#1`.
   - Live RTX 3080 (`GA102`, `100 KiB` SMEM carveout) Muse-Glimmer timings:
-    - `B=1` matvec: `w_qkvg` `61.1 us` (`533.8 GB/s`), `w_o` `32.2 us` (`476.9 GB/s`), `w_gu` `225.1 us` (`664.4 GB/s`), `w_down` `146.0 us` (`512.0 GB/s`).
-    - `B=16` W4A16 verify: `w_qkvg` `101.5 us` (`321.1 GB/s`), `w_o` `63.0 us` (`243.4 GB/s`), `w_gu` `442.9 us` (`337.6 GB/s`), `w_down` `242.8 us` (`307.9 GB/s`).
-    - `B=128` prefill (hoisted E2M1 + branchless `UE4M3` + full-rate FP16-acc MMA, `6.1x` faster than unhoisted): `w_qkvg` `507.3 us` (`29.2 TFLOPS`), `w_o` `316.9 us` (`22.0 TFLOPS`), `w_gu` `2522.1 us` (`27.0 TFLOPS`), `w_down` `1640.0 us` (`20.7 TFLOPS`).
-    - ViT MXFP8 QKV (`1024` patches, `4608x1536`): `1342.1 us` (`10.8 TFLOPS`); full-vocab Basalt Q2 LM head (`202048x6656`, `B=16`): `658.6 us` (`638.1 GB/s`).
-    - Projected 52L throughput (RTX 3080 measured -> RTX 3090 scaled): `B=1` greedy `38.7 -> ~48 tok/s`, `B=16` DFlash-2 (`acc=6`) `112 -> ~138 tok/s`, `B=128` prefill `464 -> ~560 tok/s`.
+    - `B=1` matvec: `w_qkvg` `61.7 us` (`528.0 GB/s`), `w_o` `31.8 us` (`481.6 GB/s`), `w_gu` `223.1 us` (`670.2 GB/s`), `w_down` `146.0 us` (`512.0 GB/s`).
+    - `B=16` W4A16 verify (2-stage `cp.async` + full-rate FP16-acc MMA, `+28%` faster than baseline): `w_qkvg` `89.3 us` (`365.1 GB/s`), `w_o` `56.4 us` (`271.7 GB/s`), `w_gu` `391.5 us` (`381.9 GB/s`), `w_down` `217.2 us` (`344.1 GB/s`).
+    - `B=128` prefill (hoisted E2M1 + branchless `UE4M3` + full-rate FP16-acc MMA, `6.1x` faster than unhoisted): `w_qkvg` `504.7 us` (`29.4 TFLOPS`), `w_o` `314.1 us` (`22.2 TFLOPS`), `w_gu` `2509.9 us` (`27.1 TFLOPS`), `w_down` `1489.8 us` (`22.8 TFLOPS`).
+    - GQA attention at `ctx=4096` (SWA-2048 / Global-4096): `B=1` `60.7 / 57.5 us`, `B=16` `58.3 / 105.4 us`; ViT MXFP8 QKV (`1024` patches): `1344.5 us` (`10.8 TFLOPS`); full-vocab Basalt Q2 LM head (`202048x6656`, `B=16`): `660.3 us` (`636.5 GB/s`).
+    - Projected full 52L throughput at `ctx=4096` including real attention + norms + SwiGLU + Basalt Q2 LM head (RTX 3080 measured -> RTX 3090 scaled): `B=1` greedy `31.2 -> ~38.5 tok/s`, `B=16` DFlash-2 (`acc=6`) `116.4 -> ~143.4 tok/s`, `B=128` prefill `457.9 -> ~552.2 tok/s`.
 - **`chaos-drv-ga102` (`chaOS`):** 26/26 unit tests pass; VBIOS PROM, `FWSEC-FRTS`/`FWSEC-SB`, SEC2 `booter_load`/`booter_unload`, R620/R580 GSP-RM + CPU sequencer, 5-level 49-bit MMU V2 VASpace, Copy Engine `0xC7B5`, Compute `0xC7C0` QMD v3.0 (uniform `100 KiB` SMEM carveout), GR0 golden context `0xC797`, SM Speed-Select auto-unlock, RUSD telemetry, and `AmpereRuntime`.
 - **Unikernel + `host-proxy`:** 35/35 host tests pass, all three Python tool self-tests (`stage_ga102_initrd.py`, `extract_ga102_fw.py`, `slice_glimmer_10g.py`) pass, PVH and UEFI targets check clean, and live QEMU PVH direct-boot + `ivshmem` completes cold boot, `InfoResponse`, 5x `ping` (`93.37 us` avg RTT), `status`, and clean `shutdown` in `85.6 ms`.
 

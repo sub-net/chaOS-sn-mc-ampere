@@ -362,6 +362,81 @@ def main() -> int:
     for p in (dq_wd, dq_ws, dq_wq, dq_sc, dq_x, dq_xi, dq_xd, dq_xs, dq_bad, dq_b1, dq_invt, dq_seed, dq_cval, dq_cid):
         cu.free(p)
 
+    # 2e. Verify QK-Norm + NeoX RoPE + BF16 KV cache + GQA SplitK/ReduceGate + BF16 TC GQA Prefill
+    AB = 16
+    qkvg_h = (rng.standard_normal((AB, 8704)) * 0.5).astype(np.float32)
+    da_qkvg = cu.alloc(qkvg_h.nbytes)
+    da_qrot = cu.alloc(AB * 4096 * 4)
+    da_kv = cu.alloc(2048 * 512 * 2)  # 2048 rows x (K[256] + V[256]) BF16
+    da_part = cu.alloc(AB * 32 * 4 * 130 * 4)
+    da_out_sk = cu.alloc(AB * 4096 * 4)
+    da_out_pf = cu.alloc(AB * 4096 * 4)
+    da_pos = cu.alloc(4); da_b = cu.alloc(4); da_slot = cu.alloc(4)
+    cu.htod(da_qkvg, qkvg_h)
+    cu.htod(da_pos, np.array([0], dtype=np.uint32))
+    cu.htod(da_b, np.array([AB], dtype=np.uint32))
+    cu.htod(da_slot, np.array([0], dtype=np.uint32))
+    rope_inv_step = float(np.log(500000.0) / 128.0)
+    qk_scale = float(3.87 / np.sqrt(128.0))
+    cu.launch(
+        cu.func("k_gl_qk_norm_rope_cache"), (34, AB, 1), (128, 1, 1),
+        [da_qrot, da_kv, da_qkvg, da_pos, da_b, da_slot, ctypes.c_uint64(0),
+         ctypes.c_uint32(1), ctypes.c_uint32(2048), ctypes.c_float(rope_inv_step), ctypes.c_float(1e-5)],
+    )
+    cu.launch(
+        cu.func("k_gl_gqa_decode_splitk"), (32, 4, AB), (128, 1, 1),
+        [da_part, da_qrot, da_kv, da_pos, da_b, da_slot, ctypes.c_uint64(0),
+         ctypes.c_uint32(1), ctypes.c_uint32(2048), ctypes.c_uint32(4), ctypes.c_float(qk_scale)],
+    )
+    cu.launch(
+        cu.func("k_gl_gqa_reduce_gate"), (32, AB, 1), (128, 1, 1),
+        [da_out_sk, da_part, da_qkvg, da_b, ctypes.c_uint32(4), ctypes.c_uint32(0)],
+    )
+    cu.launch(
+        cu.func("k_gl_gqa_prefill"), (2, AB, 1), (256, 1, 1),
+        [da_out_pf, da_qrot, da_kv, da_qkvg, da_pos, da_b, da_slot, ctypes.c_uint64(0),
+         ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+         ctypes.c_uint32(1), ctypes.c_uint32(2048), ctypes.c_float(qk_scale), ctypes.c_uint32(0)],
+    )
+    cu.sync()
+    out_sk = np.empty((AB, 4096), dtype=np.float32)
+    out_pf = np.empty((AB, 4096), dtype=np.float32)
+    cu.dtoh(out_sk, da_out_sk); cu.dtoh(out_pf, da_out_pf)
+    # Exact FP64 CPU reference for QK-RMSNorm + NeoX RoPE + causal GQA (32Q/2KV) + sigmoid gate
+    q_raw = qkvg_h[:, :4096].reshape(AB, 32, 128).astype(np.float64)
+    k_raw = qkvg_h[:, 4096:4352].reshape(AB, 2, 128).astype(np.float64)
+    v_raw = qkvg_h[:, 4352:4608].reshape(AB, 2, 128).astype(np.float64)
+    g_raw = qkvg_h[:, 4608:8704].astype(np.float64)
+    q_n = q_raw / np.sqrt(np.mean(q_raw * q_raw, axis=-1, keepdims=True) + 1e-5)
+    k_n = k_raw / np.sqrt(np.mean(k_raw * k_raw, axis=-1, keepdims=True) + 1e-5)
+    freqs = np.power(500000.0, -np.arange(64, dtype=np.float64) / 64.0)
+    pos_arr = np.arange(AB, dtype=np.float64)[:, None]
+    ang = pos_arr * freqs[None, :]
+    cs, sn = np.cos(ang), np.sin(ang)
+    def apply_neox(x):
+        x0, x1 = x[..., :64], x[..., 64:]
+        return np.concatenate([x0 * cs[:, None, :] - x1 * sn[:, None, :], x1 * cs[:, None, :] + x0 * sn[:, None, :]], axis=-1)
+    q_r = apply_neox(q_n)
+    k_r = apply_neox(k_n)
+    ref_attn = np.zeros((AB, 32, 128), dtype=np.float64)
+    for kv_h in range(2):
+        for g_i in range(16):
+            qh = kv_h * 16 + g_i
+            scores = (q_r[:, qh, :] @ k_r[:, kv_h, :].T) * qk_scale
+            mask = np.triu(np.full((AB, AB), -1e30), k=1)
+            probs = np.exp(scores + mask - np.max(scores + mask, axis=-1, keepdims=True))
+            probs /= np.sum(probs, axis=-1, keepdims=True)
+            ref_attn[:, qh, :] = probs @ v_raw[:, kv_h, :]
+    ref_gated = ref_attn.reshape(AB, 4096) * (1.0 / (1.0 + np.exp(-g_raw)))
+    rel_sk = float(np.linalg.norm(out_sk - ref_gated) / np.linalg.norm(ref_gated))
+    rel_pf = float(np.linalg.norm(out_pf - ref_gated) / np.linalg.norm(ref_gated))
+    rel_sk_pf = float(np.linalg.norm(out_sk - out_pf) / np.linalg.norm(out_sk))
+    print(f"[parity] {'k_gl_gqa_decode_splitk+rg':26s} rel_l2={rel_sk:.2e} (vs FP64 ref)")
+    print(f"[parity] {'k_gl_gqa_prefill (BF16 TC)':26s} rel_l2={rel_pf:.2e} (vs FP64 ref, vs splitk={rel_sk_pf:.2e})")
+    assert rel_sk < 5e-3 and rel_pf < 5e-3, f"GQA parity mismatch: splitk={rel_sk}, prefill={rel_pf}"
+    for p in (da_qkvg, da_qrot, da_kv, da_part, da_out_sk, da_out_pf, da_pos, da_b, da_slot):
+        cu.free(p)
+
     # 3. Live micro-benchmarks on exact Muse-Glimmer-1.5-30B projection shapes (B=1, B=16, B=128 on live GA102)
     print("\n[bench] Muse-Glimmer-1.5-30B B=16 verify shapes (W4A4 vs W4A16 on live GA102, 100 KiB SMEM):")
     shapes = [
@@ -534,15 +609,70 @@ def main() -> int:
     aux16_us = (time.perf_counter() - t0) * 1e6 / 40
     for p in (d_h, d_d, d_n, d_w1, d_w2, d_dum, d_gu, d_ffn, d_b16_p): cu.free(p)
 
-    b1_52l_ms = (52.0 * (b1_layer_us + aux16_us * 0.25) + q2_us) / 1000.0
-    b16_52l_ms = (52.0 * (b16_layer_us + aux16_us) + 5.0 * (b16_layer_us + aux16_us) + q2_us) / 1000.0
-    pf128_52l_ms = (52.0 * (pf128_layer_us + aux16_us * 4.0)) / 1000.0
+    # Measure real GQA attention at ctx=4096 (SWA-2048 & Global-4096, B=1 SplitK + B=16 BF16 TC Prefill)
+    da_qkvg = cu.alloc(16 * 8704 * 4); da_qrot = cu.alloc(16 * 4096 * 4)
+    da_kv = cu.alloc(4096 * 512 * 2); da_part = cu.alloc(16 * 32 * 8 * 130 * 4); da_out = cu.alloc(16 * 4096 * 4)
+    da_pos = cu.alloc(4); da_b1 = cu.alloc(4); da_b16 = cu.alloc(4); da_slot = cu.alloc(4)
+    cu.htod(da_pos, np.array([4080], dtype=np.uint32))
+    cu.htod(da_b1, np.array([1], dtype=np.uint32))
+    cu.htod(da_b16, np.array([16], dtype=np.uint32))
+    cu.htod(da_slot, np.array([0], dtype=np.uint32))
+    fn_qk = cu.func("k_gl_qk_norm_rope_cache")
+    fn_sk = cu.func("k_gl_gqa_decode_splitk")
+    fn_rg = cu.func("k_gl_gqa_reduce_gate")
+    fn_gp = cu.func("k_gl_gqa_prefill")
+    def time_attn(is_swa: int, batch: int, use_pf: bool) -> float:
+        db = da_b16 if batch == 16 else da_b1
+        qk_a = [da_qrot, da_kv, da_qkvg, da_pos, db, da_slot, ctypes.c_uint64(0),
+                ctypes.c_uint32(is_swa), ctypes.c_uint32(2048), ctypes.c_float(rope_inv_step), ctypes.c_float(1e-5)]
+        if use_pf:
+            gp_a = [da_out, da_qrot, da_kv, da_qkvg, da_pos, db, da_slot, ctypes.c_uint64(0),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_uint32(is_swa), ctypes.c_uint32(2048), ctypes.c_float(qk_scale), ctypes.c_uint32(0)]
+            for _ in range(5):
+                cu.launch(fn_qk, (34, batch, 1), (128, 1, 1), qk_a)
+                cu.launch(fn_gp, (2, batch, 1), (256, 1, 1), gp_a)
+            cu.sync()
+            t0 = time.perf_counter()
+            for _ in range(40):
+                cu.launch(fn_qk, (34, batch, 1), (128, 1, 1), qk_a)
+                cu.launch(fn_gp, (2, batch, 1), (256, 1, 1), gp_a)
+            cu.sync()
+        else:
+            sk_a = [da_part, da_qrot, da_kv, da_pos, db, da_slot, ctypes.c_uint64(0),
+                    ctypes.c_uint32(is_swa), ctypes.c_uint32(2048), ctypes.c_uint32(8), ctypes.c_float(qk_scale)]
+            rg_a = [da_out, da_part, da_qkvg, db, ctypes.c_uint32(8), ctypes.c_uint32(0)]
+            for _ in range(5):
+                cu.launch(fn_qk, (34, batch, 1), (128, 1, 1), qk_a)
+                cu.launch(fn_sk, (32, 8, batch), (128, 1, 1), sk_a)
+                cu.launch(fn_rg, (32, batch, 1), (128, 1, 1), rg_a)
+            cu.sync()
+            t0 = time.perf_counter()
+            for _ in range(40):
+                cu.launch(fn_qk, (34, batch, 1), (128, 1, 1), qk_a)
+                cu.launch(fn_sk, (32, 8, batch), (128, 1, 1), sk_a)
+                cu.launch(fn_rg, (32, batch, 1), (128, 1, 1), rg_a)
+            cu.sync()
+        return (time.perf_counter() - t0) * 1e6 / 40
+    attn_b1_swa = time_attn(1, 1, False)
+    attn_b1_glb = time_attn(0, 1, False)
+    attn_b16_swa = time_attn(1, 16, True)
+    attn_b16_glb = time_attn(0, 16, True)
+    for p in (da_qkvg, da_qrot, da_kv, da_part, da_out, da_pos, da_b1, da_b16, da_slot): cu.free(p)
+
+    attn_b1_52l_us = 39.0 * attn_b1_swa + 13.0 * attn_b1_glb
+    attn_b16_52l_us = 39.0 * attn_b16_swa + 13.0 * attn_b16_glb
+    b1_52l_ms = (52.0 * (b1_layer_us + aux16_us * 0.25) + attn_b1_52l_us + q2_us) / 1000.0
+    b16_52l_ms = (52.0 * (b16_layer_us + aux16_us) + attn_b16_52l_us + 5.0 * (b16_layer_us + aux16_us + attn_b16_swa) + q2_us) / 1000.0
+    pf128_52l_ms = (52.0 * (pf128_layer_us + aux16_us * 4.0) + attn_b16_52l_us * 4.0) / 1000.0
     bw_scale_3090 = 936.0 / 760.0  # GDDR6X 3090 vs 3080
     sm_scale_3090 = 82.0 / 68.0    # GA102 SMs 3090 vs 3080
     print(f"  layer_aux (2x norm + SwiGLU, B=16):   {aux16_us:6.1f} us/layer")
-    print(f"  [proj] 52L B=1 greedy:          {b1_52l_ms:5.1f} ms ({1000.0/b1_52l_ms:5.1f} tok/s on 3080 -> ~{1000.0/b1_52l_ms*bw_scale_3090:5.1f} tok/s on RTX 3090)")
-    print(f"  [proj] 52L+5L DF2 B=16 (acc=6): {b16_52l_ms:5.1f} ms ({6000.0/b16_52l_ms:5.1f} tok/s on 3080 -> ~{6000.0/b16_52l_ms*bw_scale_3090:5.1f} tok/s on RTX 3090)")
-    print(f"  [proj] 52L B=128 prefill:       {pf128_52l_ms:5.1f} ms ({128000.0/pf128_52l_ms:5.1f} tok/s on 3080 -> ~{128000.0/pf128_52l_ms*sm_scale_3090:5.1f} tok/s on RTX 3090)")
+    print(f"  attn ctx=4096 B=1  (SWA / Global):    {attn_b1_swa:6.1f} / {attn_b1_glb:6.1f} us")
+    print(f"  attn ctx=4096 B=16 (SWA / Global):    {attn_b16_swa:6.1f} / {attn_b16_glb:6.1f} us")
+    print(f"  [proj] 52L B=1 greedy (ctx=4096):     {b1_52l_ms:5.1f} ms ({1000.0/b1_52l_ms:5.1f} tok/s on 3080 -> ~{1000.0/b1_52l_ms*bw_scale_3090:5.1f} tok/s on RTX 3090)")
+    print(f"  [proj] 52L+5L DF2 B=16 (acc=6, 4K):   {b16_52l_ms:5.1f} ms ({6000.0/b16_52l_ms:5.1f} tok/s on 3080 -> ~{6000.0/b16_52l_ms*bw_scale_3090:5.1f} tok/s on RTX 3090)")
+    print(f"  [proj] 52L B=128 prefill (ctx=4096):  {pf128_52l_ms:5.1f} ms ({128000.0/pf128_52l_ms:5.1f} tok/s on 3080 -> ~{128000.0/pf128_52l_ms*sm_scale_3090:5.1f} tok/s on RTX 3090)")
 
     print("\n[parity] ALL CHECKS PASSED ON LIVE GA102 SILICON!")
     return 0
