@@ -7,6 +7,12 @@
 //! `chaOS-sn-mc-blackwell/tools/pack_glimmer_nvfp4.py`, paired with `sm_86`
 //! W4A16 `HMMA.16816` kernels and BF16 DFlash-2 KV rings.
 
+pub mod bundle;
+pub mod glimmer;
+pub mod ipc;
+pub mod nemochonk;
+pub mod qwen4;
+
 pub const MODEL_MAGIC: [u8; 8] = *b"CHGL4NV4";
 pub const MODEL_VERSION: u32 = 1;
 

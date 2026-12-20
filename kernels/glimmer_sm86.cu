@@ -267,7 +267,6 @@ __device__ __forceinline__ uint32_t gl_e4m3_to_f16_bits(uint32_t b) {
     const uint32_t mag = b & 0x7Fu;
     if (mag == 0x7Fu) return sign | 0x7E00u; // NaN
     if (mag < 8u) {
-        // Subnormal m * 2^-9: FP16 high byte in {0x00, 0x18, 0x1C, 0x1E, 0x20, 0x21, 0x22, 0x23}, low byte 0x00.
         const uint32_t hi = __byte_perm(0x1E1C1800u, 0x23222120u, mag << 4) & 0xFF00u;
         return sign | hi;
     }

@@ -192,7 +192,7 @@ def main() -> int:
 
     # W4A16 B=16
     cu.launch(
-        cu.func("k_gl_nvfp4_w4a16_gemm_b16"), ((N + 31) // 32, 1, 1), (256, 1, 1),
+        cu.func("k_gl_nvfp4_w4a16_gemm_b16"), ((N + 63) // 64, 1, 1), (256, 1, 1),
         [d_out, d_xf, d_wd, d_ws, d_b, ctypes.c_uint32(N), ctypes.c_uint32(K), ctypes.c_float(float(w_s2)), ctypes.c_uint32(N)],
     )
     cu.sync()
@@ -284,7 +284,7 @@ def main() -> int:
             ("k_gl_nvfp4_gemm_n32", ((sn + 31) // 32, 1, 1), (128, 1, 1), False),
             ("k_gl_nvfp4_gemm_n64", ((sn + 63) // 64, 1, 1), (256, 1, 1), False),
             ("k_gl_nvfp4_gemm_n16", ((sn + 15) // 16, 1, 1), (128, 1, 1), False),
-            ("k_gl_nvfp4_w4a16_gemm_b16", ((sn + 31) // 32, 1, 1), (256, 1, 1), True),
+            ("k_gl_nvfp4_w4a16_gemm_b16", ((sn + 63) // 64, 1, 1), (256, 1, 1), True),
         ]:
             fn = cu.func(kname)
             kargs = (

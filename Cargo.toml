@@ -3,10 +3,12 @@ resolver = "2"
 members = [
     "crates/inference",
     "crates/unikernel",
+    "crates/host-proxy",
 ]
 # `unikernel` targets `x86_64-unknown-none` (PVH) or `x86_64-unknown-uefi` (UEFI).
 default-members = [
     "crates/inference",
+    "crates/host-proxy",
 ]
 
 [workspace.package]
@@ -16,6 +18,9 @@ license = "MIT"
 
 [workspace.dependencies]
 chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "time", "idt", "pci", "dma", "ivshmem", "gpu-ga102"] }
+chaos-ipc = { git = "https://github.com/sub-net/chaOS" }
+chaos-drv-ga102 = { git = "https://github.com/sub-net/chaOS" }
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

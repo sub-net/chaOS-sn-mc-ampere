@@ -1,0 +1,1423 @@
+//! OpenAI `/v1/chat/completions` request parsing, SSE streaming, Qwen4 `<think>` /
+//! `<tool_call>` formatting, and 3D mRoPE multimodal prompt preparation.
+
+use std::io::Write;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::scheduler::{ChatJob, JobEvent, PendingVision};
+use crate::server::{
+    ActiveRequestGuard, ServerState, peer_disconnected, unix_ts, write_error, write_json_response,
+};
+use crate::tokenizer::{
+    ChatDialect, ChatPart, GLIMMER_EOM, GLIMMER_EOT, GLIMMER_MESSAGE, GLIMMER_START,
+    StreamDecoder, TEKKEN_ARGS, TEKKEN_TOOL_CALLS, TOK_TOOL_CALL_END, TOK_TOOL_CALL_START,
+    Tokenizer,
+};
+
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Deserialize)]
+struct ChatRequest {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    role: String,
+    #[serde(default)]
+    content: Value,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
+}
+
+enum RawPart {
+    Text(String),
+    Special(u32),
+    ImageUrl { url: String, low_detail: bool },
+}
+
+fn append_assistant_tool_calls(dialect: ChatDialect, tool_calls: &[Value], out: &mut Vec<RawPart>) {
+    for tc in tool_calls {
+        let Some(func) = tc.get("function") else {
+            continue;
+        };
+        let Some(name) = func.get("name").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let args_val: Value = match func.get("arguments") {
+            Some(Value::String(s)) => {
+                serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone()))
+            }
+            Some(v) => v.clone(),
+            None => Value::Object(serde_json::Map::new()),
+        };
+        match dialect {
+            ChatDialect::MistralV7 => {
+                out.push(RawPart::Special(TEKKEN_TOOL_CALLS));
+                out.push(RawPart::Text(name.to_string()));
+                out.push(RawPart::Special(TEKKEN_ARGS));
+                out.push(RawPart::Text(args_val.to_string()));
+            }
+            ChatDialect::MuseGlimmer => {
+                let mut body = String::new();
+                body.push_str("<atem:function_calls>\n<atem:invoke name=\"");
+                body.push_str(name);
+                body.push_str("\">\n");
+                if let Value::Object(map) = args_val {
+                    for (k, v) in map {
+                        body.push_str("<atem:parameter name=\"");
+                        body.push_str(&k);
+                        body.push_str("\">");
+                        match v {
+                            Value::String(s) => body.push_str(&s),
+                            Value::Bool(b) => body.push_str(if b { "true" } else { "false" }),
+                            Value::Null => body.push_str("null"),
+                            other => body.push_str(&other.to_string()),
+                        }
+                        body.push_str("</atem:parameter>\n");
+                    }
+                }
+                body.push_str("</atem:invoke>\n</atem:function_calls>");
+                out.push(RawPart::Special(GLIMMER_START));
+                out.push(RawPart::Text(format!("assistant to={name}")));
+                out.push(RawPart::Special(GLIMMER_MESSAGE));
+                out.push(RawPart::Text(body));
+                out.push(RawPart::Special(GLIMMER_EOM));
+            }
+            ChatDialect::Qwen4 => {
+                let mut body = String::new();
+                body.push_str("\n<function=");
+                body.push_str(name);
+                body.push_str(">\n");
+                if let Value::Object(map) = args_val {
+                    for (k, v) in map {
+                        body.push_str("<parameter=");
+                        body.push_str(&k);
+                        body.push_str(">\n");
+                        match v {
+                            Value::String(s) => body.push_str(&s),
+                            other => body.push_str(&other.to_string()),
+                        }
+                        body.push_str("\n</parameter>\n");
+                    }
+                }
+                body.push_str("</function>\n");
+                out.push(RawPart::Special(TOK_TOOL_CALL_START));
+                out.push(RawPart::Text(body));
+                out.push(RawPart::Special(TOK_TOOL_CALL_END));
+                out.push(RawPart::Text("\n".to_string()));
+            }
+        }
+    }
+}
+
+fn extract_content_parts(dialect: ChatDialect, m: &ChatMessage) -> Result<Vec<RawPart>, String> {
+    let mut parts = match &m.content {
+        Value::String(s) => vec![RawPart::Text(s.clone())],
+        Value::Array(arr) => {
+            let mut ps = Vec::with_capacity(arr.len());
+            for item in arr {
+                let kind = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if kind == "image_url" || kind == "input_image" || kind == "image" {
+                    let img_obj = item.get("image_url");
+                    let url_opt = img_obj
+                        .and_then(|u| {
+                            u.as_str()
+                                .or_else(|| u.get("url").and_then(|s| s.as_str()))
+                        })
+                        .or_else(|| item.get("url").and_then(|s| s.as_str()))
+                        .or_else(|| item.get("image").and_then(|s| s.as_str()));
+                    let low_detail = img_obj
+                        .and_then(|u| u.get("detail"))
+                        .or_else(|| item.get("detail"))
+                        .and_then(|d| d.as_str())
+                        .is_some_and(|d| d.eq_ignore_ascii_case("low"));
+                    if let Some(u) = url_opt {
+                        ps.push(RawPart::ImageUrl {
+                            url: u.to_string(),
+                            low_detail,
+                        });
+                    } else {
+                        return Err(format!("image content part (type={kind}) missing url"));
+                    }
+                } else if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                    ps.push(RawPart::Text(t.to_string()));
+                }
+            }
+            ps
+        }
+        _ => Vec::new(),
+    };
+    if let Some(ref tcs) = m.tool_calls
+        && !tcs.is_empty()
+    {
+        append_assistant_tool_calls(dialect, tcs, &mut parts);
+    }
+    Ok(parts)
+}
+
+/// Build Qwen3-VL/Qwen4 exact 3D mRoPE positions `[pos_t, pos_h, pos_w]` and `rope_delta`.
+fn build_mrope_positions(
+    prompt_len: usize,
+    image_grids: &[(usize, u32, u32)], // (start_idx, llm_h, llm_w)
+) -> (Vec<[u32; 3]>, i32) {
+    let mut pos_thw = vec![[0u32; 3]; prompt_len];
+    let mut cur_pos: u32 = 0;
+    let mut i = 0usize;
+    let mut img_i = 0usize;
+    while i < prompt_len {
+        if img_i < image_grids.len() && image_grids[img_i].0 == i {
+            let (_, llm_h, llm_w) = image_grids[img_i];
+            let n = (llm_h as usize) * (llm_w as usize);
+            let mut k = 0usize;
+            for r in 0..llm_h {
+                for c in 0..llm_w {
+                    if i + k < prompt_len {
+                        pos_thw[i + k] = [cur_pos, cur_pos + r, cur_pos + c];
+                    }
+                    k += 1;
+                }
+            }
+            cur_pos += llm_h.max(llm_w);
+            i += n;
+            img_i += 1;
+        } else {
+            pos_thw[i] = [cur_pos, cur_pos, cur_pos];
+            cur_pos += 1;
+            i += 1;
+        }
+    }
+    let rope_delta = (cur_pos as i32) - (prompt_len as i32);
+    (pos_thw, rope_delta)
+}
+
+struct SseChunkWriter<'a> {
+    stream: &'a mut TcpStream,
+    req_id: &'a str,
+    created: u64,
+    model_id: &'a str,
+    headers_sent: bool,
+}
+
+impl<'a> SseChunkWriter<'a> {
+    fn new(stream: &'a mut TcpStream, req_id: &'a str, created: u64, model_id: &'a str) -> Self {
+        Self {
+            stream,
+            req_id,
+            created,
+            model_id,
+            headers_sent: false,
+        }
+    }
+
+    fn write_chunk(&mut self, body: &Value) -> std::io::Result<()> {
+        let line = format!("data: {body}\n\n");
+        self.stream.write_all(line.as_bytes())?;
+        self.stream.flush()
+    }
+
+    fn send_headers_and_role(&mut self) -> std::io::Result<()> {
+        if !self.headers_sent {
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            self.stream.write_all(hdr.as_bytes())?;
+            self.headers_sent = true;
+            self.send_delta(json!({"role": "assistant"}))?;
+        }
+        Ok(())
+    }
+
+    fn send_delta(&mut self, delta: Value) -> std::io::Result<()> {
+        let chunk = json!({
+            "id": self.req_id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model_id,
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": Value::Null,
+            }]
+        });
+        self.write_chunk(&chunk)
+    }
+
+    fn send_final(&mut self, finish_reason: &str, usage: Option<Value>) {
+        let fin = json!({
+            "id": self.req_id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model_id,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": finish_reason,
+            }],
+            "usage": usage.unwrap_or(Value::Null),
+        });
+        let _ = self.write_chunk(&fin);
+        let _ = self.stream.write_all(b"data: [DONE]\n\n");
+        let _ = self.stream.flush();
+    }
+}
+
+struct ChatMeta {
+    req_id: String,
+    created: u64,
+    model_id: String,
+    prompt_len: usize,
+    enable_thinking: bool,
+    is_stream: bool,
+    include_usage: bool,
+}
+
+fn prepare_chat_job(
+    state: &ServerState,
+    body: &[u8],
+    cancelled: Arc<AtomicBool>,
+    tx: mpsc::Sender<JobEvent>,
+) -> Result<(ChatMeta, ChatJob), (&'static str, String)> {
+    let req: ChatRequest = serde_json::from_slice(body)
+        .map_err(|e| ("400 Bad Request", format!("invalid JSON: {e}")))?;
+    if req.messages.is_empty() {
+        return Err(("400 Bad Request", "messages must be non-empty".into()));
+    }
+
+    let model_id = req.model.unwrap_or_else(|| state.model_name.clone());
+    let mut enable_thinking = !model_id.ends_with("-nothink");
+    if let Some(ref eff) = req.reasoning_effort
+        && (eff.eq_ignore_ascii_case("off") || eff.eq_ignore_ascii_case("none"))
+    {
+        enable_thinking = false;
+    }
+    if let Some(ref kwargs) = req.chat_template_kwargs
+        && let Some(b) = kwargs.get("enable_thinking").and_then(|v| v.as_bool())
+    {
+        enable_thinking = b;
+    }
+
+    let tools_json: Vec<String> = req
+        .tools
+        .as_ref()
+        .map(|ts| ts.iter().map(|t| t.to_string()).collect())
+        .unwrap_or_default();
+
+    let dialect = state.tokenizer.dialect();
+    let mut raw_msgs: Vec<(String, Vec<RawPart>)> = Vec::with_capacity(req.messages.len());
+    for m in &req.messages {
+        let parts = extract_content_parts(dialect, m).map_err(|e| ("400 Bad Request", e))?;
+        raw_msgs.push((m.role.clone(), parts));
+    }
+    let has_images = raw_msgs
+        .iter()
+        .any(|(_, parts)| parts.iter().any(|p| matches!(p, RawPart::ImageUrl { .. })));
+
+    if has_images && (!state.vision_enabled || state.vision_backend.is_none()) {
+        return Err((
+            "400 Bad Request",
+            "vision encoder is not enabled on this endpoint".into(),
+        ));
+    }
+
+    let mut prep_imgs = Vec::new();
+    let mut chat_msgs: Vec<(String, Vec<ChatPart>)> = Vec::with_capacity(raw_msgs.len());
+    for (role, parts) in raw_msgs {
+        let mut out_parts = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                RawPart::Text(t) => out_parts.push(ChatPart::Text(t)),
+                RawPart::Special(id) => out_parts.push(ChatPart::Special(id)),
+                RawPart::ImageUrl { url, low_detail } => {
+                    let cap = if low_detail {
+                        state.vision_max_pixels.min(262_144)
+                    } else {
+                        state.vision_max_pixels
+                    };
+                    let backend = state.vision_backend.ok_or_else(|| {
+                        ("400 Bad Request", "vision encoder is not enabled on this endpoint".into())
+                    })?;
+                    let prep = backend.preprocess_image_url(&url, cap).map_err(|e| {
+                        ("400 Bad Request", format!("image preprocess failed: {e}"))
+                    })?;
+                    let llm_h = (prep.grid_h / 2) as usize;
+                    let llm_w = (prep.grid_w / 2) as usize;
+                    prep_imgs.push(prep);
+                    out_parts.push(ChatPart::ImageTokens { llm_h, llm_w });
+                }
+            }
+        }
+        chat_msgs.push((role, out_parts));
+    }
+
+    let (prompt_tokens, starts) = state.tokenizer.encode_chat(
+        &chat_msgs,
+        enable_thinking,
+        req.reasoning_effort.as_deref(),
+        &tools_json,
+    );
+    let vision_payload = if prep_imgs.is_empty() {
+        None
+    } else {
+        let mut images = Vec::with_capacity(prep_imgs.len());
+        let mut grids = Vec::with_capacity(prep_imgs.len());
+        for (prep, start_idx) in prep_imgs.into_iter().zip(starts.into_iter()) {
+            let llm_h = prep.grid_h / 2;
+            let llm_w = prep.grid_w / 2;
+            grids.push((start_idx, llm_h, llm_w));
+            images.push((start_idx, prep));
+        }
+        let (pos_thw, rope_delta) = if state.vision_backend.is_some_and(|b| b.uses_mrope()) {
+            build_mrope_positions(prompt_tokens.len(), &grids)
+        } else {
+            (Vec::new(), 0)
+        };
+        Some(PendingVision {
+            images,
+            pos_thw,
+            rope_delta,
+        })
+    };
+
+    let prompt_len = prompt_tokens.len();
+    let max_tokens = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(8192)
+        .clamp(1, 8192);
+    let temperature = req.temperature.unwrap_or(0.0);
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err((
+            "400 Bad Request",
+            "temperature must be finite and >= 0.0".into(),
+        ));
+    }
+    let seed = req.seed.unwrap_or_else(unix_ts);
+    let is_stream = req.stream.unwrap_or(false);
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .is_some_and(|o| o.include_usage);
+
+    // Normalize loop_depth to the effective execution mode so prefix cache keys never miss on 0 vs 1/3.
+    let loop_tag = model_id.strip_suffix("-nothink").unwrap_or(&model_id);
+    let raw_loop_depth = if loop_tag.ends_with("-fast") || loop_tag.ends_with("-t1") {
+        1u32
+    } else if loop_tag.ends_with("-loop") || loop_tag.ends_with("-t3") {
+        3u32
+    } else {
+        state.default_loop_depth
+    };
+    let req_loop_depth = if !state.model.has_loop_adapter() || raw_loop_depth == 1 {
+        1u32
+    } else if raw_loop_depth == 0 {
+        state
+            .model
+            .header()
+            .map(|h| h.loop_adapter.num_passes.max(1))
+            .unwrap_or(1)
+    } else {
+        raw_loop_depth
+    };
+
+    let req_seq = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!("chatcmpl-chaos-{}-{req_seq}", unix_ts());
+    let created = unix_ts();
+    let eos_id = state
+        .model
+        .header()
+        .map(|h| h.ple_eos_token_id)
+        .unwrap_or_else(|| state.tokenizer.eos_token_id());
+
+    // Identify semantic message boundaries (system+tools end + before last user turn) so shared prefixes cache cleanly.
+    let turn_tok = state.tokenizer.turn_boundary_token_id();
+    let im_starts: Vec<usize> = prompt_tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &t)| if t == turn_tok { Some(idx) } else { None })
+        .collect();
+    let mut split_points: Vec<usize> = Vec::new();
+    if im_starts.len() >= 2 && im_starts[1] >= 64 {
+        split_points.push(im_starts[1]);
+    }
+    // Last `<|im_start|>` is `assistant`; second-to-last is the latest user message.
+    if im_starts.len() >= 3 {
+        let before_last_user = im_starts[im_starts.len() - 2];
+        if before_last_user >= 64 {
+            split_points.push(before_last_user);
+        }
+    }
+
+    let tool_templates = build_tool_grammar_templates(req.tools.as_deref(), &state.tokenizer);
+
+    let meta = ChatMeta {
+        req_id,
+        created,
+        model_id,
+        prompt_len,
+        enable_thinking,
+        is_stream,
+        include_usage,
+    };
+    let job = ChatJob {
+        prompt_tokens,
+        vision: vision_payload,
+        split_points,
+        tool_templates,
+        max_tokens,
+        temperature,
+        seed,
+        loop_depth: req_loop_depth,
+        eos_id,
+        stop_tokens: state.tokenizer.stop_token_ids(),
+        created_at: Instant::now(),
+        cancelled,
+        tx,
+    };
+    Ok((meta, job))
+}
+
+struct CompletionOutcome {
+    ttft_ms: f64,
+    prefill_gpu_ns: u64,
+    cached_tokens: usize,
+    cache_restore_ms: f64,
+    decode_t0: Instant,
+    full_think: String,
+    full_content: String,
+    streamed_tool_calls: usize,
+    comp_tokens: u32,
+    decode_gpu_ns: u64,
+    spec_rounds: u32,
+    spec_accepted: u32,
+    finish_reason: &'static str,
+}
+
+fn run_completion_stream(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    prep: &ChatMeta,
+    ev_rx: mpsc::Receiver<JobEvent>,
+    cancelled: &AtomicBool,
+) -> Option<CompletionOutcome> {
+    let mut sse = SseChunkWriter::new(stream, &prep.req_id, prep.created, &prep.model_id);
+    let mut ttft_ms = 0.0f64;
+    let mut prefill_gpu_ns = 0u64;
+    let mut cached_tokens = 0usize;
+    let mut cache_restore_ms = 0.0f64;
+    let mut decode_t0 = Instant::now();
+
+    let mut in_think = state.tokenizer.starts_in_think(prep.enable_thinking);
+    let mut in_tool_call = false;
+    let mut tool_call_buf = String::new();
+    let mut streamed_tool_calls = 0usize;
+    let mut dec_think = StreamDecoder::new();
+    let mut dec_content = StreamDecoder::new();
+    let mut full_think = String::new();
+    let mut full_content = String::new();
+    // Muse Glimmer 1.5 recipient header state machine (`to=self|commentary|user|<tool>`).
+    let is_glimmer = state.tokenizer.dialect() == ChatDialect::MuseGlimmer;
+    // When thinking is enabled, prompt ends with `<|start|>assistant` (expecting header ` to=...<|message|>`).
+    // When thinking is disabled, prompt already ends with `<|start|>assistant to=user<|message|>`.
+    let mut gl_in_header = is_glimmer && prep.enable_thinking;
+    let mut gl_header_buf = String::new();
+    let mut gl_in_tool = false;
+    let mut comp_tokens = 0u32;
+    let mut decode_gpu_ns = 0u64;
+    let mut spec_rounds = 0u32;
+    let mut spec_accepted = 0u32;
+    let mut finish_reason = "length";
+
+    loop {
+        let ev = match ev_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ev) => ev,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if peer_disconnected(sse.stream) {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        match ev {
+            JobEvent::Error(e) => {
+                if e == "client disconnected" {
+                    return None;
+                }
+                state
+                    .metrics
+                    .requests_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if !sse.headers_sent {
+                    let (status, msg) = if let Some(rest) = e.strip_prefix("400:") {
+                        ("400 Bad Request", rest)
+                    } else {
+                        ("500 Internal Server Error", e.as_str())
+                    };
+                    write_error(sse.stream, status, msg);
+                } else {
+                    eprintln!("[http] mid-stream error: {e}");
+                }
+                return None;
+            }
+            JobEvent::PrefillDone {
+                ttft_ms: t,
+                prefill_gpu_ns: p_ns,
+                cached_tokens: c_tok,
+                cache_restore_ms: r_ms,
+            } => {
+                ttft_ms = t;
+                prefill_gpu_ns = p_ns;
+                cached_tokens = c_tok;
+                cache_restore_ms = r_ms;
+                decode_t0 = Instant::now();
+                if prep.is_stream && sse.send_headers_and_role().is_err() {
+                    return None;
+                }
+            }
+            JobEvent::Token {
+                tok: cur_tok,
+                gpu_ns,
+                spec_round_inc,
+                spec_acc_inc,
+            } => {
+                decode_gpu_ns = decode_gpu_ns.saturating_add(gpu_ns);
+                spec_rounds += spec_round_inc;
+                spec_accepted += spec_acc_inc;
+                comp_tokens += 1;
+
+                if is_glimmer {
+                    if cur_tok == GLIMMER_START {
+                        gl_in_header = true;
+                        gl_header_buf.clear();
+                    } else if cur_tok == GLIMMER_MESSAGE {
+                        let recip = gl_header_buf
+                            .trim()
+                            .rsplit_once("to=")
+                            .map(|(_, r)| r.trim().to_string())
+                            .unwrap_or_else(|| "user".to_string());
+                        gl_in_header = false;
+                        gl_header_buf.clear();
+                        match recip.as_str() {
+                            "self" => {
+                                in_think = true;
+                                gl_in_tool = false;
+                            }
+                            "user" | "commentary" => {
+                                in_think = false;
+                                gl_in_tool = false;
+                            }
+                            _ => {
+                                in_think = false;
+                                gl_in_tool = true;
+                                tool_call_buf.clear();
+                            }
+                        }
+                    } else if cur_tok == GLIMMER_EOM || cur_tok == GLIMMER_EOT {
+                        if gl_in_tool && !tool_call_buf.is_empty() {
+                            let (clean, parsed) = parse_glimmer_tool_calls(&tool_call_buf);
+                            if !clean.is_empty() {
+                                full_content.push_str(&clean);
+                                if prep.is_stream
+                                    && sse.send_delta(json!({"content": clean})).is_err()
+                                {
+                                    return None;
+                                }
+                            }
+                            for mut tc in parsed {
+                                tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                tc["index"] = json!(streamed_tool_calls);
+                                streamed_tool_calls += 1;
+                                if prep.is_stream
+                                    && sse.send_delta(json!({"tool_calls": [tc]})).is_err()
+                                {
+                                    return None;
+                                }
+                            }
+                            if !prep.is_stream {
+                                full_content.push_str(&tool_call_buf);
+                            }
+                            tool_call_buf.clear();
+                        }
+                        in_think = false;
+                        gl_in_tool = false;
+                        gl_in_header = true;
+                        gl_header_buf.clear();
+                    } else if gl_in_header {
+                        let bytes = state.tokenizer.token_bytes(cur_tok);
+                        gl_header_buf.push_str(&String::from_utf8_lossy(bytes));
+                    } else {
+                        let bytes = state.tokenizer.token_bytes(cur_tok);
+                        if in_think {
+                            let s = dec_think.push(bytes);
+                            full_think.push_str(&s);
+                            if prep.is_stream
+                                && !s.is_empty()
+                                && sse.send_delta(json!({"reasoning_content": s})).is_err()
+                            {
+                                return None;
+                            }
+                        } else if gl_in_tool {
+                            let s = dec_content.push(bytes);
+                            tool_call_buf.push_str(&s);
+                        } else {
+                            let s = dec_content.push(bytes);
+                            full_content.push_str(&s);
+                            if prep.is_stream
+                                && !s.is_empty()
+                                && sse.send_delta(json!({"content": s})).is_err()
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                } else if state.tokenizer.think_end_token_id() == Some(cur_tok) {
+                    in_think = false;
+                } else if state.tokenizer.think_start_token_id() == Some(cur_tok) {
+                    in_think = true;
+                } else {
+                    let bytes = state.tokenizer.token_bytes(cur_tok);
+                    let piece = if in_think {
+                        let s = dec_think.push(bytes);
+                        full_think.push_str(&s);
+                        s
+                    } else {
+                        let s = dec_content.push(bytes);
+                        full_content.push_str(&s);
+                        s
+                    };
+                    if prep.is_stream && !piece.is_empty() {
+                        if in_think {
+                            if sse.send_delta(json!({"reasoning_content": piece})).is_err() {
+                                return None;
+                            }
+                        } else if state.tokenizer.dialect() == ChatDialect::MistralV7 {
+                            if in_tool_call
+                                || cur_tok == TEKKEN_TOOL_CALLS
+                                || piece.contains("[TOOL_CALLS]")
+                                || ends_with_partial_tag(&piece, "[TOOL_CALLS]")
+                            {
+                                tool_call_buf.push_str(&piece);
+                                let mut prefix = String::new();
+                                let mut parsed = Vec::new();
+                                in_tool_call = drain_mistral_tool_calls(
+                                    &mut tool_call_buf,
+                                    &mut prefix,
+                                    &mut parsed,
+                                );
+                                if !prefix.is_empty()
+                                    && sse.send_delta(json!({"content": prefix})).is_err()
+                                {
+                                    return None;
+                                }
+                                for mut tc in parsed {
+                                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                    tc["index"] = json!(streamed_tool_calls);
+                                    streamed_tool_calls += 1;
+                                    if sse.send_delta(json!({"tool_calls": [tc]})).is_err() {
+                                        return None;
+                                    }
+                                }
+                            } else if sse.send_delta(json!({"content": piece})).is_err() {
+                                return None;
+                            }
+                        } else if in_tool_call || piece.contains("<tool_call>") {
+                            in_tool_call = true;
+                            tool_call_buf.push_str(&piece);
+                            if tool_call_buf.contains("</tool_call>") {
+                                let (surrounding, parsed) = parse_qwen4_tool_calls(&tool_call_buf);
+                                if !surrounding.is_empty()
+                                    && sse.send_delta(json!({"content": surrounding})).is_err()
+                                {
+                                    return None;
+                                }
+                                for mut tc in parsed {
+                                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                    tc["index"] = json!(streamed_tool_calls);
+                                    streamed_tool_calls += 1;
+                                    if sse.send_delta(json!({"tool_calls": [tc]})).is_err() {
+                                        return None;
+                                    }
+                                }
+                                tool_call_buf.clear();
+                                in_tool_call = false;
+                            }
+                        } else if sse.send_delta(json!({"content": piece})).is_err() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            JobEvent::Done { finish_reason: fr } => {
+                finish_reason = fr;
+                break;
+            }
+        }
+    }
+
+    let tail_t = dec_think.flush();
+    let tail_c = dec_content.flush();
+    full_think.push_str(&tail_t);
+    if is_glimmer && gl_in_tool {
+        tool_call_buf.push_str(&tail_c);
+        if !prep.is_stream && !tool_call_buf.is_empty() {
+            full_content.push_str(&tool_call_buf);
+            tool_call_buf.clear();
+        }
+    } else {
+        full_content.push_str(&tail_c);
+    }
+    if prep.is_stream {
+        if !tail_t.is_empty() {
+            let _ = sse.send_delta(json!({"reasoning_content": tail_t}));
+        }
+        let mut flush_content = String::new();
+        if !tool_call_buf.is_empty() || (!gl_in_tool && !tail_c.is_empty()) {
+            if !gl_in_tool {
+                tool_call_buf.push_str(&tail_c);
+            }
+            if state.tokenizer.dialect() == ChatDialect::MistralV7
+                || state.tokenizer.dialect() == ChatDialect::MuseGlimmer
+            {
+                let (clean, parsed) = if is_glimmer {
+                    parse_glimmer_tool_calls(&tool_call_buf)
+                } else {
+                    parse_mistral_tool_calls(&tool_call_buf)
+                };
+                if !clean.is_empty() {
+                    flush_content.push_str(&clean);
+                }
+                for mut tc in parsed {
+                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                    tc["index"] = json!(streamed_tool_calls);
+                    streamed_tool_calls += 1;
+                    let _ = sse.send_delta(json!({"tool_calls": [tc]}));
+                }
+                tool_call_buf.clear();
+            } else {
+                flush_content.push_str(&tool_call_buf);
+                tool_call_buf.clear();
+            }
+        }
+        if !flush_content.is_empty() {
+            let _ = sse.send_delta(json!({"content": flush_content}));
+        }
+        if !sse.headers_sent {
+            let _ = sse.send_delta(json!({}));
+        }
+    }
+
+    Some(CompletionOutcome {
+        ttft_ms,
+        prefill_gpu_ns,
+        cached_tokens,
+        cache_restore_ms,
+        decode_t0,
+        full_think,
+        full_content,
+        streamed_tool_calls,
+        comp_tokens,
+        decode_gpu_ns,
+        spec_rounds,
+        spec_accepted,
+        finish_reason,
+    })
+}
+
+fn finalize_completion_response(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    prep: &ChatMeta,
+    out: CompletionOutcome,
+) {
+    let decode_sec = out.decode_t0.elapsed().as_secs_f64().max(1e-6);
+    let decode_tps = (out.comp_tokens as f64) / decode_sec;
+    let total_tokens = prep.prompt_len + (out.comp_tokens as usize);
+    let pm = &state.metrics;
+    pm.prompt_tokens_total.fetch_add(prep.prompt_len as u64, Ordering::Relaxed);
+    pm.completion_tokens_total.fetch_add(out.comp_tokens as u64, Ordering::Relaxed);
+    if out.cached_tokens > 0 {
+        pm.prefix_hits_total.fetch_add(1, Ordering::Relaxed);
+        pm.prefix_cached_tokens_total.fetch_add(out.cached_tokens as u64, Ordering::Relaxed);
+    }
+    if out.spec_rounds > 0 {
+        pm.spec_rounds_total.fetch_add(out.spec_rounds as u64, Ordering::Relaxed);
+        pm.spec_accepted_tokens_total.fetch_add(out.spec_accepted as u64, Ordering::Relaxed);
+    }
+    if out.comp_tokens > 0 {
+        pm.last_decode_tps_milli.store((decode_tps * 1000.0) as u64, Ordering::Relaxed);
+    }
+    let avg_acc = if out.spec_rounds > 0 {
+        (out.spec_accepted as f64) / (out.spec_rounds as f64)
+    } else {
+        1.0
+    };
+    let spec_block = if state.tokenizer.dialect() == ChatDialect::MuseGlimmer { 16 } else { 8 };
+    eprintln!(
+        "[req]  prompt={} tok (cached={} tok, restore={:.2}ms, {:.1}ms TTFT)  gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU, df2_acc={:.2}/{})  finish={}",
+        prep.prompt_len,
+        out.cached_tokens,
+        out.cache_restore_ms,
+        out.ttft_ms,
+        out.comp_tokens,
+        decode_tps,
+        if out.decode_gpu_ns > 0 {
+            ((out.comp_tokens.saturating_sub(1)) as f64) / ((out.decode_gpu_ns as f64) * 1e-9)
+        } else {
+            0.0
+        },
+        avg_acc,
+        spec_block,
+        out.finish_reason
+    );
+
+    let usage_json = json!({
+        "prompt_tokens": prep.prompt_len,
+        "completion_tokens": out.comp_tokens,
+        "total_tokens": total_tokens,
+        "prompt_tokens_details": {
+            "cached_tokens": out.cached_tokens,
+        },
+    });
+
+    if prep.is_stream {
+        let final_finish = if out.streamed_tool_calls > 0 && out.finish_reason == "stop" {
+            "tool_calls"
+        } else {
+            out.finish_reason
+        };
+        let mut sse = SseChunkWriter::new(stream, &prep.req_id, prep.created, &prep.model_id);
+        sse.send_final(final_finish, prep.include_usage.then_some(usage_json));
+    } else {
+        let (clean_content, tool_calls) = match state.tokenizer.dialect() {
+            ChatDialect::Qwen4 => parse_qwen4_tool_calls(&out.full_content),
+            ChatDialect::MistralV7 => parse_mistral_tool_calls(&out.full_content),
+            ChatDialect::MuseGlimmer => parse_glimmer_tool_calls(&out.full_content),
+        };
+        let final_finish = if !tool_calls.is_empty() && out.finish_reason == "stop" {
+            "tool_calls"
+        } else {
+            out.finish_reason
+        };
+        let mut msg = json!({
+            "role": "assistant",
+            "content": if clean_content.is_empty() && !tool_calls.is_empty() { Value::Null } else { json!(clean_content) },
+        });
+        if !tool_calls.is_empty() {
+            msg["tool_calls"] = json!(tool_calls);
+        }
+        if !out.full_think.is_empty() {
+            msg["reasoning_content"] = json!(out.full_think);
+        }
+        let resp = json!({
+            "id": prep.req_id,
+            "object": "chat.completion",
+            "created": prep.created,
+            "model": prep.model_id,
+            "choices": [{
+                "index": 0,
+                "message": msg,
+                "finish_reason": final_finish,
+            }],
+            "usage": usage_json,
+            "timings": {
+                "ttft_ms": out.ttft_ms,
+                "prefill_gpu_ms": (out.prefill_gpu_ns as f64) * 1e-6,
+                "cache_restore_ms": out.cache_restore_ms,
+                "prefix_hit_tokens": out.cached_tokens,
+                "decode_gpu_ms": (out.decode_gpu_ns as f64) * 1e-6,
+                "decode_tok_per_s": decode_tps,
+            }
+        });
+        write_json_response(stream, "200 OK", &resp);
+    }
+}
+
+pub(crate) fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[u8]) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+
+    let (ev_tx, ev_rx) = mpsc::channel::<JobEvent>();
+    let (meta, job) = match prepare_chat_job(state, body, Arc::clone(&cancelled), ev_tx) {
+        Ok(pair) => pair,
+        Err((status, msg)) => {
+            write_error(stream, status, &msg);
+            return;
+        }
+    };
+
+    let _active_guard = ActiveRequestGuard::enter(&state.metrics.requests_active);
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    if state.job_tx.send(job).is_err() {
+        state.metrics.requests_errors_total.fetch_add(1, Ordering::Relaxed);
+        write_error(stream, "503 Service Unavailable", "GPU scheduler unavailable");
+        return;
+    }
+
+    if let Some(outcome) = run_completion_stream(stream, state, &meta, ev_rx, &cancelled) {
+        finalize_completion_response(stream, state, &meta, outcome);
+    }
+}
+
+/// Parse Qwen4 `<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`
+/// blocks into standard OpenAI `tool_calls` objects.
+/// Pre-tokenize Qwen4 XML `<tool_call>` templates for `req.tools` so `SuffixDrafter` (`GaaD`,
+/// arxiv:2611.28349) can merge deterministic out-degree-1 forced tokens into verify rows.
+fn build_tool_grammar_templates(
+    tools: Option<&[Value]>,
+    tokenizer: &Tokenizer,
+) -> Vec<Vec<u32>> {
+    let dialect = tokenizer.dialect();
+    let Some(tools) = tools else {
+        return Vec::new();
+    };
+    if tools.is_empty() {
+        return Vec::new();
+    }
+    let mut templates: Vec<Vec<u32>> = Vec::new();
+    for tool in tools.iter().take(32) {
+        let fobj = tool.get("function").unwrap_or(tool);
+        let Some(name) = fobj.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut params: Vec<&str> = Vec::new();
+        if let Some(pobj) = fobj.get("parameters") {
+            if let Some(req_arr) = pobj.get("required").and_then(Value::as_array) {
+                for r in req_arr {
+                    if let Some(s) = r.as_str() {
+                        params.push(s);
+                    }
+                }
+            }
+            if let Some(props) = pobj.get("properties").and_then(Value::as_object) {
+                for k in props.keys() {
+                    if !params.contains(&k.as_str()) {
+                        params.push(k.as_str());
+                    }
+                }
+            }
+        }
+        match dialect {
+            ChatDialect::MuseGlimmer => {
+                let mut open = Vec::new();
+                if let Some(&p0) = params.first() {
+                    tokenizer.encode_ordinary(
+                        &format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter name=\"{p0}\">"),
+                        &mut open,
+                    );
+                } else {
+                    tokenizer.encode_ordinary(
+                        &format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n</atem:invoke>\n</atem:function_calls>"),
+                        &mut open,
+                    );
+                }
+                templates.push(open);
+                for pair in params.windows(2) {
+                    let mut trans = Vec::new();
+                    tokenizer.encode_ordinary(
+                        &format!("</atem:parameter>\n<atem:parameter name=\"{}\">", pair[1]),
+                        &mut trans,
+                    );
+                    templates.push(trans);
+                }
+            }
+            ChatDialect::Qwen4 => {
+                // Opening template: `<tool_call>\n<function=NAME>\n<parameter=FIRST_PARAM>\n` (or `</function>\n</tool_call>` if 0 params).
+                let mut open = vec![TOK_TOOL_CALL_START];
+                if let Some(&p0) = params.first() {
+                    tokenizer.encode_ordinary(&format!("\n<function={name}>\n<parameter={p0}>\n"), &mut open);
+                } else {
+                    tokenizer.encode_ordinary(&format!("\n<function={name}>\n</function>\n"), &mut open);
+                    open.push(TOK_TOOL_CALL_END);
+                }
+                templates.push(open);
+
+                // Parameter-to-parameter transition templates for multi-parameter tools.
+                for pair in params.windows(2) {
+                    let mut trans = Vec::new();
+                    tokenizer.encode_ordinary(
+                        &format!("\n</parameter>\n<parameter={}>\n", pair[1]),
+                        &mut trans,
+                    );
+                    if trans.len() >= 4 {
+                        templates.push(trans);
+                    }
+                }
+            }
+            ChatDialect::MistralV7 => {
+                // Opening template: `[TOOL_CALLS]NAME[ARGS]{"FIRST_PARAM":` (or `{}` if 0 params).
+                let mut open = vec![TEKKEN_TOOL_CALLS];
+                tokenizer.encode_ordinary(name, &mut open);
+                open.push(TEKKEN_ARGS);
+                if let Some(&p0) = params.first() {
+                    tokenizer.encode_ordinary(&format!("{{\"{p0}\":"), &mut open);
+                } else {
+                    tokenizer.encode_ordinary("{}", &mut open);
+                }
+                templates.push(open);
+            }
+        }
+    }
+    if dialect == ChatDialect::Qwen4 {
+        // Shared closing template when a parameter ends and the tool call finishes.
+        let mut close = Vec::new();
+        tokenizer.encode_ordinary("\n</parameter>\n</function>\n", &mut close);
+        close.push(TOK_TOOL_CALL_END);
+        templates.push(close);
+    }
+    templates
+}
+
+fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<Value>) {
+    let mut calls = Vec::new();
+    let mut clean = String::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(start) = rest.find("<tool_call>") {
+        clean.push_str(&rest[..start]);
+        let after = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after.find("</tool_call>") else {
+            clean.push_str(&rest[start..]);
+            return (clean.trim().to_string(), calls);
+        };
+        let block = &after[..end];
+        rest = &after[end + "</tool_call>".len()..];
+
+        if let Some(f_start) = block.find("<function=") {
+            let f_after = &block[f_start + "<function=".len()..];
+            if let Some(gt) = f_after.find('>') {
+                let fn_name = f_after[..gt].trim();
+                let mut params_area = &f_after[gt + 1..];
+                if let Some(f_end) = params_area.find("</function>") {
+                    params_area = &params_area[..f_end];
+                }
+                let mut args_map = serde_json::Map::new();
+                let mut p_rest = params_area;
+                while let Some(p_start) = p_rest.find("<parameter=") {
+                    let p_after = &p_rest[p_start + "<parameter=".len()..];
+                    let Some(p_gt) = p_after.find('>') else {
+                        break;
+                    };
+                    let p_name = p_after[..p_gt].trim();
+                    let v_after = &p_after[p_gt + 1..];
+                    let Some(p_end) = v_after.find("</parameter>") else {
+                        break;
+                    };
+                    let raw_val = v_after[..p_end].trim();
+                    let parsed_val: Value = serde_json::from_str(raw_val)
+                        .unwrap_or_else(|_| Value::String(raw_val.to_string()));
+                    args_map.insert(p_name.to_string(), parsed_val);
+                    p_rest = &v_after[p_end + "</parameter>".len()..];
+                }
+                calls.push(json!({
+                    "id": format!("call_chaos_{idx}"),
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "arguments": Value::Object(args_map).to_string(),
+                    }
+                }));
+                idx += 1;
+            }
+        }
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
+/// Returns true if `s` ends with a non-empty strict prefix of `tag`.
+fn ends_with_partial_tag(s: &str, tag: &str) -> bool {
+    let sb = s.as_bytes();
+    let tb = tag.as_bytes();
+    let max_len = sb.len().min(tb.len().saturating_sub(1));
+    for len in 1..=max_len {
+        if sb.ends_with(&tb[..len]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Incremental streaming parser for Mistral 5 Tekken v15 `[TOOL_CALLS]name[ARGS]{...}` blocks.
+/// Drains any completed prefix text into `out_prefix` and completed JSON tool calls into `out_calls`.
+/// Returns `true` when `buf` still holds an incomplete `[TOOL_CALLS]...` sequence that must stay buffered.
+fn drain_mistral_tool_calls(
+    buf: &mut String,
+    out_prefix: &mut String,
+    out_calls: &mut Vec<Value>,
+) -> bool {
+    loop {
+        if let Some(start) = buf.find("[TOOL_CALLS]") {
+            if start > 0 {
+                out_prefix.push_str(&buf[..start]);
+            }
+            let after = &buf[start + "[TOOL_CALLS]".len()..];
+            let Some(args_pos) = after.find("[ARGS]") else {
+                // Still streaming function name before `[ARGS]`.
+                *buf = buf[start..].to_string();
+                return true;
+            };
+            let fn_name = after[..args_pos].trim().to_string();
+            let after_args = &after[args_pos + "[ARGS]".len()..];
+            let trimmed = after_args.trim_start();
+            if trimmed.is_empty() {
+                *buf = buf[start..].to_string();
+                return true;
+            }
+            let mut de = serde_json::Deserializer::from_str(after_args).into_iter::<Value>();
+            match de.next() {
+                Some(Ok(val)) => {
+                    let consumed = de.byte_offset();
+                    out_calls.push(json!({
+                        "id": "",
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": val.to_string(),
+                        }
+                    }));
+                    *buf = after_args[consumed..].to_string();
+                    if buf.is_empty() {
+                        return false;
+                    }
+                    // Continue draining back-to-back `[TOOL_CALLS]...` blocks.
+                    continue;
+                }
+                Some(Err(e)) if e.is_eof() => {
+                    *buf = buf[start..].to_string();
+                    return true;
+                }
+                None => {
+                    *buf = buf[start..].to_string();
+                    return true;
+                }
+                Some(Err(_)) => {
+                    // Malformed non-JSON after `[ARGS]`: wait for next `[TOOL_CALLS]` or EOS flush.
+                    *buf = buf[start..].to_string();
+                    return true;
+                }
+            }
+        } else {
+            // Check if tail of `buf` is a partial `[TOOL_CALLS]` prefix.
+            let sb = buf.as_bytes();
+            let tb = b"[TOOL_CALLS]";
+            let max_len = sb.len().min(tb.len() - 1);
+            let mut hold = 0usize;
+            for len in (1..=max_len).rev() {
+                if sb.ends_with(&tb[..len]) {
+                    hold = len;
+                    break;
+                }
+            }
+            let emit_end = buf.len() - hold;
+            if emit_end > 0 {
+                out_prefix.push_str(&buf[..emit_end]);
+            }
+            if hold > 0 {
+                *buf = buf[emit_end..].to_string();
+                return true;
+            }
+            buf.clear();
+            return false;
+        }
+    }
+}
+
+/// Parse Mistral 5 Tekken v15 `[TOOL_CALLS]name[ARGS]{...}` blocks into OpenAI `tool_calls`.
+fn parse_mistral_tool_calls(text: &str) -> (String, Vec<Value>) {
+    let mut calls = Vec::new();
+    let mut clean = String::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(start) = rest.find("[TOOL_CALLS]") {
+        clean.push_str(&rest[..start]);
+        let after = &rest[start + "[TOOL_CALLS]".len()..];
+        let Some(args_pos) = after.find("[ARGS]") else {
+            clean.push_str(&rest[start..]);
+            return (clean.trim().to_string(), calls);
+        };
+        let fn_name = after[..args_pos].trim();
+        let after_args = &after[args_pos + "[ARGS]".len()..];
+        // Parse the single JSON object immediately following `[ARGS]`.
+        let mut de = serde_json::Deserializer::from_str(after_args).into_iter::<Value>();
+        match de.next() {
+            Some(Ok(val)) => {
+                let consumed = de.byte_offset();
+                calls.push(json!({
+                    "id": format!("call_chaos_{idx}"),
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "arguments": val.to_string(),
+                    }
+                }));
+                idx += 1;
+                rest = &after_args[consumed..];
+            }
+            _ => {
+                clean.push_str(&rest[start..]);
+                return (clean.trim().to_string(), calls);
+            }
+        }
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
+/// Parse Meta Muse Glimmer 1.5 `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>` blocks.
+fn parse_glimmer_tool_calls(text: &str) -> (String, Vec<Value>) {
+    let mut calls = Vec::new();
+    let mut clean = String::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(inv_start) = rest.find("<atem:invoke") {
+        // Strip surrounding `<atem:function_calls>` wrapper from preceding text.
+        let before = rest[..inv_start]
+            .replace("<atem:function_calls>", "")
+            .replace("</atem:function_calls>", "");
+        clean.push_str(&before);
+
+        let after_tag = &rest[inv_start + "<atem:invoke".len()..];
+        let Some(gt) = after_tag.find('>') else {
+            clean.push_str(&rest[inv_start..]);
+            return (clean.trim().to_string(), calls);
+        };
+        let attrs = &after_tag[..gt];
+        let fn_name = extract_xml_attr(attrs, "name").unwrap_or_default();
+        let body_start = &after_tag[gt + 1..];
+        let Some(inv_end) = body_start.find("</atem:invoke>") else {
+            clean.push_str(&rest[inv_start..]);
+            return (clean.trim().to_string(), calls);
+        };
+        let mut p_rest = &body_start[..inv_end];
+        let mut args_map = serde_json::Map::new();
+        while let Some(p_start) = p_rest.find("<atem:parameter") {
+            let pa = &p_rest[p_start + "<atem:parameter".len()..];
+            let Some(pgt) = pa.find('>') else { break };
+            let pattrs = &pa[..pgt];
+            let key = extract_xml_attr(pattrs, "name").unwrap_or_default();
+            let pval_start = &pa[pgt + 1..];
+            let Some(p_end) = pval_start.find("</atem:parameter>") else { break };
+            let raw_val = &pval_start[..p_end];
+            let parsed_val = serde_json::from_str::<Value>(raw_val)
+                .unwrap_or_else(|_| Value::String(raw_val.to_string()));
+            if !key.is_empty() {
+                args_map.insert(key, parsed_val);
+            }
+            p_rest = &pval_start[p_end + "</atem:parameter>".len()..];
+        }
+        if !fn_name.is_empty() {
+            calls.push(json!({
+                "id": format!("call_chaos_{idx}"),
+                "type": "function",
+                "function": {
+                    "name": fn_name,
+                    "arguments": Value::Object(args_map).to_string(),
+                }
+            }));
+            idx += 1;
+        }
+        rest = &body_start[inv_end + "</atem:invoke>".len()..];
+    }
+    let tail = rest
+        .replace("<atem:function_calls>", "")
+        .replace("</atem:function_calls>", "");
+    clean.push_str(&tail);
+    (clean.trim().to_string(), calls)
+}
+
+fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let pos = attrs.find(&needle)?;
+    let val_start = &attrs[pos + needle.len()..];
+    let end = val_start.find('"')?;
+    Some(val_start[..end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_glimmer_atem_tool_calls_exact() {
+        let raw = r#"<atem:function_calls>
+<atem:invoke name="read_file">
+<atem:parameter name="path">/tmp/test.rs</atem:parameter>
+<atem:parameter name="limit">42</atem:parameter>
+<atem:parameter name="strict">true</atem:parameter>
+</atem:invoke>
+</atem:function_calls>"#;
+        let (clean, calls) = parse_glimmer_tool_calls(raw);
+        assert!(clean.is_empty(), "unexpected leftover: {clean:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "read_file");
+        let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["path"], "/tmp/test.rs");
+        assert_eq!(args["limit"], 42);
+        assert_eq!(args["strict"], true);
+    }
+
+    #[test]
+    fn stream_mistral_multi_tool_calls_exact() {
+        let raw = r#"[TOOL_CALLS]mem0_search[ARGS]{"query": "NemoChonk Nano 95B A7B", "top_k": 10}[TOOL_CALLS]skill_view[ARGS]{"name": "gpu02-llm"}"#;
+        let mut buf = String::new();
+        let mut all_prefix = String::new();
+        let mut all_calls = Vec::new();
+        // Feed 3-char chunks to stress partial tag and JSON boundaries.
+        for chunk in raw.as_bytes().chunks(3) {
+            buf.push_str(std::str::from_utf8(chunk).unwrap());
+            let mut p = String::new();
+            let mut c = Vec::new();
+            let _ = drain_mistral_tool_calls(&mut buf, &mut p, &mut c);
+            all_prefix.push_str(&p);
+            all_calls.extend(c);
+        }
+        assert!(buf.is_empty(), "leftover buf: {buf:?}");
+        assert!(all_prefix.is_empty(), "leaked prefix: {all_prefix:?}");
+        assert_eq!(all_calls.len(), 2);
+        assert_eq!(all_calls[0]["function"]["name"], "mem0_search");
+        assert_eq!(all_calls[1]["function"]["name"], "skill_view");
+        let a0: Value = serde_json::from_str(all_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a0["top_k"], 10);
+    }
+}

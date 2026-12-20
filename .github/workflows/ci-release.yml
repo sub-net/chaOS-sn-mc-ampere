@@ -1,0 +1,79 @@
+name: CI and Release Artifacts
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable + UEFI, PVH bare-metal, and static musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi,x86_64-unknown-none,x86_64-unknown-linux-musl
+
+      - name: Install QEMU and musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 musl-tools
+
+      - name: Run host crate tests
+        run: cargo test --locked
+
+      - name: Run live QEMU PVH direct-boot ivshmem smoke test
+        run: |
+          for attempt in 1 2; do
+            echo "=== QEMU PVH smoke test attempt $attempt/2 ==="
+            if timeout --kill-after=10s 180s bash ./scripts/run-qemu-pvh.sh; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed or timed out; retrying..."
+          done
+          exit 1
+
+      - name: Build release PVH ELF, UEFI binary, and static host-proxy
+        run: |
+          mkdir -p dist
+          PVH_LD="$(cargo metadata --locked --format-version 1 | python3 -c 'import sys,json,os; pkgs=json.load(sys.stdin)["packages"]; p=[x["manifest_path"] for x in pkgs if x["name"]=="chaos"][0]; print(os.path.join(os.path.dirname(p),"pvh.ld"))')"
+          RUSTFLAGS="-C link-arg=-T${PVH_LD} -C relocation-model=static -C llvm-args=-align-all-functions=5" \
+            cargo build --release --locked -p chaos-sn-mc-ampere \
+              --target x86_64-unknown-none --no-default-features --features pvh
+          cargo build --release --locked -p chaos-sn-mc-ampere \
+            --target x86_64-unknown-uefi --no-default-features --features uefi
+          cargo build --release --locked -p host-proxy --target x86_64-unknown-linux-musl
+          TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
+          cp "$TARGET_DIR/x86_64-unknown-uefi/release/BOOTX64.efi" dist/BOOTX64.EFI
+          cp "$TARGET_DIR/x86_64-unknown-none/release/BOOTX64" dist/chaos-sn-mc-ampere-pvh.elf
+          cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/host-proxy" dist/host-proxy-linux-x86_64
+          (cd dist && sha256sum BOOTX64.EFI chaos-sn-mc-ampere-pvh.elf host-proxy-linux-x86_64 > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaOS-sn-mc-ampere-${{ github.sha }}
+          path: dist/
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "chaOS-sn-mc-ampere $GITHUB_REF_NAME" \
+            --generate-notes
