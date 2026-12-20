@@ -1,0 +1,12 @@
+/target
+/dist
+*.chaosbin
+*.cubin
+*.bin
+*.img
+*.efi
+*.elf
+*.log
+__pycache__/
+*.pyc
+.DS_Store

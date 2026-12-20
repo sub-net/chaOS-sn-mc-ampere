@@ -1,0 +1,19 @@
+[package]
+name = "chaos-sn-mc-ampere"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chaOS Ring-0 inference module for NVIDIA Ampere GA102 (RTX 3080 / RTX 3090)"
+
+[[bin]]
+name = "BOOTX64"
+path = "src/main.rs"
+
+[features]
+default = ["uefi"]
+uefi = ["chaos/esp-fs"]
+pvh = ["chaos/pvh"]
+
+[dependencies]
+chaos.workspace = true
+inference = { path = "../inference" }

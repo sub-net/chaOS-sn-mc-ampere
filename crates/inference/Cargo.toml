@@ -1,0 +1,6 @@
+[package]
+name = "inference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std CHGL4NV4 model ABI and Ampere GA102 VRAM budget sizing for Muse-Glimmer-1.5-30B"

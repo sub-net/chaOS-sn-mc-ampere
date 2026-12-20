@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/inference",
+    "crates/unikernel",
+]
+# `unikernel` targets `x86_64-unknown-none` (PVH) or `x86_64-unknown-uefi` (UEFI).
+default-members = [
+    "crates/inference",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "time", "idt", "pci", "dma", "ivshmem", "gpu-ga102"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
