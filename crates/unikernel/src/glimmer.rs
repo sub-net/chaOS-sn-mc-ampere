@@ -3616,17 +3616,6 @@ impl GlimmerEngine {
         Ok((accept, out_toks, dt))
     }
 
-    /// Single-RPC, single-GPU-submit fused DFlash-2 + ReAnchor + Host Suffix Tree (`B=32`) on slot 0.
-    pub fn step_gl_df16(
-        &mut self,
-        bar0: &MmioRegion,
-        bar1: Option<&MmioRegion>,
-        anchor_tok: u32,
-        suffix_toks: &[u32],
-    ) -> Result<(u32, [u32; 32], u64), ExecError> {
-        self.step_gl_df16_slot(bar0, bar1, 0, anchor_tok, suffix_toks)
-    }
-
     /// Multi-Batch DFlash-2 speculative decode (`1 <= L <= 4` concurrent slots in 1 RPC):
     /// - `L == 1`: single-submit fused `g_df16_spec` on `lane_slots[0]`.
     /// - `L == 2..=4`: per-lane 5L draft -> single batched 52L `Nvfp4GemmPf` verify (`B = L*16 <= 64`,
@@ -3702,12 +3691,7 @@ impl GlimmerEngine {
 
         // Phase 2: Single batched 52-layer target verification across B = L*16 <= 64 tokens!
         let total_b = (l_cnt * DF_BLOCK_SIZE) as u32;
-        self.rt.upload_vram_dma(
-            bar0,
-            bar1,
-            self.scratch_va + scratch::SCALAR_BATCH,
-            &total_b.to_le_bytes(),
-        )?;
+        let total_b_bytes = total_b.to_le_bytes();
         let mut tok_buf = [0u8; GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE * 4];
         let mut mb_meta = [0u8; 512]; // SCALAR_MB_VER_SLOTS (256 B) + SCALAR_MB_VER_POS (256 B)
         for li in 0..l_cnt {
@@ -3721,17 +3705,17 @@ impl GlimmerEngine {
                     .copy_from_slice(&(base_pos + k as u32).to_le_bytes());
             }
         }
-        self.rt.upload_vram_dma(
+        self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
-            self.scratch_va + scratch::SCALAR_TOK_IDS,
-            &tok_buf[..(total_b as usize) * 4],
-        )?;
-        self.rt.upload_vram_dma(
-            bar0,
-            bar1,
-            self.scratch_va + scratch::SCALAR_MB_VER_SLOTS,
-            &mb_meta,
+            &[
+                (self.scratch_va + scratch::SCALAR_BATCH, &total_b_bytes),
+                (
+                    self.scratch_va + scratch::SCALAR_TOK_IDS,
+                    &tok_buf[..(total_b as usize) * 4],
+                ),
+                (self.scratch_va + scratch::SCALAR_MB_VER_SLOTS, &mb_meta),
+            ],
         )?;
         total_dt += self.rt.submit_slices_and_wait(
             bar0,
@@ -3756,17 +3740,18 @@ impl GlimmerEngine {
             buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
             buf[96..100].copy_from_slice(&pos.to_le_bytes());
             buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
-            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)?;
 
             let mut d_raw = [0u8; DF_BLOCK_SIZE * 4];
             for k in 0..DF_BLOCK_SIZE {
                 d_raw[k * 4..k * 4 + 4].copy_from_slice(&lane_drafts[li][k].to_le_bytes());
             }
-            self.rt.upload_vram_dma(
+            self.rt.upload_vram_dma_batch(
                 bar0,
                 bar1,
-                self.scratch_va + scratch::SCALAR_DRAFT_IDS,
-                &d_raw,
+                &[
+                    (self.scratch_va + scratch::SCALARS, &buf),
+                    (self.scratch_va + scratch::SCALAR_DRAFT_IDS, &d_raw),
+                ],
             )?;
 
             if li == 0 {
@@ -4200,6 +4185,8 @@ impl GlimmerEngine {
         }
         let byte_end = byte_offset + chunk_len;
         let t0 = chaos::time::now_ns();
+        let mut ops: [(u64, &[u8]); 16] = [(0, &[]); 16];
+        let mut n_ops = 0usize;
         let mut cursor = 0u64;
         for &(va, len) in &regions[..n_regions] {
             if len == 0 {
@@ -4210,10 +4197,13 @@ impl GlimmerEngine {
             if ov_s < ov_e {
                 let lo = (ov_s - byte_offset) as usize;
                 let hi = (ov_e - byte_offset) as usize;
-                self.rt
-                    .upload_vram_dma(bar0, bar1, va + (ov_s - cursor), &src_buf[lo..hi])?;
+                ops[n_ops] = (va + (ov_s - cursor), &src_buf[lo..hi]);
+                n_ops += 1;
             }
             cursor += len;
+        }
+        if n_ops > 0 {
+            self.rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         }
         if is_final {
             self.prefix_slots[ps].valid = true;

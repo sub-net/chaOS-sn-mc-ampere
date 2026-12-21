@@ -2251,9 +2251,11 @@ impl ShmClient {
     }
 
     /// Single-RPC, single-GPU-submit fused DFlash-2 + ReAnchor + Host Suffix Tree (`B=32`)
-    /// draft + target verify + accept (1..=32 tokens) + chained KV ring commit for Muse Glimmer 1.5.
-    pub fn step_gl_df16(
+    /// draft + target verify + accept (1..=32 tokens) + chained KV ring commit for Muse Glimmer 1.5
+    /// on any active slot `slot_id` (`0..4`).
+    pub fn step_gl_df16_slot(
         &mut self,
+        slot_id: u32,
         anchor: u32,
         suffix_toks: &[u32],
     ) -> Result<(Vec<u32>, u64), String> {
@@ -2266,7 +2268,10 @@ impl ShmClient {
             self.bulk_slice_mut(slen * 4).copy_from_slice(&raw[..slen * 4]);
         }
         let mut dp = PayloadWriter::new();
-        dp.u32(anchor).u32(STEP_MODE_GL_DF16).u32(slen as u32);
+        dp.u32(anchor)
+            .u32(STEP_MODE_GL_DF16)
+            .u32(slen as u32)
+            .u32(slot_id);
         let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
         let rp = ReplySlice(resp.payload_slice());
         if rp.len() < 12 {
@@ -2279,7 +2284,8 @@ impl ShmClient {
         for i in 0..accept {
             toks.push(u32::from_le_bytes(out_bulk[i * 4..i * 4 + 4].try_into().unwrap()));
         }
-        self.slot_pos[0] += accept;
+        let sid = (slot_id as usize).min(MAX_BATCH_SLOTS - 1);
+        self.slot_pos[sid] += accept;
         Ok((toks, gpu_ns))
     }
 
@@ -2494,32 +2500,106 @@ impl ShmClient {
             return false;
         }
 
+        const PARK_PING_PONG_CHUNK: usize = 7 * 1024 * 1024;
+        let use_ping_pong = self.len >= BULK_OFFSET + 2 * PARK_PING_PONG_CHUNK;
+        let chunk_cap = if use_ping_pong {
+            PARK_PING_PONG_CHUNK
+        } else {
+            BULK_CHUNK_MAX
+        };
         let mut data = take_park_buf(&mut self.park_buf_pool, total_bytes);
-        let mut off = 0usize;
         let mut total_dma_ns = 0u64;
-        while off < total_bytes {
-            let chunk = (total_bytes - off).min(BULK_CHUNK_MAX);
-            let mut cp = PayloadWriter::new();
-            cp.u32(slot_idx as u32)
+        if use_ping_pong {
+            // Overlap host `ivshmem -> DDR5` copy of chunk `k-1` with guest GPU CE DMA of chunk `k`.
+            let mut off = 0usize;
+            let mut idx = 0usize;
+            let first_len = total_bytes.min(chunk_cap);
+            let mut cp0 = PayloadWriter::new();
+            cp0.u32(slot_idx as u32)
                 .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
-                .u64(off as u64)
-                .u32(chunk as u32);
-            let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
-                Ok(r) => r,
+                .u64(0)
+                .u32(first_len as u32)
+                .u32(0);
+            let mut in_flight = match self.push_req(
+                MsgType::TokenStep,
+                cp0.as_slice(),
+                Duration::from_secs(30),
+            ) {
+                Ok(seq) => Some((seq, 0usize, first_len)),
                 Err(e) => {
-                    eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
+                    eprintln!("[park] VRAM->DDR5 export push failed slot={slot_idx}: {e}");
                     recycle_park_buf(&mut self.park_buf_pool, data);
                     return false;
                 }
             };
-            let rp = ReplySlice(resp.payload_slice());
-            if rp.u32_or(0, 0) as usize != chunk {
-                recycle_park_buf(&mut self.park_buf_pool, data);
-                return false;
+            off += first_len;
+            idx += 1;
+            while let Some((seq, prev_bulk_off, prev_len)) = in_flight.take() {
+                let resp = match self.wait_reply(MsgType::TokenStep, seq, Duration::from_secs(30)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
+                        recycle_park_buf(&mut self.park_buf_pool, data);
+                        return false;
+                    }
+                };
+                let rp = ReplySlice(resp.payload_slice());
+                if rp.u32_or(0, 0) as usize != prev_len {
+                    recycle_park_buf(&mut self.park_buf_pool, data);
+                    return false;
+                }
+                total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                if off < total_bytes {
+                    let next_len = (total_bytes - off).min(chunk_cap);
+                    let next_bulk_off = (idx & 1) * PARK_PING_PONG_CHUNK;
+                    let mut cp = PayloadWriter::new();
+                    cp.u32(slot_idx as u32)
+                        .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
+                        .u64(off as u64)
+                        .u32(next_len as u32)
+                        .u32(next_bulk_off as u32);
+                    match self.push_req(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                        Ok(next_seq) => {
+                            in_flight = Some((next_seq, next_bulk_off, next_len));
+                            off += next_len;
+                            idx += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("[park] VRAM->DDR5 export push failed slot={slot_idx}: {e}");
+                            recycle_park_buf(&mut self.park_buf_pool, data);
+                            return false;
+                        }
+                    }
+                }
+                // Copy completed chunk out of `prev_bulk_off` while the guest DMAs into the opposite slot.
+                data.extend_from_slice(self.bulk_slice_at(prev_bulk_off, prev_len));
             }
-            total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-            data.extend_from_slice(self.bulk_slice(chunk));
-            off += chunk;
+        } else {
+            let mut off = 0usize;
+            while off < total_bytes {
+                let chunk = (total_bytes - off).min(chunk_cap);
+                let mut cp = PayloadWriter::new();
+                cp.u32(slot_idx as u32)
+                    .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
+                    .u64(off as u64)
+                    .u32(chunk as u32);
+                let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
+                        recycle_park_buf(&mut self.park_buf_pool, data);
+                        return false;
+                    }
+                };
+                let rp = ReplySlice(resp.payload_slice());
+                if rp.u32_or(0, 0) as usize != chunk {
+                    recycle_park_buf(&mut self.park_buf_pool, data);
+                    return false;
+                }
+                total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                data.extend_from_slice(self.bulk_slice(chunk));
+                off += chunk;
+            }
         }
 
         let entry = ParkedPrefixEntry {
@@ -2664,47 +2744,118 @@ impl ShmClient {
             return None;
         }
 
-        let mut off = 0usize;
+        const IMPORT_PING_PONG_CHUNK: usize = 7 * 1024 * 1024;
+        let use_ping_pong = self.len >= BULK_OFFSET + 2 * IMPORT_PING_PONG_CHUNK;
+        let chunk_cap = if use_ping_pong {
+            IMPORT_PING_PONG_CHUNK
+        } else {
+            BULK_CHUNK_MAX
+        };
         let mut total_dma_ns = 0u64;
-        while off < expected_total {
-            let chunk = (expected_total - off).min(BULK_CHUNK_MAX);
-            let is_final = off + chunk == expected_total;
-            self.bulk_mut(chunk).copy_from_slice(&entry.data[off..off + chunk]);
-            let mut cp = PayloadWriter::new();
-            cp.u32(target_idx as u32)
-                .u32(STEP_MODE_CACHE_IMPORT_CHUNK)
-                .u64(off as u64)
-                .u32(chunk as u32)
-                .u32(u32::from(is_final));
-            let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("[park] DDR5->VRAM import chunk failed slot={target_idx}: {e}");
-                    let _ = self.evict_vram_slot_rpc(target_idx);
-                    let _ = insert_host_cache_entry(
-                        &mut self.host_prefix_cache,
-                        &mut self.host_prefix_bytes,
-                        self.host_prefix_max_bytes,
-                        &mut self.park_buf_pool,
-                        entry,
-                    );
-                    return None;
+        let mut import_ok = true;
+        if use_ping_pong {
+            // Overlap host `DDR5 -> ivshmem` staging of chunk `k+1` with guest GPU CE DMA of chunk `k`.
+            let mut off = 0usize;
+            let mut idx = 0usize;
+            let mut in_flight: Option<(u64, usize)> = None;
+            while off < expected_total {
+                let chunk = (expected_total - off).min(chunk_cap);
+                let is_final = off + chunk == expected_total;
+                let bulk_off = (idx & 1) * IMPORT_PING_PONG_CHUNK;
+                self.bulk_mut_at(bulk_off, chunk)
+                    .copy_from_slice(&entry.data[off..off + chunk]);
+                if let Some((prev_seq, prev_len)) = in_flight.take() {
+                    match self.wait_reply(MsgType::TokenStep, prev_seq, Duration::from_secs(30)) {
+                        Ok(r) => {
+                            let rp = ReplySlice(r.payload_slice());
+                            if rp.u32_or(0, 0) as usize != prev_len {
+                                import_ok = false;
+                                break;
+                            }
+                            total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                        }
+                        Err(e) => {
+                            eprintln!("[park] DDR5->VRAM import chunk failed slot={target_idx}: {e}");
+                            import_ok = false;
+                            break;
+                        }
+                    }
                 }
-            };
-            let rp = ReplySlice(resp.payload_slice());
-            if rp.u32_or(0, 0) as usize != chunk {
-                let _ = self.evict_vram_slot_rpc(target_idx);
-                let _ = insert_host_cache_entry(
-                    &mut self.host_prefix_cache,
-                    &mut self.host_prefix_bytes,
-                    self.host_prefix_max_bytes,
-                    &mut self.park_buf_pool,
-                    entry,
-                );
-                return None;
+                let mut cp = PayloadWriter::new();
+                cp.u32(target_idx as u32)
+                    .u32(STEP_MODE_CACHE_IMPORT_CHUNK)
+                    .u64(off as u64)
+                    .u32(chunk as u32)
+                    .u32(u32::from(is_final))
+                    .u32(bulk_off as u32);
+                match self.push_req(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                    Ok(seq) => {
+                        in_flight = Some((seq, chunk));
+                        off += chunk;
+                        idx += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("[park] DDR5->VRAM import push failed slot={target_idx}: {e}");
+                        import_ok = false;
+                        break;
+                    }
+                }
             }
-            total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-            off += chunk;
+            if let Some((last_seq, last_len)) = in_flight.take() {
+                match self.wait_reply(MsgType::TokenStep, last_seq, Duration::from_secs(30)) {
+                    Ok(r) => {
+                        let rp = ReplySlice(r.payload_slice());
+                        if rp.u32_or(0, 0) as usize != last_len {
+                            import_ok = false;
+                        } else {
+                            total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[park] DDR5->VRAM import chunk failed slot={target_idx}: {e}");
+                        import_ok = false;
+                    }
+                }
+            }
+        } else {
+            let mut off = 0usize;
+            while off < expected_total {
+                let chunk = (expected_total - off).min(chunk_cap);
+                let is_final = off + chunk == expected_total;
+                self.bulk_mut(chunk).copy_from_slice(&entry.data[off..off + chunk]);
+                let mut cp = PayloadWriter::new();
+                cp.u32(target_idx as u32)
+                    .u32(STEP_MODE_CACHE_IMPORT_CHUNK)
+                    .u64(off as u64)
+                    .u32(chunk as u32)
+                    .u32(u32::from(is_final));
+                let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[park] DDR5->VRAM import chunk failed slot={target_idx}: {e}");
+                        import_ok = false;
+                        break;
+                    }
+                };
+                let rp = ReplySlice(resp.payload_slice());
+                if rp.u32_or(0, 0) as usize != chunk {
+                    import_ok = false;
+                    break;
+                }
+                total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                off += chunk;
+            }
+        }
+        if !import_ok {
+            let _ = self.evict_vram_slot_rpc(target_idx);
+            let _ = insert_host_cache_entry(
+                &mut self.host_prefix_cache,
+                &mut self.host_prefix_bytes,
+                self.host_prefix_max_bytes,
+                &mut self.park_buf_pool,
+                entry,
+            );
+            return None;
         }
 
         let p2 = entry.prev2;
@@ -2882,9 +3033,14 @@ impl ShmClient {
     }
 
     #[inline]
+    fn bulk_slice_at(&self, off: usize, len: usize) -> &[u8] {
+        assert!(BULK_OFFSET + off + len <= self.len);
+        unsafe { std::slice::from_raw_parts(self.base_ptr.add(BULK_OFFSET + off), len) }
+    }
+
+    #[inline]
     fn bulk_slice(&self, len: usize) -> &[u8] {
-        assert!(BULK_OFFSET + len <= self.len);
-        unsafe { std::slice::from_raw_parts(self.base_ptr.add(BULK_OFFSET), len) }
+        self.bulk_slice_at(0, len)
     }
 
     #[inline]

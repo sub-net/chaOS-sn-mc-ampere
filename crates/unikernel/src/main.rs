@@ -522,13 +522,17 @@ fn shm_bulk_slice(shm: &ShmLayout, len: usize) -> Option<&'static [u8]> {
     shm_bulk_slice_at(shm, 0, len)
 }
 
-fn shm_bulk_slice_mut(shm: &ShmLayout, len: usize) -> Option<&'static mut [u8]> {
-    if len > BULK_MAX_BYTES {
+fn shm_bulk_slice_mut_at(shm: &ShmLayout, off: usize, len: usize) -> Option<&'static mut [u8]> {
+    if off.checked_add(len).is_none_or(|end| end > BULK_MAX_BYTES) {
         return None;
     }
-    let base = (shm as *const ShmLayout as *mut u8).wrapping_add(BULK_OFFSET);
-    // SAFETY: SPSC RPC protocol gives guest exclusive access to bulk region until reply push.
+    let base = (shm as *const ShmLayout as *mut u8).wrapping_add(BULK_OFFSET + off);
+    // SAFETY: SPSC RPC protocol gives guest exclusive access to the addressed slot until reply push.
     Some(unsafe { core::slice::from_raw_parts_mut(base, len) })
+}
+
+fn shm_bulk_slice_mut(shm: &ShmLayout, len: usize) -> Option<&'static mut [u8]> {
+    shm_bulk_slice_mut_at(shm, 0, len)
 }
 
 fn refresh_gpu_telemetry(
@@ -924,7 +928,12 @@ fn ipc_poll_loop(
                                 } else {
                                     let byte_offset = u64::from_le_bytes(p[8..16].try_into().unwrap());
                                     let chunk_len = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
-                                    let Some(dst_buf) = shm_bulk_slice_mut(shm, chunk_len) else {
+                                    let bulk_off = if p.len() >= 24 {
+                                        u32::from_le_bytes(p[20..24].try_into().unwrap()) as usize
+                                    } else {
+                                        0
+                                    };
+                                    let Some(dst_buf) = shm_bulk_slice_mut_at(shm, bulk_off, chunk_len) else {
                                         send_error(shm, msg.seq, 34);
                                         continue;
                                     };
@@ -986,7 +995,12 @@ fn ipc_poll_loop(
                                     let byte_offset = u64::from_le_bytes(p[8..16].try_into().unwrap());
                                     let chunk_len = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
                                     let is_final = u32::from_le_bytes(p[20..24].try_into().unwrap()) != 0;
-                                    let Some(src_buf) = shm_bulk_slice(shm, chunk_len) else {
+                                    let bulk_off = if p.len() >= 28 {
+                                        u32::from_le_bytes(p[24..28].try_into().unwrap()) as usize
+                                    } else {
+                                        0
+                                    };
+                                    let Some(src_buf) = shm_bulk_slice_at(shm, bulk_off, chunk_len) else {
                                         send_error(shm, msg.seq, 38);
                                         continue;
                                     };
@@ -1729,6 +1743,11 @@ fn ipc_poll_loop(
                                 } else {
                                     0
                                 };
+                                let slot_id = if p.len() >= 16 {
+                                    u32::from_le_bytes(p[12..16].try_into().unwrap())
+                                } else {
+                                    0
+                                };
                                 let mut suffix_buf = [0u32; 24];
                                 if suffix_len > 0
                                     && let Some(in_bulk) = shm_bulk_slice(shm, suffix_len * 4)
@@ -1739,9 +1758,10 @@ fn ipc_poll_loop(
                                         );
                                     }
                                 }
-                                match eng.step_gl_df16(
+                                match eng.step_gl_df16_slot(
                                     bar0,
                                     bar1.as_ref(),
+                                    slot_id,
                                     arg0,
                                     &suffix_buf[..suffix_len],
                                 ) {

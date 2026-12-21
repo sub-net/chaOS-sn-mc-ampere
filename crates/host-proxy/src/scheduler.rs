@@ -673,11 +673,20 @@ impl Scheduler {
                 continue;
             }
 
-            // Case A: Solo `c=1` in slot 0 -> run full-speed DFlash2 (text) or `decode_one`.
-            // Any job still in `waiting` after admission is waiting for slot 0 to drain,
-            // so keeping full speed here clears slot 0 as fast as possible.
+            // Case A: Solo `c=1` in slot 0 (or any active slot `0..4` on Glimmer with headroom
+            // for fused B=16 + Host Suffix Grafting) -> run full-speed DFlash2 or `decode_one`.
+            let solo_gl_aux = self.active.len() == 1
+                && self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
+                && self.spec_draft_len > 0
+                && self.active[0].slot_id < 4
+                && matches!(self.active[0].phase, SlotPhase::Decode { .. })
+                && self.active[0].job.max_tokens.saturating_sub(self.active[0].comp_tokens) >= 2
+                && self.active[0]
+                    .slot_max_seq
+                    .saturating_sub(self.active[0].committed_tokens.len() + 1)
+                    >= 16;
             if self.active.len() == 1
-                && self.active[0].slot_id == 0
+                && (self.active[0].slot_id == 0 || solo_gl_aux)
                 && matches!(self.active[0].phase, SlotPhase::Decode { .. })
             {
                 self.step_solo_decode();
@@ -1017,9 +1026,10 @@ impl Scheduler {
                         &self.model, aj.prev2, aj.prev1, last_tok, &host_15, host_k.min(15) + 1, eos_id,
                     )
                 } else if is_gl && rem >= 2 && seq_headroom >= 16 {
-                    // Single-RPC, single-GPU-submit fused GA102 B=16 Bayes-Optimal Adaptive Tree + Host Suffix.
+                    // Single-RPC, single-GPU-submit fused GA102 B=16 Bayes-Optimal Adaptive Tree + Host Suffix
+                    // on any active slot `0..4`.
                     self.client
-                        .step_gl_df16(last_tok, &host_buf[..host_k.min(15)])
+                        .step_gl_df16_slot(aj.slot_id, last_tok, &host_buf[..host_k.min(15)])
                         .map(|(toks, dt_ns)| {
                             let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                             let mut cur = last_tok;

@@ -426,14 +426,15 @@ impl ActiveEngine {
         Err(ExecError::MissingStaticInfo)
     }
 
-    pub fn step_gl_df16(
+    pub fn step_gl_df16_slot(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
+        slot_id: u32,
         anchor_tok: u32,
         suffix_toks: &[u32],
     ) -> Result<(u32, [u32; 32], u64), ExecError> {
-        self.0.step_gl_df16(bar0, bar1, anchor_tok, suffix_toks)
+        self.0.step_gl_df16_slot(bar0, bar1, slot_id, anchor_tok, suffix_toks)
     }
 
     pub fn step_gl_mb_df16(
