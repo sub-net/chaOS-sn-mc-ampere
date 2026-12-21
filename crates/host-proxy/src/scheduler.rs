@@ -289,12 +289,17 @@ fn emit_prefill_first_token(
     true
 }
 
-/// Target GPU time for an interleaved `B0` prefill chunk while decoders are streaming (90 ms).
-const B0_TARGET_NS: u64 = 90_000_000;
-/// GPU time quantum per extra `Case B` decode round after a heavy `B0` prefill chunk (55 ms).
-const B0_COOLDOWN_UNIT_NS: u64 = 55_000_000;
-/// Maximum remaining tokens for a prefix-hit or short prompt to preempt a long cold prefill.
-const B0_FAST_HIT_REM_TOK: usize = 512;
+/// Target GPU time for an interleaved `B0` prefill chunk while decoders are streaming (400 ms on GA102).
+/// Calibrated to GA102 `Nvfp4GemmPf` (`BM=128`): `B=256` runs ~218 ms (~1,177 tok/s) at <24k and
+/// ~310-370 ms (~750-850 tok/s) at 60-100k, avoiding the `B=96` 25% tile-waste cliff (~464 tok/s).
+const B0_TARGET_NS: u64 = 400_000_000;
+/// GPU time quantum per `Case B` decode round after a `B0` prefill chunk (105 ms on GA102):
+/// yields 2 rounds after a ~220 ms `B=256` chunk and 3 rounds after a ~330 ms deep-context chunk
+/// (~30 tok/s live stream during concurrent prefill while keeping ~600-850 tok/s wall prefill).
+const B0_COOLDOWN_UNIT_NS: u64 = 105_000_000;
+/// Maximum remaining tokens for a short prompt or deep prefix hit to preempt a long cold prefill.
+/// 8,192 tokens (~7 s) lets `<8k` prompts finish in seconds instead of waiting 100s+ behind a 100k miss.
+const B0_FAST_HIT_REM_TOK: usize = 8_192;
 /// Maximum remaining tokens for a fast prefix-hit tail eligible for zero-cooldown batch join.
 const B0_FAST_TAIL_REM_TOK: usize = 64;
 /// Maximum GPU step latency (45 ms) for a finished tail prefill to chain another fast tail without
@@ -303,10 +308,11 @@ const B0_FAST_TAIL_NS: u64 = 45_000_000;
 /// Cap consecutive zero-cooldown fast-tail joins so active decoders stay responsive (< 180 ms).
 const B0_MAX_FAST_CHAIN: u32 = 4;
 /// Maximum consecutive fast-hit preemptions before serving one chunk of the FIFO head.
-const B0_MAX_FAST_PREEMPTS: u32 = 4;
+const B0_MAX_FAST_PREEMPTS: u32 = 16;
 
-/// Context-aware `pf_large` chunk budget (TileKV §3.4): scales down as preceding cached KV
-/// context `next_idx` grows so deep prefix hits do not blow past the streaming TPOT budget.
+/// Context-aware `pf_large` chunk budget (GA102 `BM=128` aligned): keeps `B=256` across normal
+/// streaming concurrency (`~1,177 tok/s` at <24k, `~800 tok/s` at 70k) and only steps down to
+/// `B=128` (never `96`) when a deep-context (`>=65k`) chunk exceeds `B0_TARGET_NS`.
 #[inline]
 fn b0_tc_chunk_cap(
     pf_cap: usize,
@@ -317,28 +323,21 @@ fn b0_tc_chunk_cap(
     if !has_active_decoders {
         return pf_cap;
     }
-    let ctx_cap = if next_idx < 8_192 {
-        512
-    } else if next_idx < 24_576 {
+    let ctx_cap = if next_idx < 65_536 {
         256
-    } else if next_idx < 49_152 {
-        192
-    } else {
+    } else if last_over_budget {
         128
-    };
-    let cap = if last_over_budget {
-        (ctx_cap / 2).max(96)
     } else {
-        ctx_cap
+        256
     };
-    pf_cap.min(cap)
+    pf_cap.min(ctx_cap)
 }
 
 /// Number of `Case B` decode rounds to run after a `B0` prefill step that took `dt_ns` while
-/// decoders are streaming: `< 110 ms` keeps 1:1 alternation; heavier steps yield 2..=4 rounds.
+/// decoders are streaming: `< 210 ms` keeps 1:1 alternation; heavier steps yield 2..=3 rounds.
 #[inline]
 fn b0_cooldown_for_ns(dt_ns: u64) -> u32 {
-    ((dt_ns / B0_COOLDOWN_UNIT_NS) as u32).clamp(1, 4)
+    ((dt_ns / B0_COOLDOWN_UNIT_NS) as u32).clamp(1, 3)
 }
 
 /// Choose the next prefilling slot index from `(index, remaining_tokens)` pairs.
@@ -1566,6 +1565,44 @@ impl Scheduler {
                 aj.slot_id < 4 && rem >= 1 && head >= 16
             });
         if can_mb_gl_df16 {
+            // When a lone Glimmer stream is decoding while another slot prefills, keep full
+            // Host Suffix/Numeric/Grammar Grafting via `step_gl_df16_slot` instead of empty suffix.
+            if selected.len() == 1 {
+                let idx = selected[0];
+                let (sid, last_tok, rem, head) = {
+                    let aj = &self.active[idx];
+                    let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
+                    let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
+                    let head = aj.slot_max_seq.saturating_sub(aj.committed_tokens.len() + 1);
+                    (aj.slot_id, last_tok, rem, head)
+                };
+                if rem >= 2 && head >= 16 {
+                    let mut host_buf = [0u32; 24];
+                    let max_host_k = rem.min(16).min(head).saturating_sub(1).min(15);
+                    let (host_k, _) = if self.host_draft_enabled && max_host_k >= 2 {
+                        self.active[idx].drafter.propose_after(&[last_tok], max_host_k, &mut host_buf)
+                    } else {
+                        (0, DraftSource::None)
+                    };
+                    if let Ok((toks, dt_ns)) =
+                        self.client.step_gl_df16_slot(sid, last_tok, &host_buf[..host_k.min(15)])
+                    {
+                        let mut outcomes = vec![None; self.active.len()];
+                        let (mut np2, mut np1) = (self.active[idx].prev2, self.active[idx].prev1);
+                        let mut cur = last_tok;
+                        for &t in &toks {
+                            np2 = np1;
+                            np1 = cur;
+                            cur = t;
+                        }
+                        outcomes[idx] = self.active[idx].apply_spec_tokens(
+                            last_tok, &toks, np2, np1, dt_ns, self.host_draft_enabled,
+                        );
+                        self.finish_and_retain(&outcomes);
+                        return;
+                    }
+                }
+            }
             if let Ok((lane_results, dt_ns)) = self.client.step_gl_mb_df16(&lanes) {
                 let per_lane_ns = dt_ns / (selected.len() as u64).max(1);
                 let mut outcomes = vec![None; self.active.len()];
@@ -1700,33 +1737,34 @@ mod tests {
 
     #[test]
     fn context_aware_chunk_scales_down_with_cached_kv_and_overrun() {
-        assert_eq!(b0_tc_chunk_cap(4096, 65_536, false, true), 4096);
-        assert_eq!(b0_tc_chunk_cap(4096, 0, true, false), 512);
-        assert_eq!(b0_tc_chunk_cap(4096, 16_384, true, false), 256);
-        assert_eq!(b0_tc_chunk_cap(4096, 32_768, true, false), 192);
-        assert_eq!(b0_tc_chunk_cap(4096, 65_536, true, false), 128);
-        assert_eq!(b0_tc_chunk_cap(4096, 65_536, true, true), 96);
-        assert_eq!(b0_tc_chunk_cap(4096, 16_384, true, true), 128);
+        assert_eq!(b0_tc_chunk_cap(512, 65_536, false, true), 512);
+        assert_eq!(b0_tc_chunk_cap(512, 0, true, false), 256);
+        assert_eq!(b0_tc_chunk_cap(512, 16_384, true, false), 256);
+        assert_eq!(b0_tc_chunk_cap(512, 32_768, true, true), 256);
+        assert_eq!(b0_tc_chunk_cap(512, 65_536, true, false), 256);
+        assert_eq!(b0_tc_chunk_cap(512, 65_536, true, true), 128);
     }
 
     #[test]
     fn cooldown_preserves_1_to_1_under_budget_and_yields_on_heavy_hits() {
-        assert_eq!(b0_cooldown_for_ns(20_000_000), 1);
-        assert_eq!(b0_cooldown_for_ns(109_000_000), 1);
-        assert_eq!(b0_cooldown_for_ns(120_000_000), 2);
-        assert_eq!(b0_cooldown_for_ns(180_000_000), 3);
-        assert_eq!(b0_cooldown_for_ns(400_000_000), 4);
+        assert_eq!(b0_cooldown_for_ns(50_000_000), 1);
+        assert_eq!(b0_cooldown_for_ns(209_000_000), 1);
+        assert_eq!(b0_cooldown_for_ns(220_000_000), 2);
+        assert_eq!(b0_cooldown_for_ns(330_000_000), 3);
+        assert_eq!(b0_cooldown_for_ns(500_000_000), 3);
     }
 
     #[test]
     fn hit_first_preempts_long_miss_and_caps_starvation() {
-        let slots = [(0, 12_000), (1, 180), (2, 40)];
+        let slots = [(0, 40_000), (1, 2_815), (2, 180)];
         assert_eq!(select_b0_prefill_candidate(&slots, 0), Some((2, true)));
         assert_eq!(
             select_b0_prefill_candidate(&slots, B0_MAX_FAST_PREEMPTS),
             Some((0, false))
         );
-        let long_only = [(0, 12_000), (1, 4_000)];
+        let short_prompt = [(0, 40_000), (1, 2_815)];
+        assert_eq!(select_b0_prefill_candidate(&short_prompt, 0), Some((1, true)));
+        let long_only = [(0, 40_000), (1, 12_000)];
         assert_eq!(select_b0_prefill_candidate(&long_only, 0), Some((0, false)));
     }
 

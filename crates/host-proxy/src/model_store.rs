@@ -1170,10 +1170,10 @@ impl ShmClient {
                 return Err(format!("timeout waiting for {:?} reply seq={seq}", kind));
             }
             spins = spins.wrapping_add(1);
-            if spins < 8192 {
+            if spins < 4096 {
                 std::hint::spin_loop();
-            } else if (spins & 0x3F) == 0 && start.elapsed() > Duration::from_millis(25) {
-                std::thread::sleep(Duration::from_micros(50));
+            } else if (spins & 0x1F) == 0 && start.elapsed() > Duration::from_millis(4) {
+                std::thread::sleep(Duration::from_micros(100));
             } else {
                 std::thread::yield_now();
             }

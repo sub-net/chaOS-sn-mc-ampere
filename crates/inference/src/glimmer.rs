@@ -417,6 +417,7 @@ pub mod scratch {
     pub const SCALAR_RA_POS: u64 = SCALARS + 4616;       // u32 (RoPE start pos of rejected suffix)
     pub const SCALAR_RA_SRC_START: u64 = SCALARS + 4620; // u32 (first rejected spine node in DF_TAPS[32..63])
     pub const SCALAR_DF_BATCH_31: u64 = SCALARS + 4624;  // u32 (constant 31 for dual-block ReAnchor Q2 LM-head)
+    pub const SCALAR_MB_LANE_B: u64 = SCALARS + 4640;    // u32[4] (4640..4656: per-lane batch 16|0 for MB Split-K GQA)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
