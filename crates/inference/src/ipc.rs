@@ -38,6 +38,7 @@ pub const STEP_MODE_NC_MB_SPEC4: u32 = 30;
 pub const STEP_MODE_GL_DF16: u32 = 31;
 pub const STEP_MODE_GL_MB_DF16: u32 = 32;
 pub const STEP_MODE_NC_DF16: u32 = 33;
+pub const STEP_MODE_SET_POWER_LIMIT: u32 = 34;
 
 /// Engine architecture booted inside the Ring-0 unikernel.
 #[repr(u32)]

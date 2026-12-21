@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::MappedShm;
 use crate::model_store::MappedModel;
 use crate::openai::handle_chat_completions;
-use crate::scheduler::{ClockJob, SchedulerMsg};
+use crate::scheduler::{ClockJob, PowerJob, SchedulerMsg};
 pub use crate::scheduler::spawn_gpu_scheduler;
 use crate::tokenizer::Tokenizer;
 use crate::vision::VisionBackend;
@@ -468,6 +468,60 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 }
                 Ok(Err(e)) => write_error(&mut stream, "502 Bad Gateway", &e),
                 Err(_) => write_error(&mut stream, "504 Gateway Timeout", "clock RPC timed out"),
+            }
+        }
+        ("GET", "/v1/admin/power") | ("POST", "/v1/admin/power") => {
+            let (requested_w, target_mw) = if method == "GET" {
+                (None, 0u32)
+            } else {
+                let v: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_error(&mut stream, "400 Bad Request", &format!("invalid JSON: {e}"));
+                        return;
+                    }
+                };
+                let Some(watts) = v.get("power_limit_w").and_then(Value::as_u64) else {
+                    write_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "missing integer field `power_limit_w` (150..=600)",
+                    );
+                    return;
+                };
+                if !(150..=600).contains(&watts) {
+                    write_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "power_limit_w must be between 150 and 600",
+                    );
+                    return;
+                }
+                (Some(watts), (watts as u32).saturating_mul(1000))
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if state
+                .job_tx
+                .send(SchedulerMsg::Power(PowerJob { target_mw, reply_tx }))
+                .is_err()
+            {
+                write_error(&mut stream, "503 Service Unavailable", "GPU scheduler unavailable");
+                return;
+            }
+            match reply_rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(Ok(eff_mw)) => {
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "requested_w": requested_w,
+                            "effective_w": (eff_mw as f64) / 1000.0,
+                            "effective_mw": eff_mw,
+                        }),
+                    );
+                }
+                Ok(Err(e)) => write_error(&mut stream, "502 Bad Gateway", &e),
+                Err(_) => write_error(&mut stream, "504 Gateway Timeout", "power limit RPC timed out"),
             }
         }
         ("POST", "/v1/chat/completions") => {

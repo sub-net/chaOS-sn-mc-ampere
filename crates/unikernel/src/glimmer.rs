@@ -395,13 +395,10 @@ impl GlimmerEngine {
         self.global_slot_bytes = (NUM_GLOBAL_LAYERS as u64) * self.global_layer_bytes;
         let per_slot_kv_bytes = SWA_SLOT_KV_BYTES + self.global_slot_bytes;
 
-        // Allocate DFlash-2 rings for active slots (2-4 on 24G RTX 3090 with QK4V8, 4 on 32G, 8 on 96G)
+        // Allocate DFlash-2 rings for active slots (4 on 24G RTX 3090 with QK4V8 even with ViT
+        // enabled, letting remaining VRAM auto-budget prefix slots; 4 on 32G; 8 on 96G).
         let target_active = if free_before >= 48 * (1u64 << 30) {
             8usize
-        } else if free_before >= 25 * (1u64 << 30) {
-            4usize
-        } else if want_vision {
-            2usize
         } else {
             4usize
         };

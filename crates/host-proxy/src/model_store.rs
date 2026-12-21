@@ -21,7 +21,8 @@ use inference::ipc::{
     STEP_MODE_HIDRAFT_INSTALL, STEP_MODE_MB_DF_DRAFT, STEP_MODE_NC_SPEC4,
     STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE,
     STEP_MODE_PREFILL, STEP_MODE_SAMPLE, STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE,
-    STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC,
+    STEP_MODE_SET_POWER_LIMIT, STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL,
+    STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC,
     STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD,
 };
 use inference::nemochonk::{MODEL_MAGIC as NEMOCHONK_MODEL_MAGIC, NemoChonkHeader};
@@ -746,6 +747,18 @@ impl Drop for MappedModel {
 
 /// Minimum prefix token length worth parking in host DDR5 RAM.
 const HOST_PREFIX_MIN_TOKENS: usize = 256;
+/// Minimum additional cached tokens a DDR5 entry must offer over a hot VRAM match before paying
+/// a DDR5->VRAM reload (~250-600 ms vs ~1 ms/tok prefill).
+const HOST_PROMOTE_MIN_GAIN_TOKENS: usize = 1024;
+/// Minimum ancestor length eligible for in-place VRAM overwrite (keeps short <2K repeat prompts intact).
+const PREFIX_INPLACE_MIN_TOKENS: usize = 2048;
+/// Maximum linear token extension for superseding a single-use session ancestor in VRAM or DDR5.
+const PREFIX_SUPERSEDE_MAX_DELTA: usize = 8192;
+/// Minimum uncached prefill delta over an existing prefix hit before saving an intermediate
+/// `prompt_len - 1` checkpoint during prefill (short turns save once on completion).
+const PREFIX_INTERMEDIATE_MIN_DELTA: usize = 2048;
+/// Maximum pre-faulted park buffers kept warm in DDR5 to avoid per-park `mmap`/page-fault stalls.
+const PARK_BUF_POOL_MAX: usize = 2;
 
 /// One serialized GDDR7 prefix-cache checkpoint parked in host DDR5 RAM.
 struct ParkedPrefixEntry {
@@ -851,6 +864,7 @@ pub struct ShmClient {
     host_prefix_cache: Vec<ParkedPrefixEntry>,
     host_prefix_bytes: usize,
     host_prefix_max_bytes: usize,
+    park_buf_pool: Vec<Vec<u8>>,
     park_idle_secs: u64,
     park_keep_vram: usize,
     host_parks_total: u64,
@@ -905,6 +919,7 @@ impl ShmClient {
             host_prefix_cache: Vec::new(),
             host_prefix_bytes: 0,
             host_prefix_max_bytes: host_cache_mib.saturating_mul(1024 * 1024),
+            park_buf_pool: Vec::new(),
             park_idle_secs,
             park_keep_vram,
             host_parks_total: 0,
@@ -1037,6 +1052,44 @@ impl ShmClient {
         }
     }
 
+    /// Query (`target_mw == 0`) or set (`150_000..=600_000` mW) the live Ring-0 TGP power limit.
+    pub fn set_power_limit_mw(&self, target_mw: u32) -> Result<u32, String> {
+        let wire_mw = if target_mw == 0 {
+            0
+        } else {
+            target_mw.clamp(150_000, 600_000)
+        };
+        let mut p = PayloadWriter::new();
+        p.u32(wire_mw).u32(STEP_MODE_SET_POWER_LIMIT);
+        let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10))?;
+        let rp = ReplySlice(resp.payload_slice());
+        if rp.len() < 4 {
+            return Err(format!("truncated power limit reply ({} B)", rp.len()));
+        }
+        Ok(rp.u32_at(0))
+    }
+
+    /// Opt-in live TGP power limit override via `CHAOS_POWER_LIMIT_W` (e.g. `375`).
+    /// When unset, leaves the Ring-0 default untouched.
+    pub fn apply_env_power_limit(&self) {
+        let Ok(raw) = std::env::var("CHAOS_POWER_LIMIT_W") else {
+            return;
+        };
+        let Ok(watts) = raw.trim().parse::<u32>() else {
+            eprintln!("[pwr]  ignoring invalid CHAOS_POWER_LIMIT_W={raw:?}");
+            return;
+        };
+        let target_mw = watts.clamp(150, 600).saturating_mul(1000);
+        match self.set_power_limit_mw(target_mw) {
+            Ok(eff_mw) => {
+                eprintln!("[pwr]  req={}W -> effective={}W", watts, eff_mw / 1000);
+            }
+            Err(e) => {
+                eprintln!("[pwr]  set power limit ({watts}W) failed: {e}");
+            }
+        }
+    }
+
     pub fn query_cache_info(&mut self) -> Result<(usize, u32, u32), String> {
         let mut w = PayloadWriter::new();
         w.u32(0).u32(STEP_MODE_CACHE_INFO);
@@ -1156,6 +1209,7 @@ impl ShmClient {
             if self.guest_model_loaded {
                 let _ = self.reset_session(0.0, 1, loop_depth);
                 self.apply_env_clock_offsets();
+                self.apply_env_power_limit();
                 eprintln!(
                     "[load] REATTACHED ({}) in {:.2}s (model already resident in VRAM, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
                     model.engine_kind().as_str(),
@@ -1329,6 +1383,7 @@ impl ShmClient {
         let (cache_slots, eff_max_seq, kv_tok_bytes) =
             self.query_cache_info().unwrap_or((0, max_seq_len, 512));
         self.apply_env_clock_offsets();
+        self.apply_env_power_limit();
         eprintln!(
             "[load] READY ({}) in {:.2}s ({} pre-recorded sm_86 QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
             model.engine_kind().as_str(),
@@ -1666,23 +1721,32 @@ impl ShmClient {
             self.touch_prefix_slot(idx, false);
             return Ok(0);
         }
-        // Pick first empty slot, or evict via two-tier quick demotion + depth-weighted score
-        // (arxiv:2609.28870): probation entries (hits == 0) evict before active reused sessions.
-        let target_idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
-        // Never self-evict a reusable ancestor checkpoint (e.g. a shared system-prompt split
-        // boundary just saved in this same request) just to extend it by a tiny trailing user
-        // turn (< 256 tokens) that follow-up turns cannot reuse.
-        if let Some(ent) = &self.prefix_slots[target_idx]
-            && ent.loop_depth == loop_depth
-            && tokens.starts_with(&ent.tokens)
-            && tokens.len().saturating_sub(ent.tokens.len()) < 256
-        {
-            self.touch_prefix_slot(target_idx, false);
-            return Ok(0);
-        }
+        // If a VRAM slot already holds a single-use linear ancestor from this same long session,
+        // update it in-place without spilling the obsolete earlier turn to DDR5.
+        let (target_idx, skip_park) =
+            if let Some(anc_idx) = find_vram_linear_ancestor(&self.prefix_slots, tokens, loop_depth)
+            {
+                (anc_idx, true)
+            } else {
+                // Pick first empty slot, or evict via two-tier quick demotion + depth-weighted score
+                // (arxiv:2609.28870): probation entries (hits == 0) evict before active reused sessions.
+                let idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
+                // Never self-evict a reusable ancestor checkpoint (e.g. a shared system-prompt split
+                // boundary just saved in this same request) just to extend it by a tiny trailing user
+                // turn (< 256 tokens) that follow-up turns cannot reuse.
+                if let Some(ent) = &self.prefix_slots[idx]
+                    && ent.loop_depth == loop_depth
+                    && tokens.starts_with(&ent.tokens)
+                    && tokens.len().saturating_sub(ent.tokens.len()) < 256
+                {
+                    self.touch_prefix_slot(idx, false);
+                    return Ok(0);
+                }
+                (idx, false)
+            };
         // Before overwriting an occupied GDDR7 slot, spill its checkpoint to host DDR5 RAM so
         // evicted long-context sessions reload in ~50-100ms instead of multi-second cold prefill.
-        if self.prefix_slots[target_idx].is_some() {
+        if !skip_park && self.prefix_slots[target_idx].is_some() {
             let _ = self.park_vram_prefix_slot(target_idx, false);
         }
         // Invalidate host metadata BEFORE overwriting VRAM slot `target_idx` so a length
@@ -1869,7 +1933,10 @@ impl ShmClient {
                 cps.push(sp);
             }
         }
-        if cp_cap >= min_prompt_len && cp_cap > cur_pos {
+        if cp_cap >= min_prompt_len
+            && cp_cap > cur_pos
+            && (cur_pos == 0 || cp_cap.saturating_sub(cur_pos) >= PREFIX_INTERMEDIATE_MIN_DELTA)
+        {
             cps.push(cp_cap);
         }
         cps.sort_unstable();
@@ -2385,12 +2452,17 @@ impl ShmClient {
         let hits = ent.hits;
         let hidraft_pages = ent.hidraft_pages.clone();
 
-        // Avoid duplicate serialization if an identical entry is already parked in DDR5.
-        if self
-            .host_prefix_cache
-            .iter()
-            .any(|e| e.loop_depth == loop_depth && e.tokens == tokens)
-        {
+        // Avoid duplicate serialization if an identical entry or strictly fresher linear
+        // descendant of this single-use turn is already parked in DDR5.
+        let covered_in_ddr5 = self.host_prefix_cache.iter().any(|e| {
+            e.loop_depth == loop_depth
+                && (e.tokens == tokens
+                    || (hits == 0
+                        && e.tokens.len() > tokens.len()
+                        && e.tokens.len() - tokens.len() <= PREFIX_SUPERSEDE_MAX_DELTA
+                        && e.tokens.starts_with(&tokens)))
+        });
+        if covered_in_ddr5 {
             if evict_vram {
                 let _ = self.evict_vram_slot_rpc(slot_idx);
                 self.prefix_slots[slot_idx] = None;
@@ -2422,7 +2494,7 @@ impl ShmClient {
             return false;
         }
 
-        let mut data = vec![0u8; total_bytes];
+        let mut data = take_park_buf(&mut self.park_buf_pool, total_bytes);
         let mut off = 0usize;
         let mut total_dma_ns = 0u64;
         while off < total_bytes {
@@ -2436,15 +2508,17 @@ impl ShmClient {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
+                    recycle_park_buf(&mut self.park_buf_pool, data);
                     return false;
                 }
             };
             let rp = ReplySlice(resp.payload_slice());
             if rp.u32_or(0, 0) as usize != chunk {
+                recycle_park_buf(&mut self.park_buf_pool, data);
                 return false;
             }
             total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-            data[off..off + chunk].copy_from_slice(self.bulk_slice(chunk));
+            data.extend_from_slice(self.bulk_slice(chunk));
             off += chunk;
         }
 
@@ -2463,6 +2537,7 @@ impl ShmClient {
             &mut self.host_prefix_cache,
             &mut self.host_prefix_bytes,
             self.host_prefix_max_bytes,
+            &mut self.park_buf_pool,
             entry,
         ) {
             return false;
@@ -2527,7 +2602,7 @@ impl ShmClient {
         if self.prefix_slots.is_empty() || host_idx >= self.host_prefix_cache.len() {
             return None;
         }
-        let t0 = Instant::now();
+        let t_total = Instant::now();
         let entry = self.host_prefix_cache.swap_remove(host_idx);
         self.host_prefix_bytes = self.host_prefix_bytes.saturating_sub(entry.data.len());
 
@@ -2536,6 +2611,7 @@ impl ShmClient {
             let _ = self.park_vram_prefix_slot(target_idx, false);
         }
         self.prefix_slots[target_idx] = None;
+        let t_import = Instant::now();
 
         let tok_len = entry.tokens.len();
         let mut bp = PayloadWriter::new();
@@ -2551,6 +2627,7 @@ impl ShmClient {
                     &mut self.host_prefix_cache,
                     &mut self.host_prefix_bytes,
                     self.host_prefix_max_bytes,
+                    &mut self.park_buf_pool,
                     entry,
                 );
                 return None;
@@ -2563,6 +2640,7 @@ impl ShmClient {
                 &mut self.host_prefix_cache,
                 &mut self.host_prefix_bytes,
                 self.host_prefix_max_bytes,
+                &mut self.park_buf_pool,
                 entry,
             );
             return None;
@@ -2580,6 +2658,7 @@ impl ShmClient {
                 &mut self.host_prefix_cache,
                 &mut self.host_prefix_bytes,
                 self.host_prefix_max_bytes,
+                &mut self.park_buf_pool,
                 entry,
             );
             return None;
@@ -2606,6 +2685,7 @@ impl ShmClient {
                         &mut self.host_prefix_cache,
                         &mut self.host_prefix_bytes,
                         self.host_prefix_max_bytes,
+                        &mut self.park_buf_pool,
                         entry,
                     );
                     return None;
@@ -2618,6 +2698,7 @@ impl ShmClient {
                     &mut self.host_prefix_cache,
                     &mut self.host_prefix_bytes,
                     self.host_prefix_max_bytes,
+                    &mut self.park_buf_pool,
                     entry,
                 );
                 return None;
@@ -2629,6 +2710,7 @@ impl ShmClient {
         let p2 = entry.prev2;
         let p1 = entry.prev1;
         let size_bytes = entry.data.len();
+        recycle_park_buf(&mut self.park_buf_pool, entry.data);
         self.prefix_clock = self.prefix_clock.wrapping_add(1);
         self.prefix_slots[target_idx] = Some(PrefixEntry {
             tokens: entry.tokens,
@@ -2641,18 +2723,19 @@ impl ShmClient {
             hidraft_pages: entry.hidraft_pages,
         });
         self.host_reloads_total = self.host_reloads_total.saturating_add(1);
-        let wall_ns = t0.elapsed().as_nanos() as u64;
+        let import_wall_ns = t_import.elapsed().as_nanos() as u64;
+        let total_wall_ns = t_total.elapsed().as_nanos() as u64;
         eprintln!(
             "[park] DDR5->VRAM slot={} tok={} size={:.1}MiB dma={:.1}ms wall={:.1}ms (ddr5={}/{:.1}MiB)",
             target_idx,
             tok_len,
             (size_bytes as f64) / (1024.0 * 1024.0),
             (total_dma_ns as f64) / 1e6,
-            (wall_ns as f64) / 1e6,
+            (import_wall_ns as f64) / 1e6,
             self.host_prefix_cache.len(),
             (self.host_prefix_bytes as f64) / (1024.0 * 1024.0),
         );
-        Some((target_idx as u32, tok_len, p2, p1, wall_ns))
+        Some((target_idx as u32, tok_len, p2, p1, total_wall_ns))
     }
 
     /// Find the longest strict prefix match across hot GDDR7 slots and parked host DDR5 RAM.
@@ -2666,9 +2749,18 @@ impl ShmClient {
     ) -> Option<(u32, usize, u32, u32, u64)> {
         let vram_best = self.find_prefix_match(tokens, loop_depth, max_len);
         let vram_len = vram_best.map_or(0, |b| b.1);
-        if let Some((host_idx, _)) =
-            find_best_host_prefix_match(&self.host_prefix_cache, tokens, loop_depth, max_len, vram_len)
-            && let Some(promoted) = self.promote_host_prefix_to_vram(host_idx)
+        let min_host_len = if vram_len > 0 {
+            vram_len.saturating_add(HOST_PROMOTE_MIN_GAIN_TOKENS)
+        } else {
+            0
+        };
+        if let Some((host_idx, _)) = find_best_host_prefix_match(
+            &self.host_prefix_cache,
+            tokens,
+            loop_depth,
+            max_len,
+            min_host_len,
+        ) && let Some(promoted) = self.promote_host_prefix_to_vram(host_idx)
         {
             return Some(promoted);
         }
@@ -2821,6 +2913,7 @@ impl ShmClient {
         let pair_bytes = model.pair_bytes();
         let batch_max = BULK_CHUNK_MAX / pair_bytes;
         let chunk = tokens.len();
+        let t_stage = Instant::now();
         let mut staged = 0usize;
         while staged < chunk {
             let sub = (chunk - staged).min(batch_max);
@@ -2841,6 +2934,8 @@ impl ShmClient {
             let _ = self.rpc(MsgType::TokenStep, sp.as_slice(), Duration::from_secs(30))?;
             staged += sub;
         }
+        let stage_ms = t_stage.elapsed().as_secs_f64() * 1e3;
+        let t_exec = Instant::now();
         let mut ep = PayloadWriter::new();
         ep.u32(chunk as u32)
             .u32(STEP_MODE_PF_EXEC)
@@ -2848,6 +2943,17 @@ impl ShmClient {
             .u32(slot_id);
         let resp = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(120))?;
         let gpu_ns = ReplySlice(resp.payload_slice()).u64_or(0, 0);
+        let wall_exec_ms = t_exec.elapsed().as_secs_f64() * 1e3;
+        let gpu_ms = (gpu_ns as f64) * 1e-6;
+        let tps = if gpu_ms > 0.0 {
+            (chunk as f64) / (gpu_ms * 1e-3)
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[pf]   B={} stage={:.1}ms gpu={:.1}ms wall_exec={:.1}ms ({:.0} tok/s)",
+            chunk, stage_ms, gpu_ms, wall_exec_ms, tps
+        );
         let sid = (slot_id as usize).min(MAX_BATCH_SLOTS - 1);
         self.slot_pos[sid] += chunk;
         if !skip_df && self.hidraft_enabled && model.has_dflash2() {
@@ -3218,17 +3324,105 @@ fn find_best_host_prefix_match(
     best
 }
 
-/// Insert `entry` into the host DDR5 pool, LRU-evicting (probation first, then oldest
-/// `last_used`) until `used_bytes + entry.data.len() <= max_bytes`.
+/// Find the longest single-use linear ancestor in VRAM that belongs to the same long session
+/// (`len >= PREFIX_INPLACE_MIN_TOKENS`, `hits <= 1`, delta `<= PREFIX_SUPERSEDE_MAX_DELTA`).
+/// Updating this slot in-place avoids spilling obsolete earlier turns to DDR5.
+fn find_vram_linear_ancestor(
+    slots: &[Option<PrefixEntry>],
+    tokens: &[u32],
+    loop_depth: u32,
+) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, slot) in slots.iter().enumerate() {
+        let Some(ent) = slot else {
+            continue;
+        };
+        let clen = ent.tokens.len();
+        if ent.loop_depth == loop_depth
+            && clen >= PREFIX_INPLACE_MIN_TOKENS
+            && ent.hits <= 1
+            && tokens.len() > clen
+            && tokens.len() - clen <= PREFIX_SUPERSEDE_MAX_DELTA
+            && tokens.starts_with(&ent.tokens)
+            && best.is_none_or(|(_, blen)| clen > blen)
+        {
+            best = Some((idx, clen));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+/// Recycle a large parked DDR5 buffer into the warm pool (keeping the largest pre-faulted
+/// buffers up to `PARK_BUF_POOL_MAX`) so subsequent parks skip Linux `mmap`/page-fault overhead.
+fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if buf.capacity() < 4 * 1024 * 1024 {
+        return;
+    }
+    buf.clear();
+    pool.push(buf);
+    while pool.len() > PARK_BUF_POOL_MAX {
+        if let Some((min_idx, _)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity()) {
+            pool.swap_remove(min_idx);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Borrow a pre-faulted buffer from `pool` (preferring the tightest fit `>= need`, else largest).
+fn take_park_buf(pool: &mut Vec<Vec<u8>>, need: usize) -> Vec<u8> {
+    let picked = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.capacity() >= need)
+        .min_by_key(|(_, b)| b.capacity())
+        .or_else(|| pool.iter().enumerate().max_by_key(|(_, b)| b.capacity()))
+        .map(|(i, _)| i);
+    if let Some(i) = picked {
+        let mut buf = pool.swap_remove(i);
+        buf.clear();
+        if buf.capacity() < need {
+            buf.reserve(need - buf.capacity());
+        }
+        buf
+    } else {
+        Vec::with_capacity(need)
+    }
+}
+
+/// Insert `entry` into the host DDR5 pool, superseding any single-use linear ancestor from the
+/// same session and LRU-evicting (probation first, then oldest `last_used`) until
+/// `used_bytes + entry.data.len() <= max_bytes`.
 fn insert_host_cache_entry(
     cache: &mut Vec<ParkedPrefixEntry>,
     used_bytes: &mut usize,
     max_bytes: usize,
+    pool: &mut Vec<Vec<u8>>,
     entry: ParkedPrefixEntry,
 ) -> bool {
     let need = entry.data.len();
     if need == 0 || need > max_bytes {
+        recycle_park_buf(pool, entry.data);
         return false;
+    }
+    // Collapse linear multi-turn agent chains: supersede any single-use (`hits <= 1`) ancestor
+    // strictly extended by `entry` within `PREFIX_SUPERSEDE_MAX_DELTA`, while preserving shared
+    // multi-session system prompts (`hits >= 2`).
+    let mut i = 0usize;
+    while i < cache.len() {
+        let e = &cache[i];
+        let is_linear_ancestor = e.loop_depth == entry.loop_depth
+            && e.hits <= 1
+            && entry.tokens.len() > e.tokens.len()
+            && entry.tokens.len() - e.tokens.len() <= PREFIX_SUPERSEDE_MAX_DELTA
+            && entry.tokens.starts_with(&e.tokens);
+        if is_linear_ancestor {
+            let removed = cache.swap_remove(i);
+            *used_bytes = used_bytes.saturating_sub(removed.data.len());
+            recycle_park_buf(pool, removed.data);
+        } else {
+            i += 1;
+        }
     }
     while used_bytes.saturating_add(need) > max_bytes {
         let Some((victim, _)) = cache
@@ -3240,6 +3434,7 @@ fn insert_host_cache_entry(
         };
         let removed = cache.swap_remove(victim);
         *used_bytes = used_bytes.saturating_sub(removed.data.len());
+        recycle_park_buf(pool, removed.data);
     }
     *used_bytes = used_bytes.saturating_add(need);
     cache.push(entry);
@@ -3387,6 +3582,7 @@ mod prefix_eviction_tests {
     #[test]
     fn host_ddr5_cache_evicts_probation_lru_and_picks_strictly_longer_match() {
         let mut cache = Vec::new();
+        let mut pool = Vec::new();
         let mut used = 0usize;
         let max_bytes = 250usize;
 
@@ -3403,16 +3599,16 @@ mod prefix_eviction_tests {
         };
 
         // Reused deep prefix (hits=3, 100B) and one-hit probation prefix (hits=0, 100B).
-        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, mk(vec![1, 2, 3, 4], 3, 1, 100)));
-        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, mk(vec![9, 9, 9], 0, 10, 100)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2, 3, 4], 3, 1, 100)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![9, 9, 9], 0, 10, 100)));
         assert_eq!(used, 200);
 
         // Oversized entry (> max_bytes) is rejected without evicting existing entries.
-        assert!(!insert_host_cache_entry(&mut cache, &mut used, max_bytes, mk(vec![7, 7], 0, 20, 300)));
+        assert!(!insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![7, 7], 0, 20, 300)));
         assert_eq!(cache.len(), 2);
 
         // Inserting 100B must evict the newer probation entry (hits=0) and keep the reused entry (hits=3).
-        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, mk(vec![1, 2], 0, 30, 100)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2], 0, 30, 100)));
         assert_eq!(used, 200);
         assert_eq!(cache.len(), 2);
 
@@ -3422,6 +3618,86 @@ mod prefix_eviction_tests {
         assert_eq!(m.map(|(_, len)| len), Some(4));
         // If VRAM already matches len=4, host cache does not trigger a redundant reload.
         assert_eq!(find_best_host_prefix_match(&cache, &prompt, 2, prompt.len(), 4), None);
+    }
+
+    #[test]
+    fn host_ddr5_supersedes_linear_session_ancestors_without_evicting_peers() {
+        let mut cache = Vec::new();
+        let mut pool = Vec::new();
+        let mut used = 0usize;
+        // Budget fits 3 entries (300B): 1 shared system prompt + 2 active agent sessions.
+        let max_bytes = 300usize;
+        let mk = |toks: Vec<u32>, hits: u64, last_used: u64| ParkedPrefixEntry {
+            tokens: toks,
+            loop_depth: 1,
+            prev2: 0,
+            prev1: 0,
+            use_t1: true,
+            last_used,
+            hits,
+            data: vec![0u8; 100],
+            hidraft_pages: Vec::new(),
+        };
+
+        // Shared system prompt (hits=4) + Session A turn 1 + Session B turn 1.
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2], 4, 1)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2, 10, 11], 1, 2)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2, 20, 21], 1, 3)));
+        assert_eq!(cache.len(), 3);
+
+        // Session A advances to turn 2, turn 3, turn 4: must supersede its own linear ancestor
+        // in-place while preserving BOTH the shared system prompt (hits=4) and Session B!
+        for turn in 0u32..3 {
+            let mut toks = vec![1, 2, 10, 11];
+            for step in 0..=turn {
+                toks.push(100 + step);
+            }
+            assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(toks, 0, 10 + turn as u64)));
+            assert_eq!(cache.len(), 3, "turn {turn} must collapse ancestor instead of growing");
+            assert_eq!(used, 300);
+        }
+        // Both Session B and the shared system prompt survive untouched.
+        assert!(cache.iter().any(|e| e.tokens == vec![1, 2]));
+        assert!(cache.iter().any(|e| e.tokens == vec![1, 2, 20, 21]));
+        assert!(cache.iter().any(|e| e.tokens == vec![1, 2, 10, 11, 100, 101, 102]));
+    }
+
+    #[test]
+    fn vram_linear_ancestor_updates_long_session_but_keeps_short_repeat_prompt() {
+        let now = Instant::now();
+        let short_toks: Vec<u32> = (0..940).collect();
+        let long_toks: Vec<u32> = (0..4096).collect();
+        let slots = vec![
+            Some(PrefixEntry {
+                tokens: short_toks.clone(),
+                loop_depth: 1,
+                prev2: 0,
+                prev1: 0,
+                last_used: 1,
+                hits: 0,
+                last_touch: now,
+                hidraft_pages: Vec::new(),
+            }),
+            Some(PrefixEntry {
+                tokens: long_toks.clone(),
+                loop_depth: 1,
+                prev2: 0,
+                prev1: 0,
+                last_used: 2,
+                hits: 1,
+                last_touch: now,
+                hidraft_pages: Vec::new(),
+            }),
+        ];
+        // Short 940-tok prompt + 20-tok completion must NOT overwrite slot 0 in-place.
+        let mut short_ext = short_toks;
+        short_ext.extend(940..960);
+        assert_eq!(find_vram_linear_ancestor(&slots, &short_ext, 1), None);
+
+        // Long 4096-tok agent turn + 200-tok turn extension MUST update slot 1 in-place.
+        let mut long_ext = long_toks;
+        long_ext.extend(4096..4296);
+        assert_eq!(find_vram_linear_ancestor(&slots, &long_ext, 1), Some(1));
     }
 
     #[test]

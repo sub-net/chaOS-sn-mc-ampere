@@ -4,8 +4,8 @@
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,6 +21,22 @@ use crate::tokenizer::{
 };
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TOOL_CALL_ID: AtomicU64 = AtomicU64::new(1);
+static TOOL_CALL_BOOT_TAG: OnceLock<u32> = OnceLock::new();
+
+/// Generate a globally unique OpenAI `tool_call.id` (`<= 40` ASCII chars) across turns
+/// and across `host-proxy` restarts so multi-turn agents never see duplicate tool call IDs.
+fn next_tool_call_id() -> String {
+    let tag = *TOOL_CALL_BOOT_TAG.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let mixed = (nanos as u64) ^ ((nanos >> 64) as u64) ^ ((std::process::id() as u64) << 16);
+        (mixed ^ (mixed >> 32)) as u32
+    });
+    let seq = NEXT_TOOL_CALL_ID.fetch_add(1, Ordering::Relaxed);
+    format!("call_chaos_{tag:08x}_{seq}")
+}
 
 #[derive(Debug, Deserialize)]
 struct ChatRequest {
@@ -656,7 +672,9 @@ fn run_completion_stream(
                                 }
                             }
                             for mut tc in parsed {
-                                tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                if tc.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+                                    tc["id"] = json!(next_tool_call_id());
+                                }
                                 tc["index"] = json!(streamed_tool_calls);
                                 streamed_tool_calls += 1;
                                 if prep.is_stream
@@ -742,7 +760,9 @@ fn run_completion_stream(
                                     return None;
                                 }
                                 for mut tc in parsed {
-                                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                    if tc.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+                                        tc["id"] = json!(next_tool_call_id());
+                                    }
                                     tc["index"] = json!(streamed_tool_calls);
                                     streamed_tool_calls += 1;
                                     if sse.send_delta(json!({"tool_calls": [tc]})).is_err() {
@@ -763,7 +783,9 @@ fn run_completion_stream(
                                     return None;
                                 }
                                 for mut tc in parsed {
-                                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                    if tc.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+                                        tc["id"] = json!(next_tool_call_id());
+                                    }
                                     tc["index"] = json!(streamed_tool_calls);
                                     streamed_tool_calls += 1;
                                     if sse.send_delta(json!({"tool_calls": [tc]})).is_err() {
@@ -819,7 +841,9 @@ fn run_completion_stream(
                     flush_content.push_str(&clean);
                 }
                 for mut tc in parsed {
-                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                    if tc.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+                        tc["id"] = json!(next_tool_call_id());
+                    }
                     tc["index"] = json!(streamed_tool_calls);
                     streamed_tool_calls += 1;
                     let _ = sse.send_delta(json!({"tool_calls": [tc]}));
@@ -1109,7 +1133,6 @@ fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<Value>) {
     let mut calls = Vec::new();
     let mut clean = String::new();
     let mut rest = text;
-    let mut idx = 0usize;
 
     while let Some(start) = rest.find("<tool_call>") {
         clean.push_str(&rest[..start]);
@@ -1148,14 +1171,13 @@ fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<Value>) {
                     p_rest = &v_after[p_end + "</parameter>".len()..];
                 }
                 calls.push(json!({
-                    "id": format!("call_chaos_{idx}"),
+                    "id": next_tool_call_id(),
                     "type": "function",
                     "function": {
                         "name": fn_name,
                         "arguments": Value::Object(args_map).to_string(),
                     }
                 }));
-                idx += 1;
             }
         }
     }
@@ -1266,7 +1288,6 @@ fn parse_mistral_tool_calls(text: &str) -> (String, Vec<Value>) {
     let mut calls = Vec::new();
     let mut clean = String::new();
     let mut rest = text;
-    let mut idx = 0usize;
 
     while let Some(start) = rest.find("[TOOL_CALLS]") {
         clean.push_str(&rest[..start]);
@@ -1283,14 +1304,13 @@ fn parse_mistral_tool_calls(text: &str) -> (String, Vec<Value>) {
             Some(Ok(val)) => {
                 let consumed = de.byte_offset();
                 calls.push(json!({
-                    "id": format!("call_chaos_{idx}"),
+                    "id": next_tool_call_id(),
                     "type": "function",
                     "function": {
                         "name": fn_name,
                         "arguments": val.to_string(),
                     }
                 }));
-                idx += 1;
                 rest = &after_args[consumed..];
             }
             _ => {
@@ -1308,7 +1328,6 @@ fn parse_glimmer_tool_calls(text: &str) -> (String, Vec<Value>) {
     let mut calls = Vec::new();
     let mut clean = String::new();
     let mut rest = text;
-    let mut idx = 0usize;
 
     while let Some(inv_start) = rest.find("<atem:invoke") {
         // Strip surrounding `<atem:function_calls>` wrapper from preceding text.
@@ -1348,14 +1367,13 @@ fn parse_glimmer_tool_calls(text: &str) -> (String, Vec<Value>) {
         }
         if !fn_name.is_empty() {
             calls.push(json!({
-                "id": format!("call_chaos_{idx}"),
+                "id": next_tool_call_id(),
                 "type": "function",
                 "function": {
                     "name": fn_name,
                     "arguments": Value::Object(args_map).to_string(),
                 }
             }));
-            idx += 1;
         }
         rest = &body_start[inv_end + "</atem:invoke>".len()..];
     }
@@ -1419,5 +1437,17 @@ mod tests {
         assert_eq!(all_calls[1]["function"]["name"], "skill_view");
         let a0: Value = serde_json::from_str(all_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(a0["top_k"], 10);
+    }
+
+    #[test]
+    fn tool_call_ids_are_globally_unique_across_calls() {
+        let raw = r#"<atem:function_calls><atem:invoke name="ping"><atem:parameter name="x">1</atem:parameter></atem:invoke></atem:function_calls>"#;
+        let (_, c1) = parse_glimmer_tool_calls(raw);
+        let (_, c2) = parse_glimmer_tool_calls(raw);
+        let id1 = c1[0]["id"].as_str().unwrap();
+        let id2 = c2[0]["id"].as_str().unwrap();
+        assert_ne!(id1, id2, "multi-turn tool_call_id must not repeat");
+        assert!(id1.starts_with("call_chaos_"));
+        assert!(id1.len() <= 40 && id2.len() <= 40);
     }
 }

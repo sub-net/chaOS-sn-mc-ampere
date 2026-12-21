@@ -49,9 +49,15 @@ pub struct ClockJob {
     pub reply_tx: mpsc::Sender<Result<ClockApplyResp, String>>,
 }
 
+pub struct PowerJob {
+    pub target_mw: u32,
+    pub reply_tx: mpsc::Sender<Result<u32, String>>,
+}
+
 pub enum SchedulerMsg {
     Chat(ChatJob),
     Clocks(ClockJob),
+    Power(PowerJob),
 }
 
 pub struct ChatJob {
@@ -619,6 +625,10 @@ impl Scheduler {
                 );
                 let _ = cj.reply_tx.send(res);
             }
+            SchedulerMsg::Power(pj) => {
+                let res = self.client.set_power_limit_mw(pj.target_mw);
+                let _ = pj.reply_tx.send(res);
+            }
         }
     }
 
@@ -741,14 +751,11 @@ impl Scheduler {
             }
             self.free_slots[slot_id as usize] = false;
 
-            let next_blocks_concurrent = self.waiting.front().is_some_and(|nj| {
-                nj.vision.is_some()
-                    || nj.prompt_tokens.len() + (nj.max_tokens as usize) > self.extra_slot_max_seq
-            });
-            if self.active.is_empty()
-                && slot_id == 0
-                && (self.waiting.is_empty() || want_tc_solo || next_blocks_concurrent)
-            {
+            // Only multimodal vision jobs (mRoPE + ViT) run synchronous `admit_solo`.
+            // All text jobs enter `admit_concurrent` so long cold prefills run full-speed
+            // `pf_cap` chunks when solo and yield between chunks (~390 ms) to admit arriving
+            // short or cached requests into free slots 1..N without 90s+ TTFT blackouts.
+            if want_tc_solo && self.active.is_empty() && slot_id == 0 {
                 self.admit_solo(job, slot_max_seq);
             } else {
                 self.admit_concurrent(job, slot_id, slot_max_seq);

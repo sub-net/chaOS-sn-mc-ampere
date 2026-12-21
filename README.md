@@ -70,10 +70,10 @@ Verified end-to-end on an ASUS RTX 3090 (24 GiB, Proxmox VE VM `9101`, GSP `620.
 | Decode (`v0.5.7` `B=16` baseline) | `222.8 tok/s` GPU (`df2_acc=7.18/16`, `31.2 steps/s`) / `267.0` wall (`235.6` GPU, `df2_acc=8.00/16`) |
 | R620 clocks and controls | `m+1600 / g+180` (`10,551 MHz`, `350 W` TGP, `100%` SHA-256 parity), P0, `0x2080_E0AF`, RUSD |
 
-## Live Clock Control (`host-proxy`)
+## Live Clock and Power Control (`host-proxy`)
 
-`host-proxy` exposes live zero-reboot clock tuning on `GET /v1/admin/clocks` and `POST /v1/admin/clocks`.
-Startup environment variables (`CHAOS_GPCCLK_OFFSET_MHZ`, `CHAOS_MCLK_OFFSET_MHZ`, `CHAOS_GPCCLK_MAX_MHZ`) also apply offsets automatically on boot and reattach.
+`host-proxy` exposes live zero-reboot clock tuning on `GET /v1/admin/clocks` and `POST /v1/admin/clocks`, and live TGP power-limit control on `GET /v1/admin/power` and `POST /v1/admin/power` (`{"power_limit_w": 375}`, clamped to `150..=600` W and VBIOS limits).
+Startup environment variables (`CHAOS_GPCCLK_OFFSET_MHZ`, `CHAOS_MCLK_OFFSET_MHZ`, `CHAOS_GPCCLK_MAX_MHZ`, `CHAOS_POWER_LIMIT_W`) also apply settings automatically on boot and reattach.
 
 ## Kernel and Driver Verification (`v0.9.0`)
 
@@ -92,6 +92,7 @@ Startup environment variables (`CHAOS_GPCCLK_OFFSET_MHZ`, `CHAOS_MCLK_OFFSET_MHZ
 5. **Stage 4 (done, `v0.5.7`–`v0.5.8`):** Live RTX 3090 (`24 GiB`) cold boot, Switchyard inference, 3-stage W4A16 `HMMA` prefill (`3x` faster at `B=512`), R620 live clock control, and `host-proxy` auto-reattach.
 6. **Stage 5 (done, `v0.6.0`–`v0.8.0`):** MpFA QK4V8 WHT-16 Global KV (`4` active slots + `3` prefix slots + DDR5 spill on 24 GiB), `Q_TILE=8` Shared-KV FA2 + FlashDecoding Split-K, `gridDim.z` Split-K prefill (`1,245 tok/s` live on RTX 3090), coalesced 128-byte W4A16 epilogue, and Zero Entropy Spec (`ZE`).
 7. **Stage 6 (done, `v0.9.0`):** GA102-native **`B=16` Bayes-Optimal Adaptive Tree** + Host Suffix Grafting (tuned to RTX 3090's `B=16` W4A16 compute ridge point), `blockIdx.z`-tiled FP32-acc `Nvfp4GemmN64` fixing FP16-accum overflow on un-normed layer-49 `DF_TAPS`, and `8`-split SWA `GqaVerSplitk`.
+8. **Stage 7 (done, `v0.10.0`):** Multi-stream RTX 3090 tuning from live agentic captures — chunked non-blocking text admission (no 90 s solo prefill blackouts), DDR5 prefix ancestor superseding + warm buffer pooling + `1024`-token promotion threshold, globally unique `tool_call_id` generation, `par4` + Ring-0 ViT on 24 GiB cards, and live GA102 TGP power-limit IPC (`CHAOS_POWER_LIMIT_W` and `/v1/admin/power`).
 
 ## License
 

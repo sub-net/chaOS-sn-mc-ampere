@@ -1103,6 +1103,19 @@ fn ipc_poll_loop(
                                 out[36..40].copy_from_slice(&max_st.to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                             }
+                            inference::ipc::STEP_MODE_SET_POWER_LIMIT => {
+                                let mut lsink = chaos::serial::LogWriter;
+                                let eff_mw = eng.runtime_mut().set_power_limit_mw(
+                                    bar0,
+                                    session,
+                                    arg0,
+                                    &mut lsink,
+                                );
+                                push_reply(
+                                    shm,
+                                    Message::new(MsgType::ModelAck, msg.seq, &eff_mw.to_le_bytes()),
+                                );
+                            }
                             inference::ipc::STEP_MODE_HIDRAFT_EXPORT => {
                                 if p.len() < 16 {
                                     send_error(shm, msg.seq, 41);
