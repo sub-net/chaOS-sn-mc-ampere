@@ -1,0 +1,6 @@
+[alias]
+check-pvh = "check -p chaos-sn-mc-ampere --target x86_64-unknown-none --no-default-features --features pvh"
+check-uefi = "check -p chaos-sn-mc-ampere --target x86_64-unknown-uefi --no-default-features --features uefi"
+pvh = "build --release --locked -p chaos-sn-mc-ampere --target x86_64-unknown-none --no-default-features --features pvh"
+uefi = "build --release --locked -p chaos-sn-mc-ampere --target x86_64-unknown-uefi --no-default-features --features uefi"
+proxy = "build --release --locked -p host-proxy --target x86_64-unknown-linux-musl"
