@@ -4798,8 +4798,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_gemm_n64(
     gl_pdl_wait();
     const uint32_t B = gl_ld_u32_coh(batch_ptr);
     const uint32_t n0 = blockIdx.x * 64u;
-    if (B == 0u || n0 >= n_out) return;
-    const uint32_t m_cnt = (B < 16u) ? B : 16u;
+    const uint32_t m0 = blockIdx.z * 16u;
+    if (B == 0u || n0 >= n_out || m0 >= B) return;
+    const uint32_t rem_m = B - m0;
+    const uint32_t m_cnt = (rem_m < 16u) ? rem_m : 16u;
     const uint32_t k_half = k_in >> 1;
     const uint32_t k_sc = k_in >> 4;
     const uint32_t n_blk512 = k_in >> 9;
@@ -4865,12 +4867,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_gemm_n64(
         const uint32_t k_byte = (it << 8) + (c16 << 4);
         const bool p = (g16 < m_cnt);
         gl_cp_async_ca_16(gl_smem_u32addr(&sm_a[stg][g16][sw_b]),
-                          x_data + (size_t)(p ? g16 : 0u) * k_half + k_byte, p);
+                          x_data + (size_t)(p ? (m0 + g16) : 0u) * k_half + k_byte, p);
         if (tid < 128u) {
             const uint32_t ar = tid >> 3;
             const uint32_t ac = tid & 7u;
             sm_sa[stg][ar][ac] = (ar < m_cnt)
-                ? gl_clean_ue4m3(gl_ld_u32_coh(x_scales + (size_t)ar * k_sc + (it << 5) + (ac << 2)))
+                ? gl_clean_ue4m3(gl_ld_u32_coh(x_scales + (size_t)(m0 + ar) * k_sc + (it << 5) + (ac << 2)))
                 : 0u;
         }
         gl_cp_async_commit();
@@ -4943,17 +4945,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_gemm_n64(
     }
 
     const uint32_t stride = (out_stride != 0u) ? out_stride : n_out;
-    float* __restrict__ out_dst = out_f32 + (size_t)sk_id * 16u * stride;
+    float* __restrict__ out_dst = out_f32 + (size_t)sk_id * ((size_t)gridDim.z * 16u) * stride + (size_t)m0 * stride;
     const uint32_t r0 = group;
     const uint32_t r1 = group + 8u;
     const uint32_t c0 = n0 + wn + t4 * 2u;
     if (r0 < m_cnt) {
-        const float sc0 = gl_ld_f32_coh(x_s2 + r0) * w_s2;
+        const float sc0 = gl_ld_f32_coh(x_s2 + m0 + r0) * w_s2;
         if (c0 < n_out) out_dst[(size_t)r0 * stride + c0] = acc0 * sc0;
         if (c0 + 1u < n_out) out_dst[(size_t)r0 * stride + c0 + 1u] = acc1 * sc0;
     }
     if (r1 < m_cnt) {
-        const float sc1 = gl_ld_f32_coh(x_s2 + r1) * w_s2;
+        const float sc1 = gl_ld_f32_coh(x_s2 + m0 + r1) * w_s2;
         if (c0 < n_out) out_dst[(size_t)r1 * stride + c0] = acc2 * sc1;
         if (c0 + 1u < n_out) out_dst[(size_t)r1 * stride + c0 + 1u] = acc3 * sc1;
     }
@@ -7946,13 +7948,15 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_gqa_ver_splitk(
 }
 
 // ===========================================================================
-// [51] k_gl_df_tree_build: Unified 32-node Bilinear Lattice Draft Tree:
-//      1. Nodes 0..15 = exact 16-node DFlash-2 spine (greedy or ZE Gumbel)
-//      2. Optional ReAnchor (arXiv:2610.26531) shifted-block graft (earliest spine match!)
-//      3. Optional Host Suffix-Match / Numeric / Grammar graft (SuffixDecoding arXiv:2411.04975)
-//      4. Remaining slots up to 32 filled best-first by DForkTree bilinear lattice forks!
-//      Topological invariant: parent[i] < i ALWAYS; 32-bit anc_mask[i]; depth <= 31.
-//      grid=(1, 1, 1), block=32 (~6 us).
+// [51] k_gl_df_tree_build: Bayes-Optimal Bilinear Lattice Draft Tree (B=16 or B=32):
+//      - `_pad` = tree_cap (`16` = GA102-native B=16 Bayes-Optimal Adaptive Tree; `0` or `32` = B=32).
+//      - In B=16 mode: pure Bayes-optimal best-first expansion by cumulative log P(path)
+//        (first 8 nodes from DFlash-2 -> optional Host Suffix graft if len >= 4 up to 14 ->
+//        remaining slots up to 16 best-first from DFlash-2 lattice!).
+//        Easy tokens automatically form a 16-node spine; uncertain tokens automatically fork at depths 1..4!
+//      - In B=32 mode: 16-node spine + optional ReAnchor + Host Suffix + DForkTree up to 32.
+//      Topological invariant: parent[i] < i ALWAYS; 32-bit anc_mask[i]; depth <= tree_cap - 1.
+//      grid=(1, 1, 1), block=32 (~5 us).
 // ===========================================================================
 extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
     uint32_t* __restrict__ tree_tok,
@@ -7971,11 +7975,12 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
     float out_mult,
     float softcap,
     uint32_t num_slots,
-    uint32_t _pad
+    uint32_t tree_cap_in
 ) {
-    (void)_pad;
     gl_pdl_wait();
     const uint32_t lane = threadIdx.x;
+    const uint32_t tree_cap = (tree_cap_in >= 2u && tree_cap_in <= 32u) ? tree_cap_in : 32u;
+    const bool adaptive_b16 = (tree_cap <= 16u);
     const float inv_temp = (inv_temp_ptr != nullptr) ? gl_ld_f32_coh(inv_temp_ptr) : 0.0f;
     const uint64_t base_sd = (seed_ptr != nullptr) ? gl_ld_u64_coh(seed_ptr) : 0ULL;
 
@@ -8003,90 +8008,257 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
         s_anc[0] = 1u;
         s_logp[0] = 0.0f;
         s_used[0] = 0u;
-        s_n_nodes = 16u;
+        s_n_nodes = 1u;
     }
     __syncwarp();
 
-    // 1. Exact 16-node baseline spine (nodes 1..15)
-    uint32_t cur_p = 0u;
-    float spine_lp = 0.0f;
-    for (uint32_t e = 0u; e < num_slots; ++e) {
-        float val = -1.0e30f;
-        if (lane < 16u) {
-            val = scores_in[((size_t)e * 16u + cur_p) * 16u + lane];
-            if (inv_temp > 0.0f) {
-                const uint32_t tok = cand_ids[(size_t)e * 16u + lane];
-                const uint64_t sd = base_sd ^ ((uint64_t)e * 0x517CC1B727220A95ULL);
-                val = gl_softcap_logit(val, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, tok);
-            }
-        }
-        const float max_v = gl_warp_max(val);
-        const float ex = (lane < 16u) ? __expf(val - max_v) : 0.0f;
-        const float sum_e = gl_warp_sum(ex);
-        const float lse = max_v + __logf(fmaxf(sum_e, 1.0e-30f));
-        const uint32_t mask = __ballot_sync(0xffffffffu, (lane < 16u) && (val == max_v));
-        const uint32_t best_c = (mask != 0u) ? (uint32_t)(__ffs(mask) - 1) : 0u;
-        const float best_lp = max_v - lse;
-        spine_lp += best_lp;
-        if (lane == 0u) {
-            const uint32_t nid = e + 1u;
-            const uint32_t anc = s_anc[e] | (1u << nid);
-            const uint32_t tk = cand_ids[(size_t)e * 16u + best_c];
-            tree_tok[nid] = tk;
-            tree_parent[nid] = e;
-            tree_depth[nid] = nid;
-            tree_anc_mask[nid] = anc;
-            s_tok[nid] = tk;
-            s_par[nid] = e;
-            s_depth[nid] = nid;
-            s_cand[nid] = best_c;
-            s_anc[nid] = anc;
-            s_logp[nid] = spine_lp;
-            s_used[nid] = 0u;
-            s_used[e] |= (1u << best_c);
-        }
-        cur_p = best_c;
-        __syncwarp();
-    }
+    auto expand_best_first = [&](uint32_t target_n) {
+        const uint32_t n_start = s_n_nodes;
+        for (uint32_t n = n_start; n < target_n; ++n) {
+            float my_score = -1.0e30f;
+            uint32_t my_best_c = 0u;
+            if (lane < n && s_used[lane] != 0xFFFFFFFFu) {
+                const uint32_t d = s_depth[lane];
+                if (d < num_slots) {
+                    const uint32_t p_idx = (d == 0u) ? 0u : s_cand[lane];
+                    const uint32_t used = s_used[lane];
+                    const float* row_s = scores_in + ((size_t)d * 16u + p_idx) * 16u;
+                    const uint32_t* row_id = cand_ids + (size_t)d * 16u;
+                    const uint64_t sd = base_sd ^ ((uint64_t)d * 0x517CC1B727220A95ULL);
 
-    // 2. Optional ReAnchor (arXiv:2610.26531): walk shifted bilinear chain & graft at earliest spine match!
-    const uint32_t ra_len = (ra_meta_ptr != nullptr) ? gl_ld_u32_coh(ra_meta_ptr) : 0u;
-    if (ra_len > 0u) {
-        const uint32_t ra_anchor = gl_ld_u32_coh(ra_meta_ptr + 1u);
-        uint32_t t_star = 32u;
-        if (lane < 16u && s_tok[lane] == ra_anchor) t_star = lane;
-        // Find earliest spine match t* in 0..15
-        uint32_t m_ra = __ballot_sync(0xffffffffu, t_star < 16u);
-        if (m_ra != 0u) {
-            const uint32_t match_t = (uint32_t)(__ffs(m_ra) - 1);
-            const float* ra_scores = scores_in + (size_t)16u * 16u * 16u;
-            const uint32_t* ra_cids = cand_ids + (size_t)16u * 16u;
-            uint32_t rp = 0u;
-            for (uint32_t e = 0u; e < num_slots; ++e) {
-                float val = -1.0e30f;
-                if (lane < 16u) {
-                    val = ra_scores[((size_t)e * 16u + rp) * 16u + lane];
-                    if (inv_temp > 0.0f) {
-                        const uint32_t tok = ra_cids[(size_t)e * 16u + lane];
-                        const uint64_t sd = base_sd ^ ((uint64_t)(match_t + e) * 0x517CC1B727220A95ULL);
-                        val = gl_softcap_logit(val, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, tok);
+                    float vals[16];
+                    float mv = -1.0e30f;
+                    float best_unused = -1.0e30f;
+                    uint32_t bc = 0u;
+#pragma unroll
+                    for (uint32_t c = 0u; c < 16u; ++c) {
+                        float v = row_s[c];
+                        if (inv_temp > 0.0f) {
+                            v = gl_softcap_logit(v, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, row_id[c]);
+                        }
+                        vals[c] = v;
+                        if (v > mv) mv = v;
+                        if (((used >> c) & 1u) == 0u && v > best_unused) {
+                            best_unused = v;
+                            bc = c;
+                        }
+                    }
+                    if (best_unused > -1.0e29f) {
+                        float se = 0.0f;
+#pragma unroll
+                        for (uint32_t c = 0u; c < 16u; ++c) {
+                            se += __expf(vals[c] - mv);
+                        }
+                        const float lse = mv + __logf(fmaxf(se, 1.0e-30f));
+                        my_score = s_logp[lane] + (best_unused - lse);
+                        my_best_c = bc;
                     }
                 }
-                const float max_v = gl_warp_max(val);
-                const uint32_t mask = __ballot_sync(0xffffffffu, (lane < 16u) && (val == max_v));
-                const uint32_t bc = (mask != 0u) ? (uint32_t)(__ffs(mask) - 1) : 0u;
-                if (lane == 0u) s_ra_chain[e] = ra_cids[(size_t)e * 16u + bc];
-                rp = bc;
-                __syncwarp();
+            }
+            float bv = my_score;
+            uint32_t bp = lane;
+            uint32_t bc = my_best_c;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const uint32_t op = __shfl_xor_sync(0xffffffffu, bp, o);
+                const uint32_t oc = __shfl_xor_sync(0xffffffffu, bc, o);
+                if (ov > bv || (ov == bv && op < bp)) {
+                    bv = ov; bp = op; bc = oc;
+                }
             }
             if (lane == 0u) {
-                uint32_t cur = match_t;
+                const uint32_t pd = s_depth[bp];
+                const uint32_t nd = pd + 1u;
+                const uint32_t anc = s_anc[bp] | (1u << n);
+                const uint32_t tk = cand_ids[(size_t)pd * 16u + bc];
+                tree_tok[n] = tk;
+                tree_parent[n] = bp;
+                tree_depth[n] = nd;
+                tree_anc_mask[n] = anc;
+                s_tok[n] = tk;
+                s_par[n] = bp;
+                s_depth[n] = nd;
+                s_cand[n] = bc;
+                s_anc[n] = anc;
+                s_logp[n] = bv;
+                s_used[n] = 0u;
+                s_used[bp] |= (1u << bc);
+                s_n_nodes = n + 1u;
+            }
+            __syncwarp();
+        }
+    };
+
+    if (adaptive_b16) {
+        // GA102 B=16 Bayes-Optimal Adaptive Tree:
+        // 1. Expand first 8 nodes purely best-first by cumulative log P(path) from DFlash-2
+        const uint32_t core_n = (tree_cap < 8u) ? tree_cap : 8u;
+        expand_best_first(core_n);
+
+        // 2. Optional Host Suffix / Numeric / Grammar graft when host proposes >= 4 tokens
+        if (lane == 0u && suffix_meta_ptr != nullptr) {
+            uint32_t slen = gl_ld_u32_coh(suffix_meta_ptr);
+            if (slen > 15u) slen = 15u;
+            if (slen >= 4u) {
+                uint32_t cur = 0u;
                 uint32_t n = s_n_nodes;
-                const uint32_t ra_cap = 26u; // reserve >=6 slots for Suffix + DForkTree off-spine forks
-                for (uint32_t e = 0u; e < num_slots && n < ra_cap; ++e) {
-                    const uint32_t tk = s_ra_chain[e];
+                const uint32_t suf_cap = (tree_cap > 2u) ? (tree_cap - 2u) : tree_cap;
+                for (uint32_t k = 0u; k < slen && n < suf_cap; ++k) {
+                    const uint32_t tk = gl_ld_u32_coh(suffix_meta_ptr + 1u + k);
                     if (tk >= 202048u) break;
-                    // Reuse existing matching child (free!) if present
+                    uint32_t existing = 0u;
+                    for (uint32_t u = cur + 1u; u < n; ++u) {
+                        if (s_par[u] == cur && s_tok[u] == tk) { existing = u; break; }
+                    }
+                    if (existing != 0u) {
+                        cur = existing;
+                    } else {
+                        const uint32_t nd = s_depth[cur] + 1u;
+                        if (nd >= tree_cap) break;
+                        const uint32_t anc = s_anc[cur] | (1u << n);
+                        tree_tok[n] = tk;
+                        tree_parent[n] = cur;
+                        tree_depth[n] = nd;
+                        tree_anc_mask[n] = anc;
+                        s_tok[n] = tk;
+                        s_par[n] = cur;
+                        s_depth[n] = nd;
+                        s_cand[n] = 0u;
+                        s_anc[n] = anc;
+                        s_logp[n] = -1.0e20f;
+                        s_used[n] = 0xFFFFFFFFu;
+                        cur = n;
+                        n += 1u;
+                    }
+                }
+                s_n_nodes = n;
+            }
+        }
+        __syncwarp();
+
+        // 3. Fill remaining slots up to tree_cap (16) purely best-first from DFlash-2 lattice!
+        expand_best_first(tree_cap);
+    } else {
+        // B=32 mode: 16-node spine + optional ReAnchor + Host Suffix + DForkTree up to tree_cap
+        uint32_t cur_p = 0u;
+        float spine_lp = 0.0f;
+        for (uint32_t e = 0u; e < num_slots; ++e) {
+            float val = -1.0e30f;
+            if (lane < 16u) {
+                val = scores_in[((size_t)e * 16u + cur_p) * 16u + lane];
+                if (inv_temp > 0.0f) {
+                    const uint32_t tok = cand_ids[(size_t)e * 16u + lane];
+                    const uint64_t sd = base_sd ^ ((uint64_t)e * 0x517CC1B727220A95ULL);
+                    val = gl_softcap_logit(val, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, tok);
+                }
+            }
+            const float max_v = gl_warp_max(val);
+            const float ex = (lane < 16u) ? __expf(val - max_v) : 0.0f;
+            const float sum_e = gl_warp_sum(ex);
+            const float lse = max_v + __logf(fmaxf(sum_e, 1.0e-30f));
+            const uint32_t mask = __ballot_sync(0xffffffffu, (lane < 16u) && (val == max_v));
+            const uint32_t best_c = (mask != 0u) ? (uint32_t)(__ffs(mask) - 1) : 0u;
+            const float best_lp = max_v - lse;
+            spine_lp += best_lp;
+            if (lane == 0u) {
+                const uint32_t nid = e + 1u;
+                const uint32_t anc = s_anc[e] | (1u << nid);
+                const uint32_t tk = cand_ids[(size_t)e * 16u + best_c];
+                tree_tok[nid] = tk;
+                tree_parent[nid] = e;
+                tree_depth[nid] = nid;
+                tree_anc_mask[nid] = anc;
+                s_tok[nid] = tk;
+                s_par[nid] = e;
+                s_depth[nid] = nid;
+                s_cand[nid] = best_c;
+                s_anc[nid] = anc;
+                s_logp[nid] = spine_lp;
+                s_used[nid] = 0u;
+                s_used[e] |= (1u << best_c);
+                s_n_nodes = nid + 1u;
+            }
+            cur_p = best_c;
+            __syncwarp();
+        }
+
+        const uint32_t ra_len = (ra_meta_ptr != nullptr) ? gl_ld_u32_coh(ra_meta_ptr) : 0u;
+        if (ra_len > 0u) {
+            const uint32_t ra_anchor = gl_ld_u32_coh(ra_meta_ptr + 1u);
+            uint32_t t_star = 32u;
+            if (lane < 16u && s_tok[lane] == ra_anchor) t_star = lane;
+            uint32_t m_ra = __ballot_sync(0xffffffffu, t_star < 16u);
+            if (m_ra != 0u) {
+                const uint32_t match_t = (uint32_t)(__ffs(m_ra) - 1);
+                const float* ra_scores = scores_in + (size_t)16u * 16u * 16u;
+                const uint32_t* ra_cids = cand_ids + (size_t)16u * 16u;
+                uint32_t rp = 0u;
+                for (uint32_t e = 0u; e < num_slots; ++e) {
+                    float val = -1.0e30f;
+                    if (lane < 16u) {
+                        val = ra_scores[((size_t)e * 16u + rp) * 16u + lane];
+                        if (inv_temp > 0.0f) {
+                            const uint32_t tok = ra_cids[(size_t)e * 16u + lane];
+                            const uint64_t sd = base_sd ^ ((uint64_t)(match_t + e) * 0x517CC1B727220A95ULL);
+                            val = gl_softcap_logit(val, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, tok);
+                        }
+                    }
+                    const float max_v = gl_warp_max(val);
+                    const uint32_t mask = __ballot_sync(0xffffffffu, (lane < 16u) && (val == max_v));
+                    const uint32_t bc = (mask != 0u) ? (uint32_t)(__ffs(mask) - 1) : 0u;
+                    if (lane == 0u) s_ra_chain[e] = ra_cids[(size_t)e * 16u + bc];
+                    rp = bc;
+                    __syncwarp();
+                }
+                if (lane == 0u) {
+                    uint32_t cur = match_t;
+                    uint32_t n = s_n_nodes;
+                    const uint32_t ra_cap = 26u;
+                    for (uint32_t e = 0u; e < num_slots && n < ra_cap; ++e) {
+                        const uint32_t tk = s_ra_chain[e];
+                        if (tk >= 202048u) break;
+                        uint32_t existing = 0u;
+                        for (uint32_t u = cur + 1u; u < n; ++u) {
+                            if (s_par[u] == cur && s_tok[u] == tk) { existing = u; break; }
+                        }
+                        if (existing != 0u) {
+                            cur = existing;
+                        } else {
+                            const uint32_t nd = s_depth[cur] + 1u;
+                            if (nd > 31u) break;
+                            const uint32_t anc = s_anc[cur] | (1u << n);
+                            tree_tok[n] = tk;
+                            tree_parent[n] = cur;
+                            tree_depth[n] = nd;
+                            tree_anc_mask[n] = anc;
+                            s_tok[n] = tk;
+                            s_par[n] = cur;
+                            s_depth[n] = nd;
+                            s_cand[n] = 0u;
+                            s_anc[n] = anc;
+                            s_logp[n] = -1.0e20f;
+                            s_used[n] = 0xFFFFFFFFu;
+                            cur = n;
+                            n += 1u;
+                        }
+                    }
+                    s_n_nodes = n;
+                }
+                __syncwarp();
+            }
+        }
+
+        if (lane == 0u && suffix_meta_ptr != nullptr) {
+            uint32_t slen = gl_ld_u32_coh(suffix_meta_ptr);
+            if (slen > 24u) slen = 24u;
+            if (slen > 0u) {
+                uint32_t cur = 0u;
+                uint32_t n = s_n_nodes;
+                const uint32_t suf_cap = 30u;
+                for (uint32_t k = 0u; k < slen && n < suf_cap; ++k) {
+                    const uint32_t tk = gl_ld_u32_coh(suffix_meta_ptr + 1u + k);
+                    if (tk >= 202048u) break;
                     uint32_t existing = 0u;
                     for (uint32_t u = cur + 1u; u < n; ++u) {
                         if (s_par[u] == cur && s_tok[u] == tk) { existing = u; break; }
@@ -8107,137 +8279,24 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
                         s_cand[n] = 0u;
                         s_anc[n] = anc;
                         s_logp[n] = -1.0e20f;
-                        s_used[n] = 0xFFFFFFFFu; // non-lattice node (do not expand with baseline DForkTree)
+                        s_used[n] = 0xFFFFFFFFu;
                         cur = n;
                         n += 1u;
                     }
                 }
                 s_n_nodes = n;
             }
-            __syncwarp();
-        }
-    }
-
-    // 3. Optional Host Suffix-Match / Numeric / Grammar graft (SuffixDecoding arXiv:2411.04975)
-    if (lane == 0u && suffix_meta_ptr != nullptr) {
-        uint32_t slen = gl_ld_u32_coh(suffix_meta_ptr);
-        if (slen > 24u) slen = 24u;
-        if (slen > 0u) {
-            uint32_t cur = 0u;
-            uint32_t n = s_n_nodes;
-            const uint32_t suf_cap = 30u; // reserve >=2 slots for DForkTree forks
-            for (uint32_t k = 0u; k < slen && n < suf_cap; ++k) {
-                const uint32_t tk = gl_ld_u32_coh(suffix_meta_ptr + 1u + k);
-                if (tk >= 202048u) break;
-                uint32_t existing = 0u;
-                for (uint32_t u = cur + 1u; u < n; ++u) {
-                    if (s_par[u] == cur && s_tok[u] == tk) { existing = u; break; }
-                }
-                if (existing != 0u) {
-                    cur = existing;
-                } else {
-                    const uint32_t nd = s_depth[cur] + 1u;
-                    if (nd > 31u) break;
-                    const uint32_t anc = s_anc[cur] | (1u << n);
-                    tree_tok[n] = tk;
-                    tree_parent[n] = cur;
-                    tree_depth[n] = nd;
-                    tree_anc_mask[n] = anc;
-                    s_tok[n] = tk;
-                    s_par[n] = cur;
-                    s_depth[n] = nd;
-                    s_cand[n] = 0u;
-                    s_anc[n] = anc;
-                    s_logp[n] = -1.0e20f;
-                    s_used[n] = 0xFFFFFFFFu;
-                    cur = n;
-                    n += 1u;
-                }
-            }
-            s_n_nodes = n;
-        }
-    }
-    __syncwarp();
-
-    // 4. Best-first expansion of remaining slots up to 32 via DForkTree bilinear lattice!
-    const uint32_t n_start = s_n_nodes;
-    for (uint32_t n = n_start; n < 32u; ++n) {
-        float my_score = -1.0e30f;
-        uint32_t my_best_c = 0u;
-        if (lane < n && s_used[lane] != 0xFFFFFFFFu) {
-            const uint32_t d = s_depth[lane];
-            if (d < num_slots) {
-                const uint32_t p_idx = (d == 0u) ? 0u : s_cand[lane];
-                const uint32_t used = s_used[lane];
-                const float* row_s = scores_in + ((size_t)d * 16u + p_idx) * 16u;
-                const uint32_t* row_id = cand_ids + (size_t)d * 16u;
-                const uint64_t sd = base_sd ^ ((uint64_t)d * 0x517CC1B727220A95ULL);
-
-                float vals[16];
-                float mv = -1.0e30f;
-                float best_unused = -1.0e30f;
-                uint32_t bc = 0u;
-#pragma unroll
-                for (uint32_t c = 0u; c < 16u; ++c) {
-                    float v = row_s[c];
-                    if (inv_temp > 0.0f) {
-                        v = gl_softcap_logit(v, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, row_id[c]);
-                    }
-                    vals[c] = v;
-                    if (v > mv) mv = v;
-                    if (((used >> c) & 1u) == 0u && v > best_unused) {
-                        best_unused = v;
-                        bc = c;
-                    }
-                }
-                if (best_unused > -1.0e29f) {
-                    float se = 0.0f;
-#pragma unroll
-                    for (uint32_t c = 0u; c < 16u; ++c) {
-                        se += __expf(vals[c] - mv);
-                    }
-                    const float lse = mv + __logf(fmaxf(se, 1.0e-30f));
-                    my_score = s_logp[lane] + (best_unused - lse);
-                    my_best_c = bc;
-                }
-            }
-        }
-        float bv = my_score;
-        uint32_t bp = lane;
-        uint32_t bc = my_best_c;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const uint32_t op = __shfl_xor_sync(0xffffffffu, bp, o);
-            const uint32_t oc = __shfl_xor_sync(0xffffffffu, bc, o);
-            if (ov > bv || (ov == bv && op < bp)) {
-                bv = ov; bp = op; bc = oc;
-            }
-        }
-        if (lane == 0u) {
-            const uint32_t pd = s_depth[bp];
-            const uint32_t nd = pd + 1u;
-            const uint32_t anc = s_anc[bp] | (1u << n);
-            const uint32_t tk = cand_ids[(size_t)pd * 16u + bc];
-            tree_tok[n] = tk;
-            tree_parent[n] = bp;
-            tree_depth[n] = nd;
-            tree_anc_mask[n] = anc;
-            s_tok[n] = tk;
-            s_par[n] = bp;
-            s_depth[n] = nd;
-            s_cand[n] = bc;
-            s_anc[n] = anc;
-            s_logp[n] = bv;
-            s_used[n] = 0u;
-            s_used[bp] |= (1u << bc);
         }
         __syncwarp();
+
+        expand_best_first(tree_cap);
     }
 
     // Write per-node ZE RNG seed and inv_temp for Basalt Q2 LM-head (mode=1)
-    tree_seed[lane] = base_sd ^ ((uint64_t)s_depth[lane] * 0x517CC1B727220A95ULL);
-    tree_inv_temp[lane] = inv_temp;
+    if (lane < tree_cap) {
+        tree_seed[lane] = base_sd ^ ((uint64_t)s_depth[lane] * 0x517CC1B727220A95ULL);
+        tree_inv_temp[lane] = inv_temp;
+    }
 }
 
 // ===========================================================================

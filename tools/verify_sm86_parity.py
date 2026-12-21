@@ -902,6 +902,87 @@ def main() -> int:
     assert int(acc_h[0]) == len(deep_path) and int(acc_h[0]) >= 21 and int(anc_h[0]) == 55555
     assert int(ra_meta_h[0]) == 0  # acc >= 16 -> no rejected suffix
     print(f"[parity] {'ReAnchor+Suffix Graft >16':26s} max_depth={max_depth} acc={int(acc_h[0])}/32 suffix_graft=OK")
+
+    # 3) GA102-Native B=16 Bayes-Optimal Adaptive Tree (tree_cap=16):
+    #    (a) High-confidence logits -> automatically forms full 16-node linear spine (max_depth == 15)!
+    sc_hi = np.full((15, 16, 16), -10.0, dtype=np.float32)
+    sc_hi[:, :, 0] = 20.0
+    d_schi = cu.alloc(sc_hi.nbytes); cu.htod(d_schi, sc_hi)
+    cu.launch(
+        cu.func("k_gl_df_tree_build"), (1, 1, 1), (32, 1, 1),
+        [d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, d_schi, ddf_ci, ddf_anc,
+         ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+         ctypes.c_float(1.0), ctypes.c_float(0.0),
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(16)],
+    )
+    cu.sync()
+    cu.dtoh(ttok_h, d_ttok); cu.dtoh(tpar_h, d_tpar); cu.dtoh(tdep_h, d_tdep); cu.dtoh(tanc_h, d_tanc)
+    for i in range(1, 16):
+        p = int(tpar_h[i])
+        assert p < i and int(tdep_h[i]) == int(tdep_h[p]) + 1
+        assert int(tanc_h[i]) == (int(tanc_h[p]) | (1 << i))
+    assert int(np.max(tdep_h[:16])) == 15, f"B=16 high-conf should form full spine: max_d={int(np.max(tdep_h[:16]))}"
+    #    (b) Ambiguous logits + Host Suffix (>=4) -> allocates off-spine forks + grafts host suffix in 16 nodes!
+    sc_amb = np.full((15, 16, 16), -5.0, dtype=np.float32)
+    sc_amb[0, 0, 0] = 2.0; sc_amb[0, 0, 1] = 1.9; sc_amb[0, 0, 2] = 1.8
+    sc_amb[1:, :, 0] = 1.0; sc_amb[1:, :, 1] = 0.9
+    d_scamb = cu.alloc(sc_amb.nbytes); cu.htod(d_scamb, sc_amb)
+    suf16 = [int(cand_ids_h[0, 0]), 61001, 61002, 61003, 61004]
+    suf16_meta = np.array([len(suf16)] + suf16 + [0] * (24 - len(suf16)), dtype=np.uint32)
+    d_suf16 = cu.alloc(suf16_meta.nbytes); cu.htod(d_suf16, suf16_meta)
+    cu.launch(
+        cu.func("k_gl_df_tree_build"), (1, 1, 1), (32, 1, 1),
+        [d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, d_scamb, ddf_ci, ddf_anc,
+         ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), d_suf16,
+         ctypes.c_float(1.0), ctypes.c_float(0.0),
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(16)],
+    )
+    cu.sync()
+    cu.dtoh(ttok_h, d_ttok); cu.dtoh(tpar_h, d_tpar); cu.dtoh(tdep_h, d_tdep); cu.dtoh(tanc_h, d_tanc)
+    for i in range(1, 16):
+        p = int(tpar_h[i])
+        assert p < i and int(tdep_h[i]) == int(tdep_h[p]) + 1
+        assert int(tanc_h[i]) == (int(tanc_h[p]) | (1 << i))
+    d1_children = sum(1 for i in range(1, 16) if int(tpar_h[i]) == 0)
+    assert d1_children >= 2, f"B=16 ambiguous tree failed to fork at root: d1_children={d1_children}"
+    assert 61004 in ttok_h[:16].tolist(), "B=16 host suffix graft missing!"
+    print(f"[parity] {'GA102 B=16 Adaptive Tree':26s} hi_conf_depth=15 amb_root_forks={d1_children} suf_graft=OK")
+    for p in (d_schi, d_scamb, d_suf16):
+        cu.free(p)
+
+    # 4) Verify blockIdx.z-tiled k_gl_nvfp4_gemm_n64 on large-outlier DF_TAPS (B=40, |x| ~ 200+, FP32-acc!)
+    FC_B, FC_N, FC_K = 40, 256, 2048
+    fc_x = (rng.standard_normal((FC_B, FC_K)) * 200.0).astype(np.float32)  # layer-49 un-normed outlier scale!
+    fc_wd = rng.integers(0, 256, size=(FC_N, FC_K // 2), dtype=np.uint8)
+    fc_ws = rng.integers(0x30, 0x58, size=(FC_N, FC_K // 16), dtype=np.uint8)
+    fc_s2 = 0.05
+    d_fcx = cu.alloc(fc_x.nbytes); cu.htod(d_fcx, fc_x)
+    d_fcxd = cu.alloc(FC_B * (FC_K // 2)); d_fcxs = cu.alloc(FC_B * (FC_K // 16)); d_fcxs2 = cu.alloc(FC_B * 4)
+    d_fcwd = cu.alloc(fc_wd.nbytes); cu.htod(d_fcwd, fc_wd)
+    d_fcws = cu.alloc(fc_ws.nbytes); cu.htod(d_fcws, fc_ws)
+    d_fcb = cu.alloc(4); cu.htod(d_fcb, np.array([FC_B], dtype=np.uint32))
+    d_fco = cu.alloc(FC_B * FC_N * 4)
+    cu.launch(
+        cu.func("k_gl_quant_nvfp4"), (FC_B, 1, 1), (256, 1, 1),
+        [d_fcxd, d_fcxs, d_fcxs2, d_fcx, d_fcb, ctypes.c_uint32(FC_K), ctypes.c_uint32(FC_K)],
+    )
+    cu.launch(
+        cu.func("k_gl_nvfp4_gemm_n64"), (FC_N // 64, 1, (FC_B + 15) // 16), (256, 1, 1),
+        [d_fco, d_fcxd, d_fcxs, d_fcxs2, d_fcwd, d_fcws, d_fcb,
+         ctypes.c_uint32(FC_N), ctypes.c_uint32(FC_K), ctypes.c_float(fc_s2), ctypes.c_uint32(FC_N)],
+    )
+    cu.sync()
+    got_fco = np.empty((FC_B, FC_N), dtype=np.float32); cu.dtoh(got_fco, d_fco)
+    fc_xd_h = np.empty((FC_B, FC_K // 2), dtype=np.uint8); cu.dtoh(fc_xd_h, d_fcxd)
+    fc_xs_h = np.empty((FC_B, FC_K // 16), dtype=np.uint8); cu.dtoh(fc_xs_h, d_fcxs)
+    fc_xs2_h = np.empty((FC_B,), dtype=np.float32); cu.dtoh(fc_xs2_h, d_fcxs2)
+    ref_fco = dequant_nvfp4(fc_xd_h, fc_xs_h, fc_xs2_h) @ dequant_nvfp4(fc_wd, fc_ws, fc_s2).T
+    assert np.all(np.isfinite(got_fco)), "DF_TAPS outlier fc produced non-finite!"
+    rel_fco = float(np.linalg.norm(got_fco - ref_fco) / np.linalg.norm(ref_fco))
+    print(f"[parity] {'k_gl_nvfp4_gemm_n64 B=40':26s} rel_l2={rel_fco:.2e} (layer-49 outlier |x|~200 FP32-acc OK)")
+    assert rel_fco < 1e-4, f"gemm_n64 B=40 mismatch: {rel_fco}"
+    for p in (d_fcx, d_fcxd, d_fcxs, d_fcxs2, d_fcwd, d_fcws, d_fcb, d_fco):
+        cu.free(p)
     for p in (d_sc32, d_ci32, d_ra_in, d_suf_in, d_ra_meta, d_ra_taps):
         cu.free(p)
     for p in (d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, d_tgt, d_emit, d_apath, d_tpos, d_tacc,

@@ -961,11 +961,7 @@ impl Scheduler {
                 let is_gl = self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
                     && self.spec_draft_len > 0;
                 let mut host_buf = [0u32; 24];
-                let max_host_k = if is_gl {
-                    rem.min(seq_headroom).saturating_sub(1).min(24)
-                } else {
-                    max_emit_16.saturating_sub(1).min(15)
-                };
+                let max_host_k = max_emit_16.saturating_sub(1).min(15);
                 let (mut host_k, host_src) = if self.host_draft_enabled && max_host_k >= 2 {
                     aj.drafter.propose_after(&[last_tok], max_host_k, &mut host_buf)
                 } else {
@@ -1013,10 +1009,10 @@ impl Scheduler {
                     self.client.verify_draft_tokens(
                         &self.model, aj.prev2, aj.prev1, last_tok, &host_15, host_k.min(15) + 1, eos_id,
                     )
-                } else if is_gl && rem >= 2 && seq_headroom >= 32 {
-                    // Single-RPC, single-GPU-submit fused DFlash-2 + ReAnchor + Host Suffix Tree (B=32).
+                } else if is_gl && rem >= 2 && seq_headroom >= 16 {
+                    // Single-RPC, single-GPU-submit fused GA102 B=16 Bayes-Optimal Adaptive Tree + Host Suffix.
                     self.client
-                        .step_gl_df16(last_tok, &host_buf[..host_k.min(24)])
+                        .step_gl_df16(last_tok, &host_buf[..host_k.min(15)])
                         .map(|(toks, dt_ns)| {
                             let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                             let mut cur = last_tok;

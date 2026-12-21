@@ -57,16 +57,17 @@ The initrd POSIX `ustar` archive contains:
 - `booter_load.bin` and `booter_unload.bin` (GA102 SEC2 HS booters for load and clean WPR2 teardown on shutdown)
 - `ucodes.bin` (optional R620 external bindata)
 
-## Live RTX 3090 (`GA102`) Results (`v0.5.7`)
+## Live RTX 3090 (`GA102`) Results (`v0.5.7`–`v0.8.0`)
 
 Verified end-to-end on an ASUS RTX 3090 (24 GiB, Proxmox VE VM `9101`, GSP `620.85.02`, Switchyard `[::1]:4400`):
 
 | Metric | Measured value |
-| --- | --- |
-| Cold boot and cold model load | `6.79–7.36 s` to `ShmLayout READY`, `16.34 GiB` in `17.67 s` (`0.93 GiB/s`, Gen3 x8) |
-| Resident VRAM and restart | `22,852 / 24,576 MiB` (`1,116 MiB` free, `4,153` QMDs), `0.02–0.05 s` reattach |
-| Decode (`local-glimmer-30b` / `nothink`) | `222.8 tok/s` GPU (`df2_acc=7.18/16`) / `267.0` wall (`235.6` GPU, `df2_acc=8.00/16`) |
-| Prefill (`B=156`, `BM=64` NVFP4 tile) | `402 tok/s` (`387.9 ms` GPU, `+27%` over `v0.5.4`) |
+| --- | ---: |
+| Cold boot and cold model load | `6.83 s` to `ShmLayout READY`, `16.34 GiB` in `17.59 s` (`0.93 GiB/s`, Gen3 x8) |
+| Resident VRAM and multi-slot (`v0.8.0`) | `23,362 / 24,576 MiB` (`1,214 MiB` free), **`4` active batch slots + `3` prefix slots** + Host DDR5 spill |
+| Prefill (`v0.8.0`, 4K / 16K / 42K prompt) | **`1,245` / `1,227` / `1,145 tok/s`** (~93% of 350 W GA102 physical peak; `+16%` vs llama.cpp `1,074 tok/s`) |
+| Prefix cache hit (repeat 159-tok prompt) | `158 / 161` cached tokens, `21.7 ms` prefill, **`25.7 ms` TTFT** |
+| Decode (`v0.5.7` `B=16` baseline) | `222.8 tok/s` GPU (`df2_acc=7.18/16`, `31.2 steps/s`) / `267.0` wall (`235.6` GPU, `df2_acc=8.00/16`) |
 | R620 clocks and controls | `m+1600 / g+180` (`10,551 MHz`, `350 W` TGP, `100%` SHA-256 parity), P0, `0x2080_E0AF`, RUSD |
 
 ## Live Clock Control (`host-proxy`)
@@ -74,11 +75,11 @@ Verified end-to-end on an ASUS RTX 3090 (24 GiB, Proxmox VE VM `9101`, GSP `620.
 `host-proxy` exposes live zero-reboot clock tuning on `GET /v1/admin/clocks` and `POST /v1/admin/clocks`.
 Startup environment variables (`CHAOS_GPCCLK_OFFSET_MHZ`, `CHAOS_MCLK_OFFSET_MHZ`, `CHAOS_GPCCLK_MAX_MHZ`) also apply offsets automatically on boot and reattach.
 
-## Kernel and Driver Verification (`v0.8.0`)
+## Kernel and Driver Verification (`v0.9.0`)
 
-- **54 / 54 `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v6, `1,392,640 B`, zero stack, zero spills, zero `CALL.ABS`, zero `cmem[2]`, static smem `<= 49,152 B`).
-- **NVFP4 GEMM parity (vs FP64 CPU):** W4A16 prefill (`BM=128, BN=128, BK=32`, 3-stage `cp.async`, `gridDim.z` `Split-K=3` on `B<=128` / `Split-K=2` on `B<=256` for `w_o` and `w_down` -> `2.0x` faster `B=128` prefill) `rel_l2 = 5.99e-04` to `6.47e-04`, W4A16 `B=16`/`B=32` tree (`2`-stage `49,152 B` smem, coalesced 128-byte epilogue, `Split-K=3` on `w_o`/`w_down`) `rel_l2 = 6.33e-04` to `6.47e-04`, W4A4 `rel_l2 = 3.92e-08` to `4.24e-08`.
-- **Attention, unified tree drafter, and LM head parity:** `Q_TILE=8` shared-KV FlashAttention-2 (`rel_l2 = 3.40e-03`), `Q_TILE=8` FlashDecoding Split-K (`3.40e-03` SWA, `4.24e-03` `B=32` tree mask, `4.15e-08` Global MpFA QK4V8 WHT-16 cross-kernel parity), unified `B=32` Bilinear Lattice Draft Tree (`DForkTree + PRESTO` + **ReAnchor** `arXiv:2610.26531` dual-block `B_df=32` + **Host Suffix/Numeric/Grammar Tree Grafting** `arXiv:2411.04975` -> verified up to `32` tokens/step, `acc=21/32` depth `20` in one submit) + `TreeKvCompact` (`62x32` grid) exact match, Basalt Q2 `B=31`/`B=32` LM head ranked `#1`.
+- **54 / 54 `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v7, `1,466,624 B`, zero stack, zero spills, zero `CALL.ABS`, zero `cmem[2]`, static smem `<= 49,152 B`).
+- **NVFP4 GEMM parity (vs FP64 CPU):** W4A16 prefill (`BM=128, BN=128, BK=32`, 3-stage `cp.async`, `gridDim.z` `Split-K=3` on `B<=128` / `Split-K=2` on `B<=256` for `w_o` and `w_down`) `rel_l2 = 5.99e-04` to `6.47e-04`, W4A16 `B=16` (`2`-stage `49,152 B` smem, coalesced 128-byte epilogue, `Split-K=3` on `w_o`/`w_down`) `rel_l2 = 6.33e-04` to `6.47e-04`, `blockIdx.z`-tiled `Nvfp4GemmN64` FP32-acc on un-normed layer-49 `DF_TAPS` (`|x|~200+`) `rel_l2 < 1e-4`.
+- **Attention, GA102 `B=16` adaptive tree drafter, and LM head parity:** `Q_TILE=8` shared-KV FlashAttention-2 (`rel_l2 = 3.40e-03`), `Q_TILE=8` FlashDecoding Split-K (`8`-split SWA `3.40e-03`, `32`-split Global MpFA QK4V8 WHT-16 `4.15e-08` cross-kernel parity), **GA102-native `B=16` Bayes-Optimal Adaptive Tree** (best-first by cumulative `log P(path)` + Host Suffix/Numeric/Grammar Grafting + Zero Entropy Spec + `TreeKvCompact`) exact match, Basalt Q2 `B=16` LM head ranked `#1`.
 - **`chaos-drv-ga102` (`chaOS`):** `28/28` unit tests pass. Covers VBIOS PROM, `FWSEC-FRTS`, SEC2 `booter_load` and `booter_unload`, R620 and R580 GSP-RM, 5-level 49-bit MMU V2, CE `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 `0xC797`, R620 clock offsets, `CONTINUATION_RECORD` (`0x47`), Speed-Select, and RUSD telemetry.
 - **Unikernel and `host-proxy`:** `35/35` host tests (`inference` + `host-proxy`) and all Python tool self-tests pass. QEMU PVH direct-boot completes cold boot, `InfoResponse`, 5x `ping`, `status`, and clean `shutdown` in `<100 ms`.
 
@@ -89,8 +90,8 @@ Startup environment variables (`CHAOS_GPCCLK_OFFSET_MHZ`, `CHAOS_MCLK_OFFSET_MHZ
 3. **Stage 2 (done):** `chaos-drv-ga102` `FWSEC-FRTS`, SEC2 booters, GSP-RM R620 and R580, MMU V2, CE `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 golden context, and `AmpereRuntime`.
 4. **Stage 3 (done):** 52-layer `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 engine, `host-proxy` OpenAI HTTP/SSE server, CI release builds, and QEMU PVH smoke test.
 5. **Stage 4 (done, `v0.5.7`–`v0.5.8`):** Live RTX 3090 (`24 GiB`) cold boot, Switchyard inference, 3-stage W4A16 `HMMA` prefill (`3x` faster at `B=512`), R620 live clock control, and `host-proxy` auto-reattach.
-6. **Stage 5 (done, `v0.6.0`–`v0.7.0`):** Full Blackwell `v2`–`v5` feature parity on `sm_86`: MpFA QK4V8 WHT-16 Global KV (`4` active slots on 24 GiB), `Q_TILE=8` Shared-KV FA2 + FlashDecoding Split-K, Zero Entropy Spec (`ZE`), Host DDR5 prefix cache spill, and `B=32` Bilinear Lattice Draft Tree (`DForkTree + PRESTO`).
-7. **Stage 6 (done, `v0.8.0`):** `gridDim.z` Split-K prefill (`B<=128` `sk=3`, `B<=256` `sk=2` -> `2.0x` faster `w_o`/`w_down`), coalesced 128-byte W4A16 GEMM epilogue (`-19.5%` on `w_o B=32`), training-free **ReAnchor** (`arXiv:2610.26531`) dual-block `B_df=32` drafting, and **Host Suffix/Numeric/Grammar Tree Grafting** (`arXiv:2411.04975`) raising acceptance beyond `16` up to `32` tokens/step.
+6. **Stage 5 (done, `v0.6.0`–`v0.8.0`):** MpFA QK4V8 WHT-16 Global KV (`4` active slots + `3` prefix slots + DDR5 spill on 24 GiB), `Q_TILE=8` Shared-KV FA2 + FlashDecoding Split-K, `gridDim.z` Split-K prefill (`1,245 tok/s` live on RTX 3090), coalesced 128-byte W4A16 epilogue, and Zero Entropy Spec (`ZE`).
+7. **Stage 6 (done, `v0.9.0`):** GA102-native **`B=16` Bayes-Optimal Adaptive Tree** + Host Suffix Grafting (tuned to RTX 3090's `B=16` W4A16 compute ridge point), `blockIdx.z`-tiled FP32-acc `Nvfp4GemmN64` fixing FP16-accum overflow on un-normed layer-49 `DF_TAPS`, and `8`-split SWA `GqaVerSplitk`.
 
 ## License
 
