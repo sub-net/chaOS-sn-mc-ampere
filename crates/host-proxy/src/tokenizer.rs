@@ -290,12 +290,13 @@ impl Qwen4Tokenizer {
             self.encode_ordinary(&role_hdr, &mut tokens);
             for part in parts {
                 match part {
-                    ChatPart::Text(t) => {
+                    ChatPart::Text(t) | ChatPart::EscapedText(t) => {
                         if !t.is_empty() {
                             self.encode_ordinary(t, &mut tokens);
                         }
                     }
                     ChatPart::Special(id) => tokens.push(*id),
+                    ChatPart::ToolName(_) => {}
                     ChatPart::ImageTokens { llm_h, llm_w } => {
                         tokens.push(TOK_VISION_START);
                         image_starts.push(tokens.len());
@@ -534,7 +535,9 @@ impl TekkenTokenizer {
                     tokens.push(TEKKEN_SYS_START);
                     for p in parts {
                         match p {
-                            ChatPart::Text(t) if !t.is_empty() => self.encode_ordinary(t, &mut tokens),
+                            ChatPart::Text(t) | ChatPart::EscapedText(t) if !t.is_empty() => {
+                                self.encode_ordinary(t, &mut tokens)
+                            }
                             ChatPart::Special(id) => tokens.push(*id),
                             _ => {}
                         }
@@ -567,7 +570,9 @@ impl TekkenTokenizer {
                     tokens.push(TEKKEN_INST_START);
                     for p in parts {
                         match p {
-                            ChatPart::Text(t) if !t.is_empty() => self.encode_ordinary(t, &mut tokens),
+                            ChatPart::Text(t) | ChatPart::EscapedText(t) if !t.is_empty() => {
+                                self.encode_ordinary(t, &mut tokens)
+                            }
                             ChatPart::Special(id) => tokens.push(*id),
                             ChatPart::ImageTokens { llm_h, llm_w } => {
                                 image_starts.push(tokens.len());
@@ -588,7 +593,9 @@ impl TekkenTokenizer {
                 "assistant" => {
                     for p in parts {
                         match p {
-                            ChatPart::Text(t) if !t.is_empty() => self.encode_ordinary(t, &mut tokens),
+                            ChatPart::Text(t) | ChatPart::EscapedText(t) if !t.is_empty() => {
+                                self.encode_ordinary(t, &mut tokens)
+                            }
                             ChatPart::Special(id) => tokens.push(*id),
                             _ => {}
                         }
@@ -599,7 +606,9 @@ impl TekkenTokenizer {
                     tokens.push(TEKKEN_TOOL_RESULTS_START);
                     for p in parts {
                         match p {
-                            ChatPart::Text(t) if !t.is_empty() => self.encode_ordinary(t, &mut tokens),
+                            ChatPart::Text(t) | ChatPart::EscapedText(t) if !t.is_empty() => {
+                                self.encode_ordinary(t, &mut tokens)
+                            }
                             ChatPart::Special(id) => tokens.push(*id),
                             _ => {}
                         }
@@ -903,6 +912,7 @@ impl GlimmerTokenizer {
         messages: &[(String, Vec<ChatPart>)],
         enable_thinking: bool,
         reasoning_effort: Option<&str>,
+        current_date: Option<&str>,
         tools_json: &[String],
     ) -> (Vec<u32>, Vec<usize>) {
         let mut tokens = Vec::with_capacity(512);
@@ -931,10 +941,31 @@ impl GlimmerTokenizer {
             rest_start = 1;
         }
 
+        let date_line = if let Some(d) = current_date.filter(|s| !s.trim().is_empty()) {
+            format!("Current date: {}.", d.trim())
+        } else {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            // Howard Hinnant civil-from-days (UTC YYYY-MM-DD).
+            let z = secs.div_euclid(86_400) + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let y = (yoe as i64) + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = if m <= 2 { y + 1 } else { y };
+            format!("Current date: {y:04}-{m:02}-{d:02}.")
+        };
         let mut sys_parts: Vec<String> = vec![
             "You are an open source large language model trained by Meta Superintelligence Labs"
                 .into(),
             "Knowledge cutoff: 2026-02-28.".into(),
+            date_line,
         ];
         if !sys_instructions.is_empty() {
             sys_parts.push(
@@ -998,7 +1029,9 @@ impl GlimmerTokenizer {
                     tokens.push(GLIMMER_MESSAGE);
                     for p in parts {
                         match p {
-                            ChatPart::Text(t) => self.push_escaped_text(t, &mut tokens),
+                            ChatPart::Text(t) | ChatPart::EscapedText(t) => {
+                                self.push_escaped_text(t, &mut tokens)
+                            }
                             ChatPart::Special(id) => tokens.push(*id),
                             ChatPart::ImageTokens { llm_h, llm_w } => {
                                 tokens.push(GLIMMER_IMAGE_START);
@@ -1006,17 +1039,30 @@ impl GlimmerTokenizer {
                                 tokens.resize(tokens.len() + llm_h * llm_w, GLIMMER_PATCH);
                                 tokens.push(GLIMMER_IMAGE_END);
                             }
+                            ChatPart::ToolName(_) => {}
                         }
                     }
                     tokens.push(GLIMMER_EOT);
                 }
                 "tool" => {
+                    let tname = parts
+                        .iter()
+                        .find_map(|p| match p {
+                            ChatPart::ToolName(n) if !n.is_empty() => Some(n.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("tool");
+                    let hdr_name = esc_glimmer_header(tname);
+                    let attr_name = esc_glimmer_attr(tname);
                     tokens.push(GLIMMER_START);
-                    self.encode_ordinary("tool tool", &mut tokens);
+                    self.encode_ordinary(&format!("tool {hdr_name}"), &mut tokens);
                     tokens.push(GLIMMER_MESSAGE);
-                    self.encode_ordinary("<tool_output name=\"tool\">\n", &mut tokens);
+                    self.encode_ordinary(
+                        &format!("<tool_output name=\"{attr_name}\">\n"),
+                        &mut tokens,
+                    );
                     for p in parts {
-                        if let ChatPart::Text(t) = p {
+                        if let ChatPart::Text(t) | ChatPart::EscapedText(t) = p {
                             self.push_escaped_text(t, &mut tokens);
                         }
                     }
@@ -1024,17 +1070,18 @@ impl GlimmerTokenizer {
                     tokens.push(GLIMMER_EOT);
                 }
                 "assistant" => {
-                    // Check if assistant parts already contain explicit <|start|> / <|eom|> tool calls
+                    // Check if assistant parts already contain explicit `<|start|>` / `<|eom|>` / `<|eot|>` structure
                     let has_special = parts.iter().any(|p| matches!(p, ChatPart::Special(_)));
                     if has_special {
                         for p in parts {
                             match p {
                                 ChatPart::Special(id) => tokens.push(*id),
                                 ChatPart::Text(t) => self.encode_ordinary(t, &mut tokens),
-                                ChatPart::ImageTokens { .. } => {}
+                                ChatPart::EscapedText(t) => self.push_escaped_text(t, &mut tokens),
+                                ChatPart::ImageTokens { .. } | ChatPart::ToolName(_) => {}
                             }
                         }
-                        if tokens.last().copied() != Some(GLIMMER_EOT) {
+                        if !matches!(tokens.last().copied(), Some(GLIMMER_EOT | GLIMMER_EOM)) {
                             tokens.push(GLIMMER_EOT);
                         }
                     } else {
@@ -1042,7 +1089,7 @@ impl GlimmerTokenizer {
                         self.encode_ordinary("assistant to=user", &mut tokens);
                         tokens.push(GLIMMER_MESSAGE);
                         for p in parts {
-                            if let ChatPart::Text(t) = p {
+                            if let ChatPart::Text(t) | ChatPart::EscapedText(t) = p {
                                 self.push_escaped_text(t, &mut tokens);
                             }
                         }
@@ -1362,19 +1409,37 @@ impl Tokenizer {
         messages: &[(String, Vec<ChatPart>)],
         enable_thinking: bool,
         reasoning_effort: Option<&str>,
+        current_date: Option<&str>,
         tools_json: &[String],
     ) -> (Vec<u32>, Vec<usize>) {
         match self {
             Self::Qwen4(t) => t.encode_chat(messages, enable_thinking, tools_json),
             Self::Tekken(t) => t.encode_chat(messages, enable_thinking, reasoning_effort, tools_json),
-            Self::Glimmer(t) => t.encode_chat(messages, enable_thinking, reasoning_effort, tools_json),
+            Self::Glimmer(t) => {
+                t.encode_chat(messages, enable_thinking, reasoning_effort, current_date, tools_json)
+            }
         }
     }
 }
 
+pub fn esc_glimmer_header(s: &str) -> String {
+    s.replace("<|", "<\\|")
+        .replace("|>", "\\|>")
+        .replace(['\r', '\n'], " ")
+}
+
+pub fn esc_glimmer_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 pub enum ChatPart {
     Text(String),
+    EscapedText(String),
     Special(u32),
+    ToolName(String),
     ImageTokens { llm_h: usize, llm_w: usize },
 }
 

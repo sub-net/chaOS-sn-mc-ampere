@@ -23,7 +23,7 @@ use inference::ipc::{
     STEP_MODE_PREFILL, STEP_MODE_SAMPLE, STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE,
     STEP_MODE_SET_POWER_LIMIT, STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL,
     STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC,
-    STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD,
+    STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD, SamplingParams,
 };
 use inference::nemochonk::{MODEL_MAGIC as NEMOCHONK_MODEL_MAGIC, NemoChonkHeader};
 use inference::qwen4::format::{
@@ -114,6 +114,14 @@ impl PayloadWriter {
     #[inline]
     fn f32(&mut self, v: f32) -> &mut Self {
         self.push_bytes(&v.to_le_bytes());
+        self
+    }
+
+    #[inline]
+    fn sampling_extra(&mut self, s: SamplingParams) -> &mut Self {
+        let mut extra = [0u8; SamplingParams::EXTRA_BYTES];
+        s.write_extra(&mut extra);
+        self.push_bytes(&extra);
         self
     }
 
@@ -1207,7 +1215,7 @@ impl ShmClient {
                 ));
             }
             if self.guest_model_loaded {
-                let _ = self.reset_session(0.0, 1, loop_depth);
+                let _ = self.reset_session(SamplingParams::default(), 1, loop_depth);
                 self.apply_env_clock_offsets();
                 self.apply_env_power_limit();
                 eprintln!(
@@ -1399,9 +1407,17 @@ impl ShmClient {
         Ok(n_qmds)
     }
 
-    pub fn reset_session(&mut self, temperature: f32, seed: u64, loop_depth: u32) -> Result<(), String> {
+    pub fn reset_session(
+        &mut self,
+        sampling: SamplingParams,
+        seed: u64,
+        loop_depth: u32,
+    ) -> Result<(), String> {
         let mut p = PayloadWriter::new();
-        p.f32(temperature).u64(seed).u32(loop_depth);
+        p.f32(sampling.temperature)
+            .u64(seed)
+            .u32(loop_depth)
+            .sampling_extra(sampling);
         let _ = self.rpc(MsgType::SessionReset, p.as_slice(), Duration::from_secs(10))?;
         self.slot_pos[0] = 0;
         self.hidraft_slots[0].clear();
@@ -1423,7 +1439,7 @@ impl ShmClient {
         &mut self,
         candidate: Option<(u32, usize, u32, u32, u64)>,
         eos_id: u32,
-        temperature: f32,
+        sampling: SamplingParams,
         seed: u64,
         loop_depth: u32,
     ) -> Result<(usize, u32, u32, u64, usize), String> {
@@ -1432,9 +1448,10 @@ impl ShmClient {
             rp_req
                 .u32(slot_idx)
                 .u32(STEP_MODE_CACHE_RESTORE)
-                .f32(temperature)
+                .f32(sampling.temperature)
                 .u64(seed)
-                .u32(loop_depth);
+                .u32(loop_depth)
+                .sampling_extra(sampling);
             match self.rpc(MsgType::TokenStep, rp_req.as_slice(), Duration::from_secs(30)) {
                 Ok(resp) => {
                     let rp = ReplySlice(resp.payload_slice());
@@ -1462,7 +1479,7 @@ impl ShmClient {
                 }
             }
         }
-        self.reset_session(temperature, seed, loop_depth)?;
+        self.reset_session(sampling, seed, loop_depth)?;
         Ok((0, eos_id, eos_id, 0, 0))
     }
 
@@ -1547,7 +1564,7 @@ impl ShmClient {
         tokens: &[u32],
         vision: &VisionPayload,
         eos_id: u32,
-        temperature: f32,
+        sampling: SamplingParams,
         seed: u64,
         loop_depth: u32,
         cancel: &AtomicBool,
@@ -1575,7 +1592,7 @@ impl ShmClient {
             .then(|| self.find_or_promote_prefix_match(&tokens[..first_img_start], loop_depth, first_img_start))
             .flatten();
         let (mut i, mut prev2, mut prev1, restore_ns, cached_tokens) =
-            self.restore_or_reset_slot0(candidate, eos_id, temperature, seed, loop_depth)?;
+            self.restore_or_reset_slot0(candidate, eos_id, sampling, seed, loop_depth)?;
 
         let pair_bytes = model.pair_bytes();
         let batch_max = BULK_CHUNK_MAX / pair_bytes;
@@ -1951,7 +1968,7 @@ impl ShmClient {
         model: &MappedModel,
         tokens: &[u32],
         eos_id: u32,
-        temperature: f32,
+        sampling: SamplingParams,
         seed: u64,
         loop_depth: u32,
         split_points: &[usize],
@@ -1965,7 +1982,7 @@ impl ShmClient {
         // 1. Find longest strict prefix match (`cached_len < n_tok`) across GDDR7 and host DDR5 RAM.
         let best = self.find_or_promote_prefix_match(tokens, loop_depth, n_tok);
         let (mut cur_pos, mut prev2, mut prev1, restore_ns, cached_tokens) =
-            self.restore_or_reset_slot0(best, eos_id, temperature, seed, loop_depth)?;
+            self.restore_or_reset_slot0(best, eos_id, sampling, seed, loop_depth)?;
 
         // 2. Build sorted semantic checkpoint boundaries strictly inside `(cur_pos .. n_tok)` within `prefix_max_seq`.
         let cps = self.plan_prefix_checkpoints(cur_pos, n_tok, split_points, 32);
@@ -2921,16 +2938,17 @@ impl ShmClient {
     pub fn reset_active_slot(
         &mut self,
         slot_id: u32,
-        temperature: f32,
+        sampling: SamplingParams,
         seed: u64,
         loop_depth: u32,
     ) -> Result<(), String> {
         let mut p = PayloadWriter::new();
         p.u32(slot_id)
             .u32(STEP_MODE_SLOT_RESET)
-            .f32(temperature)
+            .f32(sampling.temperature)
             .u64(seed)
-            .u32(loop_depth);
+            .u32(loop_depth)
+            .sampling_extra(sampling);
         let _ = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10))?;
         let sid = (slot_id as usize).min(MAX_BATCH_SLOTS - 1);
         self.slot_pos[sid] = 0;
@@ -2942,7 +2960,7 @@ impl ShmClient {
         &mut self,
         active_slot_id: u32,
         cache_slot_id: u32,
-        temperature: f32,
+        sampling: SamplingParams,
         seed: u64,
         loop_depth: u32,
     ) -> Result<(usize, u64), String> {
@@ -2950,9 +2968,10 @@ impl ShmClient {
         p.u32(active_slot_id)
             .u32(STEP_MODE_SLOT_CACHE_RESTORE)
             .u32(cache_slot_id)
-            .f32(temperature)
+            .f32(sampling.temperature)
             .u64(seed)
-            .u32(loop_depth);
+            .u32(loop_depth)
+            .sampling_extra(sampling);
         let resp = match self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(30)) {
             Ok(r) => r,
             Err(e) => {

@@ -1,12 +1,14 @@
 //! OpenAI `/v1/chat/completions` request parsing, SSE streaming, Qwen4 `<think>` /
 //! `<tool_call>` formatting, and 3D mRoPE multimodal prompt preparation.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use inference::ipc::SamplingParams;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -17,7 +19,7 @@ use crate::server::{
 use crate::tokenizer::{
     ChatDialect, ChatPart, GLIMMER_EOM, GLIMMER_EOT, GLIMMER_MESSAGE, GLIMMER_START,
     StreamDecoder, TEKKEN_ARGS, TEKKEN_TOOL_CALLS, TOK_TOOL_CALL_END, TOK_TOOL_CALL_START,
-    Tokenizer,
+    Tokenizer, esc_glimmer_header,
 };
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -50,6 +52,16 @@ struct ChatRequest {
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<u32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
     stream: Option<bool>,
@@ -75,17 +87,33 @@ struct ChatMessage {
     #[serde(default)]
     content: Value,
     #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
     tool_calls: Option<Vec<Value>>,
 }
 
 enum RawPart {
     Text(String),
+    EscapedText(String),
     Special(u32),
+    ToolName(String),
     ImageUrl { url: String, low_detail: bool },
 }
 
-fn append_assistant_tool_calls(dialect: ChatDialect, tool_calls: &[Value], out: &mut Vec<RawPart>) {
-    for tc in tool_calls {
+fn append_assistant_tool_calls(
+    dialect: ChatDialect,
+    tool_calls: &[Value],
+    glimmer_end_tok: u32,
+    out: &mut Vec<RawPart>,
+) {
+    let total = tool_calls.len();
+    for (ti, tc) in tool_calls.iter().enumerate() {
         let Some(func) = tc.get("function") else {
             continue;
         };
@@ -127,10 +155,17 @@ fn append_assistant_tool_calls(dialect: ChatDialect, tool_calls: &[Value], out: 
                 }
                 body.push_str("</atem:invoke>\n</atem:function_calls>");
                 out.push(RawPart::Special(GLIMMER_START));
-                out.push(RawPart::Text(format!("assistant to={name}")));
+                out.push(RawPart::Text(format!(
+                    "assistant to={}",
+                    esc_glimmer_header(name)
+                )));
                 out.push(RawPart::Special(GLIMMER_MESSAGE));
                 out.push(RawPart::Text(body));
-                out.push(RawPart::Special(GLIMMER_EOM));
+                out.push(RawPart::Special(if ti + 1 == total {
+                    glimmer_end_tok
+                } else {
+                    GLIMMER_EOM
+                }));
             }
             ChatDialect::Qwen4 => {
                 let mut body = String::new();
@@ -159,7 +194,12 @@ fn append_assistant_tool_calls(dialect: ChatDialect, tool_calls: &[Value], out: 
     }
 }
 
-fn extract_content_parts(dialect: ChatDialect, m: &ChatMessage) -> Result<Vec<RawPart>, String> {
+fn extract_content_parts(
+    dialect: ChatDialect,
+    m: &ChatMessage,
+    glimmer_end_tok: u32,
+    tool_id_to_name: &HashMap<String, String>,
+) -> Result<Vec<RawPart>, String> {
     let mut parts = match &m.content {
         Value::String(s) => vec![RawPart::Text(s.clone())],
         Value::Array(arr) => {
@@ -196,10 +236,78 @@ fn extract_content_parts(dialect: ChatDialect, m: &ChatMessage) -> Result<Vec<Ra
         }
         _ => Vec::new(),
     };
+    if dialect == ChatDialect::MuseGlimmer && m.role == "tool" {
+        let resolved = m
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                m.tool_call_id
+                    .as_deref()
+                    .and_then(|id| tool_id_to_name.get(id).map(String::as_str))
+            })
+            .unwrap_or("tool");
+        parts.insert(0, RawPart::ToolName(resolved.to_string()));
+    }
+    let glimmer_reasoning = if dialect == ChatDialect::MuseGlimmer && m.role == "assistant" {
+        m.reasoning_content
+            .as_deref()
+            .or(m.reasoning.as_deref())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     if let Some(ref tcs) = m.tool_calls
         && !tcs.is_empty()
     {
-        append_assistant_tool_calls(dialect, tcs, &mut parts);
+        if dialect == ChatDialect::MuseGlimmer {
+            // Render optional prior `reasoning_content` (`to=self`) and pre-tool commentary (`to=commentary`)
+            // so multi-turn tool histories strictly follow the Muse Glimmer 1.5 chat template.
+            let commentary: String = parts
+                .iter()
+                .filter_map(|p| match p {
+                    RawPart::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            parts.clear();
+            if let Some(rtxt) = glimmer_reasoning {
+                parts.push(RawPart::Special(GLIMMER_START));
+                parts.push(RawPart::Text("assistant to=self".to_string()));
+                parts.push(RawPart::Special(GLIMMER_MESSAGE));
+                parts.push(RawPart::EscapedText(rtxt.to_string()));
+                parts.push(RawPart::Special(GLIMMER_EOM));
+            }
+            if !commentary.trim().is_empty() {
+                parts.push(RawPart::Special(GLIMMER_START));
+                parts.push(RawPart::Text("assistant to=commentary".to_string()));
+                parts.push(RawPart::Special(GLIMMER_MESSAGE));
+                parts.push(RawPart::EscapedText(commentary));
+                parts.push(RawPart::Special(GLIMMER_EOM));
+            }
+        }
+        append_assistant_tool_calls(dialect, tcs, glimmer_end_tok, &mut parts);
+    } else if let Some(rtxt) = glimmer_reasoning {
+        let body: String = parts
+            .iter()
+            .filter_map(|p| match p {
+                RawPart::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        parts.clear();
+        parts.push(RawPart::Special(GLIMMER_START));
+        parts.push(RawPart::Text("assistant to=self".to_string()));
+        parts.push(RawPart::Special(GLIMMER_MESSAGE));
+        parts.push(RawPart::EscapedText(rtxt.to_string()));
+        parts.push(RawPart::Special(GLIMMER_EOM));
+        if !body.is_empty() {
+            parts.push(RawPart::Special(GLIMMER_START));
+            parts.push(RawPart::Text("assistant to=user".to_string()));
+            parts.push(RawPart::Special(GLIMMER_MESSAGE));
+            parts.push(RawPart::EscapedText(body));
+            parts.push(RawPart::Special(GLIMMER_EOT));
+        }
     }
     Ok(parts)
 }
@@ -314,6 +422,7 @@ struct ChatMeta {
     model_id: String,
     prompt_len: usize,
     enable_thinking: bool,
+    has_tools: bool,
     is_stream: bool,
     include_usage: bool,
 }
@@ -350,9 +459,30 @@ fn prepare_chat_job(
         .unwrap_or_default();
 
     let dialect = state.tokenizer.dialect();
-    let mut raw_msgs: Vec<(String, Vec<RawPart>)> = Vec::with_capacity(req.messages.len());
+    let mut tool_id_to_name: HashMap<String, String> = HashMap::new();
     for m in &req.messages {
-        let parts = extract_content_parts(dialect, m).map_err(|e| ("400 Bad Request", e))?;
+        if let Some(ref tcs) = m.tool_calls {
+            for tc in tcs {
+                if let (Some(id), Some(name)) = (
+                    tc.get("id").and_then(Value::as_str),
+                    tc.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str),
+                ) {
+                    tool_id_to_name.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
+    }
+    let mut raw_msgs: Vec<(String, Vec<RawPart>)> = Vec::with_capacity(req.messages.len());
+    for (mi, m) in req.messages.iter().enumerate() {
+        let same_next = req
+            .messages
+            .get(mi + 1)
+            .is_some_and(|n| n.role == m.role);
+        let glimmer_end_tok = if same_next { GLIMMER_EOM } else { GLIMMER_EOT };
+        let parts = extract_content_parts(dialect, m, glimmer_end_tok, &tool_id_to_name)
+            .map_err(|e| ("400 Bad Request", e))?;
         raw_msgs.push((m.role.clone(), parts));
     }
     let has_images = raw_msgs
@@ -373,7 +503,9 @@ fn prepare_chat_job(
         for part in parts {
             match part {
                 RawPart::Text(t) => out_parts.push(ChatPart::Text(t)),
+                RawPart::EscapedText(t) => out_parts.push(ChatPart::EscapedText(t)),
                 RawPart::Special(id) => out_parts.push(ChatPart::Special(id)),
+                RawPart::ToolName(n) => out_parts.push(ChatPart::ToolName(n)),
                 RawPart::ImageUrl { url, low_detail } => {
                     let cap = if low_detail {
                         state.vision_max_pixels.min(262_144)
@@ -396,10 +528,16 @@ fn prepare_chat_job(
         chat_msgs.push((role, out_parts));
     }
 
+    let current_date = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|kw| kw.get("current_date"))
+        .and_then(Value::as_str);
     let (prompt_tokens, starts) = state.tokenizer.encode_chat(
         &chat_msgs,
         enable_thinking,
         req.reasoning_effort.as_deref(),
+        current_date,
         &tools_json,
     );
     let vision_payload = if prep_imgs.is_empty() {
@@ -429,15 +567,50 @@ fn prepare_chat_job(
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .unwrap_or(8192)
-        .clamp(1, 8192);
-    let temperature = req.temperature.unwrap_or(0.0);
+        .unwrap_or(state.max_gen_tokens)
+        .clamp(1, state.max_gen_tokens);
+    let temperature = req.temperature.unwrap_or(state.default_sampling.temperature);
     if !temperature.is_finite() || temperature < 0.0 {
         return Err((
             "400 Bad Request",
             "temperature must be finite and >= 0.0".into(),
         ));
     }
+    let top_p = req.top_p.unwrap_or(state.default_sampling.top_p);
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        return Err(("400 Bad Request", "top_p must be finite and in (0.0, 1.0]".into()));
+    }
+    let top_k = req.top_k.unwrap_or(state.default_sampling.top_k);
+    let min_p = req.min_p.unwrap_or(state.default_sampling.min_p);
+    if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
+        return Err(("400 Bad Request", "min_p must be finite and in [0.0, 1.0]".into()));
+    }
+    let presence_penalty = req
+        .presence_penalty
+        .unwrap_or(state.default_sampling.presence_penalty);
+    if !presence_penalty.is_finite() || !(-2.0..=2.0).contains(&presence_penalty) {
+        return Err((
+            "400 Bad Request",
+            "presence_penalty must be finite and in [-2.0, 2.0]".into(),
+        ));
+    }
+    let frequency_penalty = req
+        .frequency_penalty
+        .unwrap_or(state.default_sampling.frequency_penalty);
+    if !frequency_penalty.is_finite() || !(-2.0..=2.0).contains(&frequency_penalty) {
+        return Err((
+            "400 Bad Request",
+            "frequency_penalty must be finite and in [-2.0, 2.0]".into(),
+        ));
+    }
+    let sampling = SamplingParams {
+        temperature,
+        top_p,
+        top_k,
+        min_p,
+        presence_penalty,
+        frequency_penalty,
+    };
     let seed = req.seed.unwrap_or_else(unix_ts);
     let is_stream = req.stream.unwrap_or(false);
     let include_usage = req
@@ -502,6 +675,7 @@ fn prepare_chat_job(
         model_id,
         prompt_len,
         enable_thinking,
+        has_tools: !tools_json.is_empty(),
         is_stream,
         include_usage,
     };
@@ -511,7 +685,7 @@ fn prepare_chat_job(
         split_points,
         tool_templates,
         max_tokens,
-        temperature,
+        sampling,
         seed,
         loop_depth: req_loop_depth,
         eos_id,
@@ -539,6 +713,64 @@ struct CompletionOutcome {
     finish_reason: &'static str,
 }
 
+/// Detects exact repeating token cycles inside reasoning blocks (`to=self` / `<think>`).
+/// Bounds a stuck reasoning loop within ~256-512 tokens without clipping deep non-repeating CoT.
+struct ThinkLoopGuard {
+    tail: Vec<u32>,
+    since_check: usize,
+}
+
+impl ThinkLoopGuard {
+    const MAX_TAIL: usize = 1024;
+    const MAX_PERIOD: usize = 128;
+    const MIN_RUN_TOKENS: usize = 256;
+    const MIN_REPEATS: usize = 6;
+
+    fn new() -> Self {
+        Self {
+            tail: Vec::with_capacity(Self::MAX_TAIL),
+            since_check: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tail.clear();
+        self.since_check = 0;
+    }
+
+    fn push_and_check(&mut self, tok: u32) -> bool {
+        if self.tail.len() == Self::MAX_TAIL {
+            self.tail.drain(..Self::MAX_TAIL / 2);
+        }
+        self.tail.push(tok);
+        self.since_check += 1;
+        if self.since_check < 16 || self.tail.len() < Self::MIN_RUN_TOKENS {
+            return false;
+        }
+        self.since_check = 0;
+        let n = self.tail.len();
+        let max_p = Self::MAX_PERIOD.min(n / Self::MIN_REPEATS);
+        for p in 1..=max_p {
+            let need = Self::MIN_RUN_TOKENS.max(p * Self::MIN_REPEATS);
+            if n < need {
+                continue;
+            }
+            let start = n - need;
+            let mut matched = true;
+            for i in (start + p)..n {
+                if self.tail[i] != self.tail[i - p] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 fn run_completion_stream(
     stream: &mut TcpStream,
     state: &ServerState,
@@ -563,12 +795,15 @@ fn run_completion_stream(
     let mut full_content = String::new();
     // Muse Glimmer 1.5 recipient header state machine (`to=self|commentary|user|<tool>`).
     let is_glimmer = state.tokenizer.dialect() == ChatDialect::MuseGlimmer;
-    // When thinking is enabled, prompt ends with `<|start|>assistant` (expecting header ` to=...<|message|>`).
-    // When thinking is disabled, prompt already ends with `<|start|>assistant to=user<|message|>`.
-    let mut gl_in_header = is_glimmer && prep.enable_thinking;
+    // When thinking is enabled OR tools are offered, prompt ends with `<|start|>assistant`
+    // (expecting header ` to=...<|message|>`). Only when thinking is disabled AND no tools are
+    // offered does the prompt prefill `<|start|>assistant to=user<|message|>`.
+    let mut gl_in_header = is_glimmer && (prep.enable_thinking || prep.has_tools);
     let mut gl_header_buf = String::new();
     let mut gl_in_tool = false;
     let mut comp_tokens = 0u32;
+    let mut think_tokens = 0u32;
+    let mut loop_guard = ThinkLoopGuard::new();
     let mut decode_gpu_ns = 0u64;
     let mut spec_rounds = 0u32;
     let mut spec_accepted = 0u32;
@@ -799,6 +1034,20 @@ fn run_completion_stream(
                             return None;
                         }
                     }
+                }
+                if in_think {
+                    think_tokens += 1;
+                    let hit_budget = state.max_thinking_tokens > 0
+                        && think_tokens >= state.max_thinking_tokens;
+                    let hit_loop =
+                        state.loop_guard_enabled && loop_guard.push_and_check(cur_tok);
+                    if hit_budget || hit_loop {
+                        cancelled.store(true, Ordering::Relaxed);
+                        finish_reason = "length";
+                        break;
+                    }
+                } else if !loop_guard.tail.is_empty() {
+                    loop_guard.clear();
                 }
             }
             JobEvent::Done { finish_reason: fr } => {
@@ -1449,5 +1698,80 @@ mod tests {
         assert_ne!(id1, id2, "multi-turn tool_call_id must not repeat");
         assert!(id1.starts_with("call_chaos_"));
         assert!(id1.len() <= 40 && id2.len() <= 40);
+    }
+
+    #[test]
+    fn think_loop_guard_catches_repeating_cycles_and_allows_normal_cot() {
+        let mut g = ThinkLoopGuard::new();
+        // 1,000 distinct non-repeating tokens must never trip.
+        for tok in 0u32..1000 {
+            assert!(!g.push_and_check(tok));
+        }
+        // Repeating 12-token phrase must trip within ~272 tokens.
+        let phrase = [10u32, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let mut tripped_at = None;
+        for step in 0..400 {
+            if g.push_and_check(phrase[step % phrase.len()]) {
+                tripped_at = Some(step);
+                break;
+            }
+        }
+        let at = tripped_at.expect("expected repeating thinking cycle to trip ThinkLoopGuard");
+        assert!(at <= 280, "tripped too late at {at}");
+    }
+
+    #[test]
+    fn glimmer_multiturn_tool_history_preserves_commentary_and_tool_names() {
+        let mut id_map = HashMap::new();
+        id_map.insert("call_1".to_string(), "read_file".to_string());
+
+        let assistant_msg = ChatMessage {
+            role: "assistant".to_string(),
+            content: Value::String("Checking config now.".to_string()),
+            reasoning_content: Some("Need to inspect /etc/hosts first.".to_string()),
+            reasoning: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![json!({
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "read_file", "arguments": "{\"path\":\"/etc/hosts\"}" }
+            })]),
+        };
+        let parts = extract_content_parts(
+            ChatDialect::MuseGlimmer,
+            &assistant_msg,
+            GLIMMER_EOT,
+            &id_map,
+        )
+        .unwrap();
+        // Prior reasoning wrapped in `<|start|>assistant to=self<|message|>...<|eom|>`
+        assert!(matches!(parts[0], RawPart::Special(GLIMMER_START)));
+        assert!(matches!(&parts[1], RawPart::Text(s) if s == "assistant to=self"));
+        assert!(matches!(parts[2], RawPart::Special(GLIMMER_MESSAGE)));
+        assert!(matches!(&parts[3], RawPart::EscapedText(s) if s == "Need to inspect /etc/hosts first."));
+        assert!(matches!(parts[4], RawPart::Special(GLIMMER_EOM)));
+        // Commentary wrapped in `<|start|>assistant to=commentary<|message|>...<|eom|>`
+        assert!(matches!(parts[5], RawPart::Special(GLIMMER_START)));
+        assert!(matches!(&parts[6], RawPart::Text(s) if s == "assistant to=commentary"));
+        assert!(matches!(parts[7], RawPart::Special(GLIMMER_MESSAGE)));
+        assert!(matches!(&parts[8], RawPart::EscapedText(s) if s == "Checking config now."));
+        assert!(matches!(parts[9], RawPart::Special(GLIMMER_EOM)));
+        // Final tool call ends cleanly in GLIMMER_EOT (no double <|eom|><|eot|>)
+        assert!(matches!(parts.last(), Some(RawPart::Special(GLIMMER_EOT))));
+
+        let tool_msg = ChatMessage {
+            role: "tool".to_string(),
+            content: Value::String("127.0.0.1 localhost".to_string()),
+            reasoning_content: None,
+            reasoning: None,
+            name: None,
+            tool_call_id: Some("call_1".to_string()),
+            tool_calls: None,
+        };
+        let tparts =
+            extract_content_parts(ChatDialect::MuseGlimmer, &tool_msg, GLIMMER_EOT, &id_map)
+                .unwrap();
+        assert!(matches!(&tparts[0], RawPart::ToolName(n) if n == "read_file"));
     }
 }

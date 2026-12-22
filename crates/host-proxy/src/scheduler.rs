@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use inference::ipc::MAX_BATCH_SLOTS;
+use inference::ipc::{MAX_BATCH_SLOTS, SamplingParams};
 
 use crate::model_store::{ClockApplyResp, MappedModel, ShmClient, VisionPayload, VisionSpan, advance_ple};
 use crate::server::ProxyMetrics;
@@ -66,7 +66,7 @@ pub struct ChatJob {
     pub split_points: Vec<usize>,
     pub tool_templates: Vec<Vec<u32>>,
     pub max_tokens: u32,
-    pub temperature: f32,
+    pub sampling: SamplingParams,
     pub seed: u64,
     pub loop_depth: u32,
     pub eos_id: u32,
@@ -830,12 +830,12 @@ impl Scheduler {
                 };
                 self.client.prefill_multimodal(
                     &self.model, &job.prompt_tokens, &vis_payload, job.eos_id,
-                    job.temperature, job.seed, job.loop_depth, &job.cancelled,
+                    job.sampling, job.seed, job.loop_depth, &job.cancelled,
                 )
             }
         } else {
             self.client.prefill_cached(
-                &self.model, &job.prompt_tokens, job.eos_id, job.temperature,
+                &self.model, &job.prompt_tokens, job.eos_id, job.sampling,
                 job.seed, job.loop_depth, &job.split_points, &job.cancelled,
             )
         };
@@ -887,7 +887,7 @@ impl Scheduler {
         if let Some((cid, hlen, hp2, hp1, promote_ns)) =
             self.client.find_or_promote_prefix_match(&job.prompt_tokens, job.loop_depth, slot_max_seq)
             && let Ok((rpos, dma_ns)) = self.client.restore_prefix_to_slot(
-                slot_id, cid, job.temperature, job.seed, job.loop_depth,
+                slot_id, cid, job.sampling, job.seed, job.loop_depth,
             )
             && rpos == hlen
         {
@@ -898,7 +898,7 @@ impl Scheduler {
             Some((hlen, hp2, hp1, dma_ns)) => (hlen, hp2, hp1, hlen, dma_ns),
             None => {
                 if let Err(e) = self.client.reset_active_slot(
-                    slot_id, job.temperature, job.seed, job.loop_depth,
+                    slot_id, job.sampling, job.seed, job.loop_depth,
                 ) {
                     let _ = job.tx.send(JobEvent::Error(e));
                     self.free_slots[slot_id as usize] = true;
@@ -1686,7 +1686,7 @@ impl Scheduler {
                 if fin.reason != "error" && fin.reason != "abort" {
                     let _ = aj.job.tx.send(JobEvent::Done { finish_reason: fin.reason });
                 }
-                let _ = self.client.reset_active_slot(aj.slot_id, 0.0, 1, 0);
+                let _ = self.client.reset_active_slot(aj.slot_id, SamplingParams::default(), 1, 0);
                 self.free_slots[aj.slot_id as usize] = true;
                 false
             } else {
@@ -1726,8 +1726,19 @@ pub fn spawn_gpu_scheduler(
     metrics: Arc<ProxyMetrics>,
 ) -> mpsc::Sender<SchedulerMsg> {
     let (job_tx, job_rx) = mpsc::channel::<SchedulerMsg>();
+    metrics.scheduler_alive.store(true, Ordering::Release);
+    let alive_metrics = Arc::clone(&metrics);
     let scheduler = Scheduler::new(model, client, digit0, metrics);
-    std::thread::spawn(move || scheduler.run(job_rx));
+    std::thread::spawn(move || {
+        struct AliveGuard(Arc<ProxyMetrics>);
+        impl Drop for AliveGuard {
+            fn drop(&mut self) {
+                self.0.scheduler_alive.store(false, Ordering::Release);
+            }
+        }
+        let _guard = AliveGuard(alive_metrics);
+        scheduler.run(job_rx);
+    });
     job_tx
 }
 

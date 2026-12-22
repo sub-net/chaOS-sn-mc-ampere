@@ -739,10 +739,15 @@ fn ipc_poll_loop(
                     } else {
                         0
                     };
+                    let sampling = inference::ipc::SamplingParams::decode(
+                        temp,
+                        if p.len() >= 16 { &p[16..] } else { &[] },
+                    );
                     if let (Some(eng), Some((_, bar0, bar1))) =
                         (active_engine.as_mut(), active_gsp.as_ref())
                     {
-                        match eng.reset_session(bar0, bar1.as_ref(), temp, seed, req_loop_depth) {
+                        match eng.reset_session(bar0, bar1.as_ref(), sampling, seed, req_loop_depth)
+                        {
                             Ok(()) => {
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
                             }
@@ -873,11 +878,15 @@ fn ipc_poll_loop(
                                 } else {
                                     0
                                 };
+                                let sampling = inference::ipc::SamplingParams::decode(
+                                    temp,
+                                    if p.len() >= 24 { &p[24..] } else { &[] },
+                                );
                                 match eng.restore_prefix_slot(
                                     bar0,
                                     bar1.as_ref(),
                                     arg0,
-                                    temp,
+                                    sampling,
                                     seed,
                                     req_loop_depth,
                                 ) {
@@ -1230,11 +1239,15 @@ fn ipc_poll_loop(
                                 } else {
                                     0
                                 };
+                                let sampling = inference::ipc::SamplingParams::decode(
+                                    temp,
+                                    if p.len() >= 24 { &p[24..] } else { &[] },
+                                );
                                 match eng.reset_active_slot(
                                     bar0,
                                     bar1.as_ref(),
                                     arg0,
-                                    temp,
+                                    sampling,
                                     seed,
                                     req_loop_depth,
                                 ) {
@@ -1266,12 +1279,16 @@ fn ipc_poll_loop(
                                 } else {
                                     0
                                 };
+                                let sampling = inference::ipc::SamplingParams::decode(
+                                    temp,
+                                    if p.len() >= 28 { &p[28..] } else { &[] },
+                                );
                                 match eng.restore_prefix_to_slot(
                                     bar0,
                                     bar1.as_ref(),
                                     arg0,
                                     cache_slot,
-                                    temp,
+                                    sampling,
                                     seed,
                                     req_loop_depth,
                                 ) {

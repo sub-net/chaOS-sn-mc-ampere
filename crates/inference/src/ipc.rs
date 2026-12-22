@@ -40,6 +40,95 @@ pub const STEP_MODE_GL_MB_DF16: u32 = 32;
 pub const STEP_MODE_NC_DF16: u32 = 33;
 pub const STEP_MODE_SET_POWER_LIMIT: u32 = 34;
 
+/// Per-request sampling parameters carried over host<->guest IPC on session/slot reset & restore.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+        }
+    }
+}
+
+impl SamplingParams {
+    /// Serialized tail byte size (`top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`).
+    pub const EXTRA_BYTES: usize = 20;
+
+    #[inline]
+    pub fn has_penalty(self) -> bool {
+        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
+    }
+
+    #[inline]
+    pub fn write_extra(self, out: &mut [u8; Self::EXTRA_BYTES]) {
+        out[0..4].copy_from_slice(&self.top_p.to_le_bytes());
+        out[4..8].copy_from_slice(&self.top_k.to_le_bytes());
+        out[8..12].copy_from_slice(&self.min_p.to_le_bytes());
+        out[12..16].copy_from_slice(&self.presence_penalty.to_le_bytes());
+        out[16..20].copy_from_slice(&self.frequency_penalty.to_le_bytes());
+    }
+
+    /// Decode `(temperature, extra_20_bytes)` with safe defaults when `extra` is absent.
+    #[inline]
+    pub fn decode(temperature: f32, extra: &[u8]) -> Self {
+        let temperature = if temperature.is_finite() && temperature >= 0.0 {
+            temperature
+        } else {
+            0.0
+        };
+        if extra.len() >= Self::EXTRA_BYTES {
+            let top_p = f32::from_le_bytes(extra[0..4].try_into().unwrap());
+            let top_k = u32::from_le_bytes(extra[4..8].try_into().unwrap());
+            let min_p = f32::from_le_bytes(extra[8..12].try_into().unwrap());
+            let presence_penalty = f32::from_le_bytes(extra[12..16].try_into().unwrap());
+            let frequency_penalty = f32::from_le_bytes(extra[16..20].try_into().unwrap());
+            Self {
+                temperature,
+                top_p: if top_p.is_finite() && top_p > 0.0 && top_p <= 1.0 {
+                    top_p
+                } else {
+                    1.0
+                },
+                top_k,
+                min_p: if min_p.is_finite() && (0.0..=1.0).contains(&min_p) {
+                    min_p
+                } else {
+                    0.0
+                },
+                presence_penalty: if presence_penalty.is_finite() {
+                    presence_penalty.clamp(-2.0, 2.0)
+                } else {
+                    0.0
+                },
+                frequency_penalty: if frequency_penalty.is_finite() {
+                    frequency_penalty.clamp(-2.0, 2.0)
+                } else {
+                    0.0
+                },
+            }
+        } else {
+            Self {
+                temperature,
+                ..Self::default()
+            }
+        }
+    }
+}
+
 /// Engine architecture booted inside the Ring-0 unikernel.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

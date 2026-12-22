@@ -5,7 +5,7 @@ use chaos::ga102::gsp::GspSession;
 use chaos::ga102::rm_client::ExecError;
 use chaos::ga102::runtime::AmpereRuntime;
 use chaos::pci::MmioRegion;
-use inference::ipc::{EngineKind, MAX_BATCH_SLOTS};
+use inference::ipc::{EngineKind, MAX_BATCH_SLOTS, SamplingParams};
 use inference::qwen4::kernels::HiDraftXferEntry;
 
 use crate::glimmer::GlimmerEngine;
@@ -128,11 +128,12 @@ impl ActiveEngine {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(), ExecError> {
-        self.0.reset_session(bar0, bar1, temp, seed, req_loop_depth)
+        self.0
+            .reset_session(bar0, bar1, sampling, seed, req_loop_depth)
     }
 
     pub fn set_df_mask(
@@ -181,12 +182,12 @@ impl ActiveEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
         self.0
-            .restore_prefix_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
+            .restore_prefix_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
     }
 
     pub fn export_prefix_meta(&self, slot_id: u32) -> Result<(u32, bool, u64), ExecError> {
@@ -261,12 +262,12 @@ impl ActiveEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(), ExecError> {
         self.0
-            .reset_active_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
+            .reset_active_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -276,7 +277,7 @@ impl ActiveEngine {
         bar1: Option<&MmioRegion>,
         active_slot_id: u32,
         cache_slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
@@ -285,7 +286,7 @@ impl ActiveEngine {
             bar1,
             active_slot_id,
             cache_slot_id,
-            temp,
+            sampling,
             seed,
             req_loop_depth,
         )

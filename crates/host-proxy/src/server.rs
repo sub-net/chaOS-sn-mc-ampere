@@ -9,10 +9,11 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use inference::ipc::SamplingParams;
 use serde_json::{Value, json};
 
 use crate::MappedShm;
@@ -38,6 +39,7 @@ pub(crate) fn peer_disconnected(stream: &TcpStream) -> bool {
 
 #[derive(Default)]
 pub struct ProxyMetrics {
+    pub scheduler_alive: AtomicBool,
     pub requests_total: AtomicU64,
     pub requests_errors_total: AtomicU64,
     pub requests_active: AtomicU64,
@@ -74,6 +76,10 @@ impl Drop for ActiveRequestGuard<'_> {
 pub struct ServerState {
     pub model_name: String,
     pub default_loop_depth: u32,
+    pub default_sampling: SamplingParams,
+    pub max_gen_tokens: u32,
+    pub max_thinking_tokens: u32,
+    pub loop_guard_enabled: bool,
     pub vram_mib: u64,
     pub prefix_slots: usize,
     pub max_seq_len: u32,
@@ -131,7 +137,8 @@ fn format_prometheus_metrics(state: &ServerState) -> String {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name}{{model=\"{m}\"}} {val}");
     };
 
-    emit("chaos_blackwell_up", "gauge", "1 when the chaOS Blackwell proxy is ready.", format_args!("1"));
+    let up = u8::from(pm.scheduler_alive.load(Ordering::Acquire));
+    emit("chaos_blackwell_up", "gauge", "1 when the chaOS Blackwell proxy is ready.", format_args!("{up}"));
     if t.temp_mc > 0 {
         emit("chaos_blackwell_gpu_temperature_celsius", "gauge", "Live Ring-0 GSP-RM GPU die temperature in Celsius.", format_args!("{:.3}", (t.temp_mc as f64) / 1000.0));
     }
@@ -349,11 +356,13 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             } else {
                 Value::Null
             };
+            let alive = state.metrics.scheduler_alive.load(Ordering::Acquire);
             write_json_response(
                 &mut stream,
-                "200 OK",
+                if alive { "200 OK" } else { "503 Service Unavailable" },
                 &json!({
-                    "status": "ok",
+                    "status": if alive { "ok" } else { "degraded" },
+                    "scheduler_alive": alive,
                     "model": state.model_name,
                     "backend": "chaOS-Ring0-GA102",
                     "vram_mib": state.vram_mib,

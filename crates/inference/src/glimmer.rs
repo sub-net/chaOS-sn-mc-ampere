@@ -25,8 +25,8 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 7;
-pub const NUM_KERNELS: usize = 54;
+pub const KERNEL_VERSION: u32 = 8;
+pub const NUM_KERNELS: usize = 55;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -93,6 +93,8 @@ pub const GL_MAX_SAMPLE_BATCH: usize = 16;
 
 /// Basalt 2-bit per-32-group LM-head proxy geometry (`202,048 x 6,656` -> `320.6 + 80.2 = 400.8 MiB`).
 pub const GL_Q2_TILES: usize = VOCAB_SIZE / 32; // 6,314
+/// 256-byte aligned per-slot `u8[VOCAB_SIZE]` generated-token penalty count stride (`202,240 B`).
+pub const PEN_SLOT_STRIDE: usize = (VOCAB_SIZE + 255) & !255;
 pub const GL_Q2_NW4: usize = HIDDEN_SIZE / 64;  // 104
 pub const GL_Q2_NB: usize = HIDDEN_SIZE / 32;   // 208
 pub const GL_Q2_DATA_BYTES: u64 = (GL_Q2_TILES * GL_Q2_NW4 * 32 * 16) as u64; // 336,207,872 B
@@ -346,6 +348,7 @@ pub enum GlKernelId {
     DfTreeBuild = 51,
     DfTreeAccept = 52,
     TreeKvCompact = 53,
+    PenUpdate = 54,
 }
 
 impl GlKernelId {
@@ -418,6 +421,16 @@ pub mod scratch {
     pub const SCALAR_RA_SRC_START: u64 = SCALARS + 4620; // u32 (first rejected spine node in DF_TAPS[32..63])
     pub const SCALAR_DF_BATCH_31: u64 = SCALARS + 4624;  // u32 (constant 31 for dual-block ReAnchor Q2 LM-head)
     pub const SCALAR_MB_LANE_B: u64 = SCALARS + 4640;    // u32[4] (4640..4656: per-lane batch 16|0 for MB Split-K GQA)
+    // Per-slot sampling config (32 B each):
+    //   [0..4] top_p (f32), [4..8] min_p (f32), [8..12] top_k (u32),
+    //   [12..16] presence_penalty (f32), [16..20] frequency_penalty (f32),
+    //   [20..24] _pad (u32), [24..32] pen_slot_ptr (u64, 0 = penalty disabled)
+    pub const SCALAR_SAMP_CFG: u64 = SCALARS + 4672;      // 32 B (4672..4704: active slot / tree16)
+    pub const SCALAR_SLOT_SAMP_CFG: u64 = SCALARS + 4704; // 16 * 32 B (4704..5216: per-lane MB)
+    pub const SCALAR_PEN_UPD_MODE: u64 = SCALARS + 5216;  // u32 (0 = zero slot, 1 = increment tokens)
+    pub const SCALAR_PEN_UPD_SLOT: u64 = SCALARS + 5220;  // u32 (active slot id)
+    pub const SCALAR_PEN_UPD_CNT: u64 = SCALARS + 5224;   // u32 (0..=16 token count)
+    pub const SCALAR_PEN_UPD_TOKS: u64 = SCALARS + 5232;  // u32[16] (5232..5296)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -925,6 +938,7 @@ pub struct PGlLmHeadSample1 {
     pub vocab_size: u32,
     pub hidden_size: u32,
     pub grid_x: u32,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -955,6 +969,7 @@ pub struct PGlMbLmHeadSample1 {
     pub vocab_size: u32,
     pub hidden_size: u32,
     pub grid_x: u32,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -1191,15 +1206,16 @@ pub struct PGlLmHeadScreen1Q2 {
     pub out_mult: f32,
     pub softcap: f32,
     pub fixed_cnt: u32,
-    pub mode: u32, // 0=target scalar, 1=mb per-slot, 2=df_top16 raw
+    pub mode: u32, // 0=target scalar, 1=mb per-slot, 2=df_top16 raw, 3=tree16 per-node
     pub num_tiles: u32,
     pub grid_x: u32,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PGlLmHeadRescoreNvfp4 {
-    pub out_a: u64, // mode 0/1: out_tok; mode 2: out_vals
+    pub out_a: u64, // mode 0/1/3: out_tok; mode 2: out_vals
     pub out_b: u64, // mode 2: out_ids
     pub cand_vals: u64,
     pub cand_ids: u64,
@@ -1218,6 +1234,19 @@ pub struct PGlLmHeadRescoreNvfp4 {
     pub flags_grid: u32,
     pub vocab_size: u32,
     pub hidden_size: u32,
+    pub samp_cfg_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlPenUpdate {
+    pub pen_counts: u64,
+    pub mode_ptr: u64,
+    pub slot_ptr: u64,
+    pub cnt_ptr: u64,
+    pub toks_ptr: u64,
+    pub vocab_size: u32,
+    pub slot_stride: u32,
 }
 
 #[inline]
@@ -1417,7 +1446,8 @@ mod tests {
         assert!(size_of::<PGlDfTreeBuild>() <= 128);
         assert!(size_of::<PGlDfTreeAccept>() <= 128);
         assert!(size_of::<PGlTreeKvCompact>() <= 128);
-        assert!(scratch::SCALAR_DF_BATCH_31 + 4 <= scratch::EMBED_BF16);
+        assert!(size_of::<PGlPenUpdate>() <= 128);
+        assert!(scratch::SCALAR_PEN_UPD_TOKS + 64 <= scratch::EMBED_BF16);
         assert!(scratch::DF_X + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_XN);
         assert!(scratch::DF_XN + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_CONV_COEFF);
         assert!(scratch::DF_CONV_COEFF + (32 * DF_CONV_PROJ_DIM * 4) as u64 <= scratch::DF_CONV_OUT);

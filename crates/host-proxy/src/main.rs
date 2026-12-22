@@ -21,10 +21,11 @@ use std::time::{Duration, Instant};
 
 use chaos_drv_ga102::gpu::{ChipId, card_name};
 use chaos_ipc::{GuestState, HostState, MIN_SHM_SIZE, Message, MsgType, ShmLayout};
+use inference::ipc::SamplingParams;
 
 use crate::model_store::{MappedModel, ShmClient};
 use crate::server::{ProxyMetrics, ServerState, run_http_server};
-use crate::tokenizer::{StreamDecoder, Tokenizer};
+use crate::tokenizer::{ChatDialect, StreamDecoder, Tokenizer};
 use crate::vision::{DEFAULT_VISION_MAX_PIXELS, VisionBackend};
 
 const DEFAULT_SHM_PATH: &str = "/dev/shm/chaos-ampere-ipc";
@@ -210,6 +211,41 @@ fn round_trip(
             return Err(format!("timed out waiting for reply to seq={}", req.seq));
         }
         std::hint::spin_loop();
+    }
+}
+
+fn env_f32(name: &str, default: f32, lo: f32, hi: f32) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= lo && *v <= hi)
+        .unwrap_or(default)
+}
+
+fn env_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+/// Official dialect-aware sampling defaults, overridable per-request and via env vars.
+/// - Muse Glimmer 1.5: temp=1.0, top_p=0.95, top_k=64, presence_penalty=0.0
+/// - Qwen4 thinking:   temp=1.0, top_p=0.95, top_k=20, presence_penalty=0.0
+/// - MistralV7:        temp=0.7, top_p=0.95, top_k=0,  presence_penalty=0.0
+fn default_sampling_for_dialect(dialect: ChatDialect) -> SamplingParams {
+    let (def_temp, def_top_p, def_top_k) = match dialect {
+        ChatDialect::MuseGlimmer => (1.0f32, 0.95f32, 64u32),
+        ChatDialect::Qwen4 => (1.0f32, 0.95f32, 20u32),
+        ChatDialect::MistralV7 => (0.7f32, 0.95f32, 0u32),
+    };
+    SamplingParams {
+        temperature: env_f32("CHAOS_DEFAULT_TEMP", def_temp, 0.0, 10.0),
+        top_p: env_f32("CHAOS_DEFAULT_TOP_P", def_top_p, 1e-4, 1.0),
+        top_k: env_u32("CHAOS_DEFAULT_TOP_K", def_top_k),
+        min_p: env_f32("CHAOS_DEFAULT_MIN_P", 0.0, 0.0, 1.0),
+        presence_penalty: env_f32("CHAOS_PRESENCE_PENALTY", 0.0, -2.0, 2.0),
+        frequency_penalty: env_f32("CHAOS_FREQUENCY_PENALTY", 0.0, -2.0, 2.0),
     }
 }
 
@@ -467,6 +503,7 @@ fn cmd_generate(
         )],
         cfg.enable_thinking,
         None,
+        None,
         &[],
     );
     eprintln!("[gen]  prompt tokens ({}): {:?}", toks.len(), toks);
@@ -474,7 +511,14 @@ fn cmd_generate(
         .header()
         .map(|h| h.ple_eos_token_id)
         .unwrap_or_else(|| tokenizer.eos_token_id());
-    if let Err(e) = client.reset_session(cfg.temp, 42, cfg.loop_depth) {
+    if let Err(e) = client.reset_session(
+        SamplingParams {
+            temperature: cfg.temp,
+            ..SamplingParams::default()
+        },
+        42,
+        cfg.loop_depth,
+    ) {
         eprintln!("reset failed: {e}");
         return ExitCode::FAILURE;
     }
@@ -642,9 +686,32 @@ fn main() -> ExitCode {
                     digit0,
                     Arc::clone(&metrics),
                 );
+                let default_sampling = default_sampling_for_dialect(tokenizer.dialect());
+                let max_gen_tokens = env_u32("CHAOS_MAX_GEN_TOKENS", 65_536).clamp(1, 131_072);
+                let max_thinking_tokens = env_u32("CHAOS_MAX_THINKING_TOKENS", 16_384);
+                let loop_guard_enabled = std::env::var("CHAOS_LOOP_GUARD")
+                    .ok()
+                    .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+                    .unwrap_or(true);
+                eprintln!(
+                    "[http] defaults: temp={:.2} top_p={:.2} top_k={} min_p={:.3} pres={:.2} freq={:.2} max_gen={} max_think={} loop_guard={}",
+                    default_sampling.temperature,
+                    default_sampling.top_p,
+                    default_sampling.top_k,
+                    default_sampling.min_p,
+                    default_sampling.presence_penalty,
+                    default_sampling.frequency_penalty,
+                    max_gen_tokens,
+                    max_thinking_tokens,
+                    loop_guard_enabled,
+                );
                 let state = Arc::new(ServerState {
                     model_name: cfg.model_name,
                     default_loop_depth: cfg.loop_depth,
+                    default_sampling,
+                    max_gen_tokens,
+                    max_thinking_tokens,
+                    loop_guard_enabled,
                     vram_mib,
                     prefix_slots,
                     max_seq_len,

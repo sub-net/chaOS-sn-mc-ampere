@@ -419,7 +419,7 @@ def main() -> int:
         cu.func("k_gl_lm_head_screen1_q2"), (q_gx, 1, 1), (128, 1, 1),
         [dq_cval, dq_cid, dq_xi, dq_xd, dq_xs, dq_wq, dq_sc, dq_b1, dq_invt, dq_seed,
          ctypes.c_float(1.0), ctypes.c_float(0.0), ctypes.c_uint32(1), ctypes.c_uint32(0),
-         ctypes.c_uint32(q_tiles), ctypes.c_uint32(q_gx)],
+         ctypes.c_uint32(q_tiles), ctypes.c_uint32(q_gx), ctypes.c_uint64(0)],
     )
     cu.sync()
     cval_h = np.empty((q_gx * 2,), dtype=np.float32)
@@ -1290,7 +1290,7 @@ def main() -> int:
     fn_q2 = cu.func("k_gl_lm_head_screen1_q2")
     q2_args = [dq_cval, dq_cid, dq_xi, dq_xd, dq_xs, dq_wq, dq_sc, dq_scnt, dq_invt, dq_seed,
                ctypes.c_float(1.0), ctypes.c_float(0.0), ctypes.c_uint32(16), ctypes.c_uint32(0),
-               ctypes.c_uint32(q_full_tiles), ctypes.c_uint32(q_full_gx)]
+               ctypes.c_uint32(q_full_tiles), ctypes.c_uint32(q_full_gx), ctypes.c_uint64(0)]
     for _ in range(5): cu.launch(fn_q2, (q_full_gx, 1, 1), (128, 1, 1), q2_args)
     cu.sync()
     t0 = time.perf_counter()
@@ -1299,7 +1299,7 @@ def main() -> int:
     q2_us = (time.perf_counter() - t0) * 1e6 / 20
     q2_args32 = [dq_cval, dq_cid, dq_xi, dq_xd, dq_xs, dq_wq, dq_sc, dq_scnt, dq_invt, dq_seed,
                  ctypes.c_float(1.0), ctypes.c_float(0.0), ctypes.c_uint32(32), ctypes.c_uint32(1),
-                 ctypes.c_uint32(q_full_tiles), ctypes.c_uint32(q_full_gx)]
+                 ctypes.c_uint32(q_full_tiles), ctypes.c_uint32(q_full_gx), ctypes.c_uint64(0)]
     for _ in range(5): cu.launch(fn_q2, (q_full_gx, 1, 1), (128, 1, 1), q2_args32)
     cu.sync()
     t0 = time.perf_counter()
