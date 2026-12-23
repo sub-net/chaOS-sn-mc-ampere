@@ -1363,12 +1363,14 @@ impl Scheduler {
                         *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
                         *p_next_idx = end;
                         if next_cp == Some(end) {
+                            let is_sys = aj.job.split_points.first().copied() == Some(end);
                             let _ = self.client.save_prefix_checkpoint_from_slot(
                                 aj.slot_id,
                                 &aj.committed_tokens,
                                 aj.job.loop_depth,
                                 aj.prev2,
                                 aj.prev1,
+                                is_sys,
                             );
                             *cp_idx += 1;
                         }
@@ -1418,12 +1420,14 @@ impl Scheduler {
                             };
                             *p_next_idx = end;
                             if next_cp == Some(end) {
+                                let is_sys = aj.job.split_points.first().copied() == Some(end);
                                 let _ = self.client.save_prefix_checkpoint_from_slot(
                                     aj.slot_id,
                                     &aj.committed_tokens,
                                     aj.job.loop_depth,
                                     aj.prev2,
                                     aj.prev1,
+                                    is_sys,
                                 );
                                 *cp_idx += 1;
                             }
@@ -1680,7 +1684,12 @@ impl Scheduler {
                     && aj.committed_tokens.len() >= 64
                 {
                     let _ = self.client.save_prefix_checkpoint_from_slot(
-                        aj.slot_id, &aj.committed_tokens, aj.job.loop_depth, aj.prev2, aj.prev1,
+                        aj.slot_id,
+                        &aj.committed_tokens,
+                        aj.job.loop_depth,
+                        aj.prev2,
+                        aj.prev1,
+                        false,
                     );
                 }
                 if fin.reason != "error" && fin.reason != "abort" {

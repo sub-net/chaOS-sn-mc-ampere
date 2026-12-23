@@ -5629,7 +5629,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_lm_head_screen1_q2(
         uint32_t tk;
         const uint8_t* pptr = nullptr;
         if (mode != 2u && samp_cfg_ptr != nullptr) {
-            const uint32_t* cfg = samp_cfg_ptr + ((mode == 1u) ? (tid * 8u) : 0u);
+            const uint32_t cfg_idx = (mode == 1u) ? tid : ((mode == 4u) ? (tid >> 4) : 0u);
+            const uint32_t* cfg = samp_cfg_ptr + (cfg_idx * 8u);
             gl_load_samp_cfg(cfg, tp, mp, tk, pp, fp, pptr);
         } else {
             tp = 1.0f; mp = 0.0f; tk = 0u; pp = 0.0f; fp = 0.0f;
@@ -5642,8 +5643,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_lm_head_screen1_q2(
     __syncthreads();
 
     const bool per_node_ts = (mode == 1u || mode == 3u);
-    const float base_it = (!per_node_ts && inv_temp_ptr != nullptr) ? gl_ld_f32_coh(inv_temp_ptr) : 0.0f;
-    const uint64_t base_sd = (!per_node_ts && seed_ptr != nullptr) ? gl_ld_u64_coh(seed_ptr) : 0ULL;
+    const bool pair_lane_ts = (mode == 4u);
+    const float base_it = (!per_node_ts && !pair_lane_ts && inv_temp_ptr != nullptr) ? gl_ld_f32_coh(inv_temp_ptr) : 0.0f;
+    const uint64_t base_sd = (!per_node_ts && !pair_lane_ts && seed_ptr != nullptr) ? gl_ld_u64_coh(seed_ptr) : 0ULL;
 
     constexpr uint32_t GL_Q2_NW4 = 104u;
     constexpr uint32_t NW = 26u; // 104 / 4 warps exact!
@@ -5845,7 +5847,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_lm_head_screen1_q2(
                         + (sm_red[2][lc][lane] + sm_red[3][lc][lane]);
                 const float it = per_node_ts
                                ? ((inv_temp_ptr != nullptr) ? gl_ld_f32_coh(inv_temp_ptr + col) : 0.0f)
-                               : base_it;
+                               : (pair_lane_ts
+                                  ? ((inv_temp_ptr != nullptr) ? gl_ld_f32_coh(inv_temp_ptr + (col >> 4)) : 0.0f)
+                                  : base_it);
                 const uint8_t* pen = sm_pen[col];
                 const bool use_trunc = (it > 0.0f) && (sm_trunc[col] != 0u);
                 if (pen != nullptr) {
@@ -5854,14 +5858,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_lm_head_screen1_q2(
                     if (it > 0.0f && !use_trunc) {
                         const uint64_t sd = per_node_ts
                             ? gl_ld_u64_coh(seed_ptr + col)
-                            : (base_sd ^ ((uint64_t)col * 0x517CC1B727220A95ULL));
+                            : (pair_lane_ts
+                               ? (gl_ld_u64_coh(seed_ptr + (col >> 4)) ^ ((uint64_t)(col & 15u) * 0x517CC1B727220A95ULL))
+                               : (base_sd ^ ((uint64_t)col * 0x517CC1B727220A95ULL)));
                         v = v * it + gl_gumbel_noise(sd, row);
                     }
                 } else if (it > 0.0f && !use_trunc) {
                     v = gl_softcap_logit(v, out_mult, softcap);
                     const uint64_t sd = per_node_ts
                         ? gl_ld_u64_coh(seed_ptr + col)
-                        : (base_sd ^ ((uint64_t)col * 0x517CC1B727220A95ULL));
+                        : (pair_lane_ts
+                           ? (gl_ld_u64_coh(seed_ptr + (col >> 4)) ^ ((uint64_t)(col & 15u) * 0x517CC1B727220A95ULL))
+                           : (base_sd ^ ((uint64_t)col * 0x517CC1B727220A95ULL)));
                     v = v * it + gl_gumbel_noise(sd, row);
                 }
 #pragma unroll
@@ -6105,16 +6113,22 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_gl_lm_head_rescore_nvfp4(
     const uint32_t n_blk32 = hidden_size >> 5;
     const float out_scale = xsc * w_s2;
     const bool per_node_ts = (mode == 1u || mode == 3u);
+    const bool pair_lane_ts = (mode == 4u);
     const float inv_temp = (inv_temp_ptr == nullptr) ? 0.0f
-                         : (per_node_ts ? gl_ld_f32_coh(inv_temp_ptr + s) : gl_ld_f32_coh(inv_temp_ptr));
+                         : (per_node_ts ? gl_ld_f32_coh(inv_temp_ptr + s)
+                                        : (pair_lane_ts ? gl_ld_f32_coh(inv_temp_ptr + (s >> 4))
+                                                        : gl_ld_f32_coh(inv_temp_ptr)));
     const uint64_t seed = (seed_ptr == nullptr) ? 0ULL
                         : (per_node_ts ? gl_ld_u64_coh(seed_ptr + s)
-                                       : (gl_ld_u64_coh(seed_ptr) ^ ((uint64_t)s * 0x517CC1B727220A95ULL)));
+                                       : (pair_lane_ts
+                                          ? (gl_ld_u64_coh(seed_ptr + (s >> 4)) ^ ((uint64_t)(s & 15u) * 0x517CC1B727220A95ULL))
+                                          : (gl_ld_u64_coh(seed_ptr) ^ ((uint64_t)s * 0x517CC1B727220A95ULL))));
     float cfg_top_p = 1.0f, cfg_min_p = 0.0f, cfg_pres = 0.0f, cfg_freq = 0.0f;
     uint32_t cfg_top_k = 0u;
     const uint8_t* cfg_pen_ptr = nullptr;
     if (mode != 2u && samp_cfg_ptr != nullptr) {
-        const uint32_t* cfg = samp_cfg_ptr + ((mode == 1u) ? (s * 8u) : 0u);
+        const uint32_t cfg_idx = (mode == 1u) ? s : ((mode == 4u) ? (s >> 4) : 0u);
+        const uint32_t* cfg = samp_cfg_ptr + (cfg_idx * 8u);
         gl_load_samp_cfg(cfg, cfg_top_p, cfg_min_p, cfg_top_k, cfg_pres, cfg_freq, cfg_pen_ptr);
     }
     const bool use_trunc = (mode != 2u) && (inv_temp > 0.0f)
