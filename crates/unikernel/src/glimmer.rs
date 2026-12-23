@@ -2718,7 +2718,7 @@ impl GlimmerEngine {
                 hidden_size: HIDDEN_SIZE as u32,
                 vocab_size: VOCAB_SIZE as u32,
             },
-            false,
+            true,
         )?;
         self.record_target_layers(hdr, body_kind, max_b, b_ptr, pos_ptr, true)?;
         self.end_pdl_slice(start)
@@ -2798,7 +2798,7 @@ impl GlimmerEngine {
                 hidden_size: HIDDEN_SIZE as u32,
                 _pad: 0,
             },
-            false,
+            true,
         )?;
         self.push_k(
             GlKernelId::LmHeadScreen1Q2,
@@ -2874,7 +2874,7 @@ impl GlimmerEngine {
             sb + scratch::SCALAR_MB_COMMIT_POS + off,
             DF_BLOCK_SIZE as u32,
             false,
-            lane_idx == 0,
+            true,
         )?;
         self.end_pdl_slice(start)
     }
@@ -2897,7 +2897,7 @@ impl GlimmerEngine {
             sb + scratch::SCALAR_MB_DF_POS + off,
             sb + scratch::SCALAR_MB_DF_POS + off,
             sb + scratch::SCALAR_MB_DF_SLOT + off,
-            lane_idx == 0,
+            true,
         )?;
         self.push_k(
             GlKernelId::KvCopy,
@@ -2946,7 +2946,7 @@ impl GlimmerEngine {
                 hidden_size: HIDDEN_SIZE as u32,
                 _pad: 0,
             },
-            false,
+            true,
         )?;
         self.push_k(
             GlKernelId::LmHeadScreen1Q2,
@@ -3033,7 +3033,7 @@ impl GlimmerEngine {
                 rank: DF_SEL_RANK as u32,
                 _pad: 0,
             },
-            false,
+            true,
         )?;
         self.push_k(
             GlKernelId::DfPairScores,
