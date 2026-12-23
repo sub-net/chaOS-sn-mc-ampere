@@ -431,6 +431,12 @@ pub mod scratch {
     pub const SCALAR_PEN_UPD_SLOT: u64 = SCALARS + 5220;  // u32 (active slot id)
     pub const SCALAR_PEN_UPD_CNT: u64 = SCALARS + 5224;   // u32 (0..=16 token count)
     pub const SCALAR_PEN_UPD_TOKS: u64 = SCALARS + 5232;  // u32[16] (5232..5296)
+    // Batched paired-32 + multi-lane MB-DF16 Phase 3 scalars (5296..5604):
+    pub const SCALAR_MB_OUT_TOK: u64 = SCALARS + 5296;    // u32[64] (5296..5552: 4 lanes x 16 target tokens)
+    pub const SCALAR_SAMPLE_CNT_HI: u64 = SCALARS + 5552; // u32 (16 or 32 for upper pair lanes 2..3)
+    pub const SCALAR_MB_COMMIT_SLOT: u64 = SCALARS + 5556;// u32[4] (5556..5572: per-lane active slot ID)
+    pub const SCALAR_MB_COMMIT_B: u64 = SCALARS + 5572;   // u32[4] (5572..5588: per-lane accept count)
+    pub const SCALAR_MB_COMMIT_POS: u64 = SCALARS + 5588; // u32[4] (5588..5604: per-lane start pos)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -1449,7 +1455,7 @@ mod tests {
         assert!(size_of::<PGlDfTreeAccept>() <= 128);
         assert!(size_of::<PGlTreeKvCompact>() <= 128);
         assert!(size_of::<PGlPenUpdate>() <= 128);
-        assert!(scratch::SCALAR_PEN_UPD_TOKS + 64 <= scratch::EMBED_BF16);
+        assert!(scratch::SCALAR_MB_COMMIT_POS + 16 <= scratch::EMBED_BF16);
         assert!(scratch::DF_X + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_XN);
         assert!(scratch::DF_XN + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_CONV_COEFF);
         assert!(scratch::DF_CONV_COEFF + (32 * DF_CONV_PROJ_DIM * 4) as u64 <= scratch::DF_CONV_OUT);

@@ -193,9 +193,9 @@ pub struct GlimmerEngine {
     g_mb_verify16: GraphSlice,
     g_df16_tail_commit: GraphSlice,
     g_mb_lane_copy: [GraphSlice; 3],
-    g_mb_taps_copy: [GraphSlice; 3],
     g_mb_lm_pair32_lo: GraphSlice,
     g_mb_lm_pair32_hi: GraphSlice,
+    g_mb_df_commit: [GraphSlice; GL_MB_DF16_MAX_LANES],
     g_vis_encode: GraphSlice,
     g_pen_update: GraphSlice,
     // ReAnchor slot ownership tracking (zero SCALAR_RA_LEN on any slot switch / prefill / reset)
@@ -317,9 +317,9 @@ impl GlimmerEngine {
             g_mb_verify16: GraphSlice::default(),
             g_df16_tail_commit: GraphSlice::default(),
             g_mb_lane_copy: [GraphSlice::default(); 3],
-            g_mb_taps_copy: [GraphSlice::default(); 3],
             g_mb_lm_pair32_lo: GraphSlice::default(),
             g_mb_lm_pair32_hi: GraphSlice::default(),
+            g_mb_df_commit: [GraphSlice::default(); GL_MB_DF16_MAX_LANES],
             g_vis_encode: GraphSlice::default(),
             g_pen_update: GraphSlice::default(),
             last_df16_slot: None,
@@ -1704,6 +1704,31 @@ impl GlimmerEngine {
         max_b: u32,
         use_pf_gemm: bool,
     ) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.record_df_commit_ops_at(
+            hdr,
+            sb + scratch::DF_TAPS,
+            sb + scratch::SCALAR_ACTIVE_SLOT,
+            batch_ptr,
+            pos_ptr,
+            max_b,
+            use_pf_gemm,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_df_commit_ops_at(
+        &mut self,
+        hdr: &GlimmerHeader,
+        taps_va: u64,
+        active_slot_ptr: u64,
+        batch_ptr: u64,
+        pos_ptr: u64,
+        max_b: u32,
+        use_pf_gemm: bool,
+        first_pdl_wait: bool,
+    ) -> Result<(), ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let dfh = &hdr.dflash2;
@@ -1717,12 +1742,12 @@ impl GlimmerEngine {
                 out_data: sb + scratch::ACT_NVFP4_DATA,
                 out_scales: sb + scratch::ACT_NVFP4_SC,
                 out_s2: sb + scratch::ACT_NVFP4_S2,
-                x_f32: sb + scratch::DF_TAPS,
+                x_f32: taps_va,
                 batch_ptr,
                 k_in: taps_k,
                 x_stride: taps_k,
             },
-            true,
+            first_pdl_wait,
         )?;
         let (fc_sk, fc_gz) = if use_pf_gemm {
             (1u32, max_b.div_ceil(16))
@@ -1830,7 +1855,7 @@ impl GlimmerEngine {
                     k_norm_w: wb + dlo.k_norm,
                     pos_ptr,
                     batch_ptr,
-                    active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                    active_slot_ptr,
                     ring_slot_stride: DF_RING_SLOT_BYTES,
                     ra_len_ptr: 0,
                     commit_only: 1,
@@ -2571,37 +2596,22 @@ impl GlimmerEngine {
         self.end_pdl_slice(start)
     }
 
-    /// GPU-to-GPU copy of lane `lane_idx` (`1..=3`) slice of `DF_TAPS` only (skips `NORM_OUT` when paired-32 LM-head is active).
-    fn record_mb_taps_copy_graph(&mut self, lane_idx: usize) -> Result<GraphSlice, ExecError> {
-        let sb = self.scratch_va;
-        let taps_u32 = (DF_BLOCK_SIZE * 5 * HIDDEN_SIZE) as u64;
-        let taps_bytes = taps_u32 * 4;
-        let start = self.begin_pdl_slice();
-        self.push_k(
-            GlKernelId::KvCopy,
-            [(taps_u32.div_ceil(1024) as u32).min(1024), 1, 1],
-            [256, 1, 1],
-            &PGlKvCopy {
-                dst: sb + scratch::DF_TAPS,
-                src: sb + scratch::DF_TAPS + (lane_idx as u64) * taps_bytes,
-                num_u32: taps_u32,
-            },
-            false,
-        )?;
-        self.end_pdl_slice(start)
-    }
-
-    /// Paired-32 Basalt Q2 LM-head + exact NVFP4 rescore for 1..=2 MB-DF16 lanes (`16` or `32` tokens)
-    /// reading the 400.8 MiB Q2 matrix ONCE for 2 lanes (`mode = 4`), writing `SCALAR_TREE_OUT_TOK[0..32]`.
+    /// Paired-32 Basalt Q2 LM-head + exact NVFP4 rescore for 1..=2 MB-DF16 lanes (`16` or `32` tokens),
+    /// reading the 400.8 MiB Q2 matrix ONCE per 2 lanes (`mode = 4`) and writing contiguous `SCALAR_MB_OUT_TOK`.
     fn record_mb_lm_pair32_graph(
         &mut self,
         hdr: &GlimmerHeader,
-        norm_tok_offset: usize,
+        is_hi: bool,
     ) -> Result<GraphSlice, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
+        let norm_tok_offset = if is_hi { 32usize } else { 0usize };
         let x_ptr = sb + scratch::NORM_OUT + ((norm_tok_offset * HIDDEN_SIZE) as u64) * 4;
-        let scnt_ptr = sb + scratch::SCALAR_SAMPLE_CNT;
+        let scnt_ptr = sb + if is_hi { scratch::SCALAR_SAMPLE_CNT_HI } else { scratch::SCALAR_SAMPLE_CNT };
+        let invt_ptr = sb + scratch::SCALAR_SLOT_INV_TEMP + if is_hi { 8 } else { 0 };
+        let seed_ptr = sb + scratch::SCALAR_SLOT_SEED + if is_hi { 16 } else { 0 };
+        let cfg_ptr = sb + scratch::SCALAR_SLOT_SAMP_CFG + if is_hi { 64 } else { 0 };
+        let out_ptr = sb + scratch::SCALAR_MB_OUT_TOK + if is_hi { 128 } else { 0 };
         let start = self.begin_pdl_slice();
         self.push_k(
             GlKernelId::Q2QuantX,
@@ -2620,7 +2630,7 @@ impl GlimmerEngine {
                 hidden_size: HIDDEN_SIZE as u32,
                 _pad: 0,
             },
-            true,
+            !is_hi,
         )?;
         self.push_k(
             GlKernelId::LmHeadScreen1Q2,
@@ -2635,15 +2645,15 @@ impl GlimmerEngine {
                 wq: self.lm_head_q2_va,
                 sc: self.lm_head_q2_sc_va,
                 sample_cnt_ptr: scnt_ptr,
-                inv_temp_ptr: sb + scratch::SCALAR_SLOT_INV_TEMP,
-                seed_ptr: sb + scratch::SCALAR_SLOT_SEED,
+                inv_temp_ptr: invt_ptr,
+                seed_ptr,
                 out_mult: OUTPUT_MULTIPLIER,
                 softcap: LOGIT_SOFTCAP,
                 fixed_cnt: 0,
                 mode: 4,
                 num_tiles: GL_Q2_TILES as u32,
                 grid_x: LM_HEAD_GRID,
-                samp_cfg_ptr: sb + scratch::SCALAR_SLOT_SAMP_CFG,
+                samp_cfg_ptr: cfg_ptr,
             },
             true,
         )?;
@@ -2652,7 +2662,7 @@ impl GlimmerEngine {
             [32, 1, 1],
             [512, 1, 1],
             &PGlLmHeadRescoreNvfp4 {
-                out_a: sb + scratch::SCALAR_TREE_OUT_TOK,
+                out_a: out_ptr,
                 out_b: 0,
                 cand_vals: sb + scratch::Q2_CAND32_VAL,
                 cand_ids: sb + scratch::Q2_CAND32_ID,
@@ -2662,17 +2672,41 @@ impl GlimmerEngine {
                 q2_bad: sb + scratch::Q2_X32_BAD,
                 batch_ptr: 0,
                 sample_cnt_ptr: scnt_ptr,
-                inv_temp_ptr: sb + scratch::SCALAR_SLOT_INV_TEMP,
-                seed_ptr: sb + scratch::SCALAR_SLOT_SEED,
+                inv_temp_ptr: invt_ptr,
+                seed_ptr,
                 w_s2: hdr.lm_head_s2,
                 out_mult: OUTPUT_MULTIPLIER,
                 softcap: LOGIT_SOFTCAP,
                 flags_grid: pack_gl_rescore_flags(0, 0, 4, LM_HEAD_GRID),
                 vocab_size: VOCAB_SIZE as u32,
                 hidden_size: HIDDEN_SIZE as u32,
-                samp_cfg_ptr: sb + scratch::SCALAR_SLOT_SAMP_CFG,
+                samp_cfg_ptr: cfg_ptr,
             },
             true,
+        )?;
+        self.end_pdl_slice(start)
+    }
+
+    /// Direct per-lane DFlash-2 commit slice reading `DF_TAPS[lane_idx]` in-place (zero `KvCopy`)
+    /// so all active MB-DF16 lanes commit in a single chained GPU submit.
+    fn record_mb_df_commit_graph(
+        &mut self,
+        hdr: &GlimmerHeader,
+        lane_idx: usize,
+    ) -> Result<GraphSlice, ExecError> {
+        let sb = self.scratch_va;
+        let taps_bytes = (DF_BLOCK_SIZE * 5 * HIDDEN_SIZE * 4) as u64;
+        let off = (lane_idx as u64) * 4;
+        let start = self.begin_pdl_slice();
+        self.record_df_commit_ops_at(
+            hdr,
+            sb + scratch::DF_TAPS + (lane_idx as u64) * taps_bytes,
+            sb + scratch::SCALAR_MB_COMMIT_SLOT + off,
+            sb + scratch::SCALAR_MB_COMMIT_B + off,
+            sb + scratch::SCALAR_MB_COMMIT_POS + off,
+            DF_BLOCK_SIZE as u32,
+            false,
+            lane_idx == 0,
         )?;
         self.end_pdl_slice(start)
     }
@@ -3031,11 +3065,13 @@ impl GlimmerEngine {
             self.g_df16_tail_commit = self.record_df16_tail_commit_graph(hdr)?;
             for li in 1..GL_MB_DF16_MAX_LANES {
                 self.g_mb_lane_copy[li - 1] = self.record_mb_lane_copy_graph(li)?;
-                self.g_mb_taps_copy[li - 1] = self.record_mb_taps_copy_graph(li)?;
+            }
+            for li in 0..GL_MB_DF16_MAX_LANES {
+                self.g_mb_df_commit[li] = self.record_mb_df_commit_graph(hdr, li)?;
             }
             if self.lm_head_q2_va != 0 {
-                self.g_mb_lm_pair32_lo = self.record_mb_lm_pair32_graph(hdr, 0)?;
-                self.g_mb_lm_pair32_hi = self.record_mb_lm_pair32_graph(hdr, 32)?;
+                self.g_mb_lm_pair32_lo = self.record_mb_lm_pair32_graph(hdr, false)?;
+                self.g_mb_lm_pair32_hi = self.record_mb_lm_pair32_graph(hdr, true)?;
             }
         }
 
@@ -4073,113 +4109,123 @@ impl GlimmerEngine {
             4_000_000_000,
         )?;
 
-        // Phase 3: Batched paired-32 Q2 LM-head (reads 400.8 MiB Q2 once per 2 lanes!) + exact NVFP4 rescore + DFlash-2 commit
+        // Phase 3: Single-submit batched paired-32 Q2 LM-head + single-submit zero-copy DFlash-2 ring commit!
         let mut accepts = [0u8; 4];
         let mut out_all = [0u32; 64];
         if self.lm_head_q2_va != 0 && self.g_mb_lm_pair32_lo.pb_bytes != 0 {
-            let mut pair_idx = 0usize;
-            while pair_idx < l_cnt {
-                let n_pair = (l_cnt - pair_idx).min(2);
-                let pair_toks = (n_pair * DF_BLOCK_SIZE) as u32;
-                let mut invt_buf = [0u8; 8];
-                let mut seed_buf = [0u8; 16];
-                let mut cfg_buf = [0u8; 64];
-                for p in 0..n_pair {
-                    let sid = sids[pair_idx + p];
-                    let s = self.active_slots[sid];
-                    invt_buf[p * 4..p * 4 + 4].copy_from_slice(&s.inv_temp.to_le_bytes());
-                    seed_buf[p * 8..p * 8 + 8].copy_from_slice(&s.rng_seed.to_le_bytes());
-                    let c = s.encode_samp_cfg(self.pen_counts_va, sid);
-                    cfg_buf[p * 32..p * 32 + 32].copy_from_slice(&c);
-                }
-                let scnt_bytes = pair_toks.to_le_bytes();
+            let lo_toks = (l_cnt.min(2) * DF_BLOCK_SIZE) as u32;
+            let hi_toks = (l_cnt.saturating_sub(2) * DF_BLOCK_SIZE) as u32;
+            let mut invt_buf = [0u8; 16];
+            let mut seed_buf = [0u8; 32];
+            let mut cfg_buf = [0u8; 128];
+            for li in 0..l_cnt {
+                let sid = sids[li];
+                let s = self.active_slots[sid];
+                invt_buf[li * 4..li * 4 + 4].copy_from_slice(&s.inv_temp.to_le_bytes());
+                seed_buf[li * 8..li * 8 + 8].copy_from_slice(&s.rng_seed.to_le_bytes());
+                let c = s.encode_samp_cfg(self.pen_counts_va, sid);
+                cfg_buf[li * 32..li * 32 + 32].copy_from_slice(&c);
+            }
+            let lo_b = lo_toks.to_le_bytes();
+            let hi_b = hi_toks.to_le_bytes();
+            if hi_toks > 0 {
                 self.rt.upload_vram_dma_batch(
                     bar0,
                     bar1,
                     &[
-                        (self.scratch_va + scratch::SCALAR_SAMPLE_CNT, &scnt_bytes),
-                        (self.scratch_va + scratch::SCALAR_SLOT_INV_TEMP, &invt_buf[..n_pair * 4]),
-                        (self.scratch_va + scratch::SCALAR_SLOT_SEED, &seed_buf[..n_pair * 8]),
-                        (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &cfg_buf[..n_pair * 32]),
+                        (self.scratch_va + scratch::SCALAR_SAMPLE_CNT, &lo_b),
+                        (self.scratch_va + scratch::SCALAR_SAMPLE_CNT_HI, &hi_b),
+                        (self.scratch_va + scratch::SCALAR_SLOT_INV_TEMP, &invt_buf[..l_cnt * 4]),
+                        (self.scratch_va + scratch::SCALAR_SLOT_SEED, &seed_buf[..l_cnt * 8]),
+                        (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &cfg_buf[..l_cnt * 32]),
                     ],
                 )?;
-                let g_lm = if pair_idx == 0 {
-                    self.g_mb_lm_pair32_lo
-                } else {
-                    self.g_mb_lm_pair32_hi
-                };
-                total_dt += self.rt.submit_slices_and_wait(bar0, bar1, &[g_lm], 2_000_000_000)?;
-                let mut raw = [0u8; 32 * 4];
-                self.rt.download_vram_dma(
+                total_dt += self.rt.submit_slices_and_wait(
                     bar0,
                     bar1,
-                    self.scratch_va + scratch::SCALAR_TREE_OUT_TOK,
-                    &mut raw[..(pair_toks as usize) * 4],
+                    &[self.g_mb_lm_pair32_lo, self.g_mb_lm_pair32_hi],
+                    2_000_000_000,
                 )?;
-                for p in 0..n_pair {
-                    let li = pair_idx + p;
-                    let base = p * DF_BLOCK_SIZE;
-                    for k in 0..DF_BLOCK_SIZE {
-                        out_all[li * DF_BLOCK_SIZE + k] = u32::from_le_bytes(
-                            raw[(base + k) * 4..(base + k) * 4 + 4].try_into().unwrap(),
-                        );
-                    }
-                    let mut acc = 1u32;
-                    for k in 0..(DF_BLOCK_SIZE - 1) {
-                        if out_all[li * DF_BLOCK_SIZE + k] == lane_drafts[li][k + 1] {
-                            acc += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    accepts[li] = acc as u8;
-                }
-                pair_idx += 2;
+            } else {
+                self.rt.upload_vram_dma_batch(
+                    bar0,
+                    bar1,
+                    &[
+                        (self.scratch_va + scratch::SCALAR_SAMPLE_CNT, &lo_b),
+                        (self.scratch_va + scratch::SCALAR_SLOT_INV_TEMP, &invt_buf[..l_cnt * 4]),
+                        (self.scratch_va + scratch::SCALAR_SLOT_SEED, &seed_buf[..l_cnt * 8]),
+                        (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &cfg_buf[..l_cnt * 32]),
+                    ],
+                )?;
+                total_dt += self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.g_mb_lm_pair32_lo],
+                    2_000_000_000,
+                )?;
             }
+
+            let mut raw = [0u8; 64 * 4];
+            self.rt.download_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_MB_OUT_TOK,
+                &mut raw[..l_cnt * DF_BLOCK_SIZE * 4],
+            )?;
+            let mut commit_meta = [0u8; 48]; // SCALAR_MB_COMMIT_SLOT[4] + B[4] + POS[4]
+            let mut slot0_new_ctx: Option<[u8; 4]> = None;
+            for li in 0..l_cnt {
+                let base = li * DF_BLOCK_SIZE;
+                for k in 0..DF_BLOCK_SIZE {
+                    out_all[base + k] = u32::from_le_bytes(
+                        raw[(base + k) * 4..(base + k) * 4 + 4].try_into().unwrap(),
+                    );
+                }
+                let mut acc = 1u32;
+                for k in 0..(DF_BLOCK_SIZE - 1) {
+                    if out_all[base + k] == lane_drafts[li][k + 1] {
+                        acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+                accepts[li] = acc as u8;
+                let sid = sids[li];
+                let pos = positions[li];
+                commit_meta[li * 4..li * 4 + 4].copy_from_slice(&(sid as u32).to_le_bytes());
+                commit_meta[16 + li * 4..16 + li * 4 + 4].copy_from_slice(&acc.to_le_bytes());
+                commit_meta[32 + li * 4..32 + li * 4 + 4].copy_from_slice(&pos.to_le_bytes());
+                if sid == 0 {
+                    slot0_new_ctx = Some((pos + acc).to_le_bytes());
+                }
+            }
+            if let Some(ref ctx_b) = slot0_new_ctx {
+                self.rt.upload_vram_dma_batch(
+                    bar0,
+                    bar1,
+                    &[
+                        (self.scratch_va + scratch::SCALAR_MB_COMMIT_SLOT, &commit_meta),
+                        (self.scratch_va + scratch::SCALAR_DF_CTX_LEN, ctx_b),
+                    ],
+                )?;
+            } else {
+                self.rt.upload_vram_dma(
+                    bar0,
+                    bar1,
+                    self.scratch_va + scratch::SCALAR_MB_COMMIT_SLOT,
+                    &commit_meta,
+                )?;
+            }
+            total_dt += self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &self.g_mb_df_commit[..l_cnt],
+                2_000_000_000,
+            )?;
             for li in 0..l_cnt {
                 let sid = sids[li];
                 let pos = positions[li];
                 let acc = accepts[li] as u32;
-                let sid_b = (sid as u32).to_le_bytes();
-                let mut cbuf = [0u8; 8];
-                cbuf[0..4].copy_from_slice(&acc.to_le_bytes());
-                cbuf[4..8].copy_from_slice(&pos.to_le_bytes());
-                let new_ctx = (pos + acc).to_le_bytes();
-                if sid == 0 {
-                    self.rt.upload_vram_dma_batch(
-                        bar0,
-                        bar1,
-                        &[
-                            (self.scratch_va + scratch::SCALAR_ACTIVE_SLOT, &sid_b),
-                            (self.scratch_va + scratch::SCALAR_DF_COMMIT_B, &cbuf),
-                            (self.scratch_va + scratch::SCALAR_DF_CTX_LEN, &new_ctx),
-                        ],
-                    )?;
-                } else {
-                    self.rt.upload_vram_dma_batch(
-                        bar0,
-                        bar1,
-                        &[
-                            (self.scratch_va + scratch::SCALAR_ACTIVE_SLOT, &sid_b),
-                            (self.scratch_va + scratch::SCALAR_DF_COMMIT_B, &cbuf),
-                        ],
-                    )?;
-                }
-                if li == 0 {
-                    total_dt += self.rt.submit_slices_and_wait(
-                        bar0,
-                        bar1,
-                        &[self.g_df_commit_b16],
-                        2_000_000_000,
-                    )?;
-                } else {
-                    total_dt += self.rt.submit_slices_and_wait(
-                        bar0,
-                        bar1,
-                        &[self.g_mb_taps_copy[li - 1], self.g_df_commit_b16],
-                        2_000_000_000,
-                    )?;
-                }
                 self.active_slots[sid].pos = pos + acc;
                 self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(16);
                 self.inc_pen_tokens(
