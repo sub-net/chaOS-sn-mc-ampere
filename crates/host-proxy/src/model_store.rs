@@ -3608,13 +3608,31 @@ fn refresh_ddr5_mirror_or_covered(
         })
 }
 
+/// Returns true only when Linux `/sys/kernel/mm/transparent_hugepage/defrag` is non-blocking
+/// (`[never]` or `[defer]`). On default `[madvise]` / `[defer+madvise]` / `[always]` hosts
+/// with large model page cache, `MADV_HUGEPAGE` triggers synchronous direct memory compaction
+/// inside page faults (+100–200 ms stalls per park buffer).
+fn parse_thp_defrag_nonblocking(defrag_line: &str) -> bool {
+    defrag_line.contains("[never]") || defrag_line.contains("[defer]")
+}
+
+#[cfg(target_os = "linux")]
+fn thp_madvise_is_nonblocking() -> bool {
+    static SAFE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SAFE.get_or_init(|| {
+        std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+            .map(|s| parse_thp_defrag_nonblocking(&s))
+            .unwrap_or(false)
+    })
+}
+
 /// Hint Linux Transparent Huge Pages (`MADV_HUGEPAGE`, 2 MiB faults instead of 4 KiB) on fresh
-/// multi-megabyte park buffers so first-touch page faults do not stall VRAM->DDR5 export.
+/// multi-megabyte park buffers only when THP defrag is non-blocking (`defer` or `never`).
 #[cfg(target_os = "linux")]
 fn hint_hugepage_buf(buf: &mut Vec<u8>) {
     const THP_MIN_BYTES: usize = 2 * 1024 * 1024;
     let cap = buf.capacity();
-    if cap < THP_MIN_BYTES {
+    if cap < THP_MIN_BYTES || !thp_madvise_is_nonblocking() {
         return;
     }
     let base = buf.as_mut_ptr() as usize;
@@ -3948,6 +3966,13 @@ mod prefix_eviction_tests {
         assert!(mirrored.is_system_prefix);
         // Uncached prefix still requires export.
         assert!(!refresh_ddr5_mirror_or_covered(&mut cache2, &[70, 80], 2, 100, 1, false));
+
+        // THP MADV_HUGEPAGE only fires when kernel defrag is non-blocking ([never] or [defer]).
+        assert!(parse_thp_defrag_nonblocking("always defer defer+madvise madvise [never]\n"));
+        assert!(parse_thp_defrag_nonblocking("always [defer] defer+madvise madvise never\n"));
+        assert!(!parse_thp_defrag_nonblocking("always defer defer+madvise [madvise] never\n"));
+        assert!(!parse_thp_defrag_nonblocking("always defer [defer+madvise] madvise never\n"));
+        assert!(!parse_thp_defrag_nonblocking("[always] defer defer+madvise madvise never\n"));
     }
 
     #[test]
