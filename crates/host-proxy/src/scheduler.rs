@@ -289,10 +289,11 @@ fn emit_prefill_first_token(
     true
 }
 
-/// Target GPU time for an interleaved `B0` prefill chunk while decoders are streaming (400 ms on GA102).
-/// Calibrated to GA102 `Nvfp4GemmPf` (`BM=128`): `B=256` runs ~218 ms (~1,177 tok/s) at <24k and
-/// ~310-370 ms (~750-850 tok/s) at 60-100k, avoiding the `B=96` 25% tile-waste cliff (~464 tok/s).
-const B0_TARGET_NS: u64 = 400_000_000;
+/// Target GPU time for an interleaved `B0` prefill chunk while decoders are streaming (450 ms on GA102).
+/// Calibrated to GA102 `Nvfp4GemmPf` (`BM=128`): `B=384` (`3 * BM=128`) runs ~360-405 ms (~1,000-1,035 tok/s,
+/// +7-9% over `B=256`'s 949 tok/s p50) at <65k, stepping down to `B=256` (~270-370 ms) and `B=128` on overrun,
+/// avoiding the `B=96` 25% tile-waste cliff (~464 tok/s).
+const B0_TARGET_NS: u64 = 450_000_000;
 /// GPU time quantum per `Case B` decode round after a `B0` prefill chunk (105 ms on GA102):
 /// yields 2 rounds after a ~220 ms `B=256` chunk and 3 rounds after a ~330 ms deep-context chunk
 /// (~30 tok/s live stream during concurrent prefill while keeping ~600-850 tok/s wall prefill).
@@ -310,8 +311,8 @@ const B0_MAX_FAST_CHAIN: u32 = 4;
 /// Maximum consecutive fast-hit preemptions before serving one chunk of the FIFO head.
 const B0_MAX_FAST_PREEMPTS: u32 = 16;
 
-/// Context-aware `pf_large` chunk budget (GA102 `BM=128` aligned): keeps `B=256` across normal
-/// streaming concurrency (`~1,177 tok/s` at <24k, `~800 tok/s` at 70k) and only steps down to
+/// Context-aware `pf_large` chunk budget (GA102 `BM=128` aligned): runs `B=384` under 65k when
+/// within `B0_TARGET_NS`, steps down to `B=256` on overrun or at `>=65k`, and only drops to
 /// `B=128` (never `96`) when a deep-context (`>=65k`) chunk exceeds `B0_TARGET_NS`.
 #[inline]
 fn b0_tc_chunk_cap(
@@ -324,7 +325,7 @@ fn b0_tc_chunk_cap(
         return pf_cap;
     }
     let ctx_cap = if next_idx < 65_536 {
-        256
+        if last_over_budget { 256 } else { 384 }
     } else if last_over_budget {
         128
     } else {
@@ -907,6 +908,7 @@ impl Scheduler {
                 (0, job.eos_id, job.eos_id, 0, 0)
             }
         };
+        self.client.log_prefix_miss_diag(&job.prompt_tokens, job.loop_depth, cached);
         let checkpoints = if job.vision.is_none() {
             self.client.plan_prefix_checkpoints(
                 start_idx,
@@ -1371,6 +1373,7 @@ impl Scheduler {
                                 aj.prev2,
                                 aj.prev1,
                                 is_sys,
+                                false,
                             );
                             *cp_idx += 1;
                         }
@@ -1428,6 +1431,7 @@ impl Scheduler {
                                     aj.prev2,
                                     aj.prev1,
                                     is_sys,
+                                    false,
                                 );
                                 *cp_idx += 1;
                             }
@@ -1690,6 +1694,7 @@ impl Scheduler {
                         aj.prev2,
                         aj.prev1,
                         false,
+                        true,
                     );
                 }
                 if fin.reason != "error" && fin.reason != "abort" {
@@ -1758,8 +1763,8 @@ mod tests {
     #[test]
     fn context_aware_chunk_scales_down_with_cached_kv_and_overrun() {
         assert_eq!(b0_tc_chunk_cap(512, 65_536, false, true), 512);
-        assert_eq!(b0_tc_chunk_cap(512, 0, true, false), 256);
-        assert_eq!(b0_tc_chunk_cap(512, 16_384, true, false), 256);
+        assert_eq!(b0_tc_chunk_cap(512, 0, true, false), 384);
+        assert_eq!(b0_tc_chunk_cap(512, 16_384, true, false), 384);
         assert_eq!(b0_tc_chunk_cap(512, 32_768, true, true), 256);
         assert_eq!(b0_tc_chunk_cap(512, 65_536, true, false), 256);
         assert_eq!(b0_tc_chunk_cap(512, 65_536, true, true), 128);
