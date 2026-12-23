@@ -73,6 +73,7 @@ GLIMMER_KERNEL_NAMES = [
     "k_gl_df_tree_accept",
     "k_gl_tree_kv_compact",
     "k_gl_pen_update",
+    "k_gl_nvfp4_gemm_mb64",
 ]
 
 
@@ -221,7 +222,7 @@ def main() -> int:
             raise RuntimeError(f"Non-zero spill/stack kernels: {detail}")
 
         buf = bytearray(code_cursor)
-        struct.pack_into("<8sII", buf, 0, b"CHGLKERN", 10, len(GLIMMER_KERNEL_NAMES))
+        struct.pack_into("<8sII", buf, 0, b"CHGLKERN", 11, len(GLIMMER_KERNEL_NAMES))
         for i, (off, sz, regs, bar, smem) in enumerate(entries):
             struct.pack_into("<IIHBxI", buf, 16 + i * 16, off, sz, regs, bar, smem)
         for off, code in blobs:

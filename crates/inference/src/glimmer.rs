@@ -25,8 +25,8 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 10;
-pub const NUM_KERNELS: usize = 55;
+pub const KERNEL_VERSION: u32 = 11;
+pub const NUM_KERNELS: usize = 56;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -349,6 +349,7 @@ pub enum GlKernelId {
     DfTreeAccept = 52,
     TreeKvCompact = 53,
     PenUpdate = 54,
+    Nvfp4GemmMb64 = 55,
 }
 
 impl GlKernelId {

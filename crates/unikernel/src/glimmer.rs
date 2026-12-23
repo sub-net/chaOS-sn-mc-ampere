@@ -128,6 +128,7 @@ enum BodyKind {
     Decode1,
     Verify16,
     Verify16Tree,
+    MbVerify16B32,
     MbVerify16,
     PrefillB128,
     PrefillB256,
@@ -190,6 +191,7 @@ pub struct GlimmerEngine {
     g_df_commit_pf: GraphSlice,
     g_df16_spec: GraphSlice,
     g_df16_draft_only: GraphSlice,
+    g_mb_verify16_b32: GraphSlice,
     g_mb_verify16: GraphSlice,
     g_df16_tail_commit: GraphSlice,
     g_mb_lane_copy: [GraphSlice; 3],
@@ -318,6 +320,7 @@ impl GlimmerEngine {
             g_df_commit_pf: GraphSlice::default(),
             g_df16_spec: GraphSlice::default(),
             g_df16_draft_only: GraphSlice::default(),
+            g_mb_verify16_b32: GraphSlice::default(),
             g_mb_verify16: GraphSlice::default(),
             g_df16_tail_commit: GraphSlice::default(),
             g_mb_lane_copy: [GraphSlice::default(); 3],
@@ -733,8 +736,11 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::MultiBatch => {
-                    // GA102 sm_86: 2-stage cp.async W4A16 HMMA.16816 at exact GA102 B=16 ridge point!
+                BodyKind::Verify16
+                | BodyKind::Verify16Tree
+                | BodyKind::MbVerify16B32
+                | BodyKind::MultiBatch => {
+                    // GA102 sm_86: 2-stage cp.async W4A16 HMMA.16816 (supports B<=32 via is_b32!)
                     self.push_k(
                         GlKernelId::Nvfp4W4a16GemmB16,
                         [(QKVG_DIM as u32).div_ceil(64), 1, 1],
@@ -753,7 +759,29 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::PrefillB128 | BodyKind::PrefillB256 | BodyKind::Prefill | BodyKind::MbVerify16 => {
+                BodyKind::MbVerify16 => {
+                    // GA102 sm_86: BM=64xBN=64 4-CTA/SM W4A16 GEMM (136 CTAs on 82 SMs, 0% wasted warps!)
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmMb64,
+                        [(QKVG_DIM as u32).div_ceil(64), max_b.div_ceil(64), 1],
+                        [128, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::QKVG_OUT,
+                            x_data: qkvg_x_va,
+                            x_scales: 0,
+                            x_s2: 0,
+                            w_data: wb + l.w_qkvg_data,
+                            w_scales: wb + l.w_qkvg_scale,
+                            batch_ptr,
+                            n_out: QKVG_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                            w_s2: l.w_qkvg_s2,
+                            out_stride: qkvg_stride,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::PrefillB128 | BodyKind::PrefillB256 | BodyKind::Prefill => {
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
                         [(QKVG_DIM as u32).div_ceil(128), max_b.div_ceil(128), 1],
@@ -961,7 +989,7 @@ impl GlimmerEngine {
                         )?;
                     }
                 }
-                BodyKind::MbVerify16 => {
+                BodyKind::MbVerify16 | BodyKind::MbVerify16B32 => {
                     self.push_k(
                         GlKernelId::MbQkNormRopeCache,
                         [34, max_b, 1],
@@ -985,7 +1013,12 @@ impl GlimmerEngine {
                     // cuts long-context Global KV traffic 8x and saturates all 82 SMs (32 splits).
                     // Inactive lanes have SCALAR_MB_LANE_B[lane] == 0 and return immediately.
                     let ver_splits: u32 = if is_swa != 0 { 8 } else { 32 };
-                    for lane in 0..GL_MB_DF16_MAX_LANES {
+                    let n_lanes = if kind == BodyKind::MbVerify16B32 {
+                        2
+                    } else {
+                        GL_MB_DF16_MAX_LANES
+                    };
+                    for lane in 0..n_lanes {
                         let lane_tok_off = (lane * DF_BLOCK_SIZE) as u64;
                         let lane_b_ptr = sb + scratch::SCALAR_MB_LANE_B + (lane as u64) * 4;
                         let lane_pos_ptr = sb + scratch::SCALAR_MB_VER_POS + lane_tok_off * 4;
@@ -1096,7 +1129,10 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::MultiBatch => {
+                BodyKind::Verify16
+                | BodyKind::Verify16Tree
+                | BodyKind::MbVerify16B32
+                | BodyKind::MultiBatch => {
                     let o_f16 = true;
                     let o_sk = 3u32; // 312 CTAs = 1.90 waves on RTX 3090 (82 SMs x 2)!
                     self.push_k(
@@ -1117,14 +1153,33 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::PrefillB128
-                | BodyKind::PrefillB256
-                | BodyKind::Prefill
-                | BodyKind::MbVerify16 => {
+                BodyKind::MbVerify16 => {
+                    // BM=64xBN=64 with Split-K=3 -> 312 CTAs (4 CTAs/SM), split_k_stride = 64 * HIDDEN_SIZE.
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmMb64,
+                        [(HIDDEN_SIZE as u32).div_ceil(64), max_b.div_ceil(64), 3],
+                        [128, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::DELTA,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: 0,
+                            x_s2: 0,
+                            w_data: wb + l.w_o_data,
+                            w_scales: wb + l.w_o_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: Q_DIM as u32,
+                            w_s2: l.w_o_s2,
+                            out_stride: (HIDDEN_SIZE as u32) | X_F16_FLAG,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::PrefillB128 | BodyKind::PrefillB256 | BodyKind::Prefill => {
                     // Pre-scaled FP16 (x*0.25f) fused directly inside GqaPrefill / GqaReduceGate epilogue!
-                    // Split-K=3 for B<=128 (PrefillB128 + MbVerify16: 156 CTAs -> 1.70x faster w_o!) and Split-K=2 for B<=256.
+                    // Split-K=3 for B<=128 (156 CTAs -> 1.70x faster w_o!) and Split-K=2 for B<=256.
                     let pf_sk = match kind {
-                        BodyKind::PrefillB128 | BodyKind::MbVerify16 => 3u32,
+                        BodyKind::PrefillB128 => 3u32,
                         BodyKind::PrefillB256 => 2u32,
                         _ => 1u32,
                     };
@@ -1174,6 +1229,7 @@ impl GlimmerEngine {
                     split_k_cnt: match kind {
                         BodyKind::Verify16
                         | BodyKind::Verify16Tree
+                        | BodyKind::MbVerify16B32
                         | BodyKind::MultiBatch
                         | BodyKind::PrefillB128
                         | BodyKind::MbVerify16 => 3,
@@ -1184,7 +1240,9 @@ impl GlimmerEngine {
                         BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::MultiBatch => {
                             (16 * HIDDEN_SIZE) as u32
                         }
-                        BodyKind::PrefillB128 | BodyKind::MbVerify16 => (128 * HIDDEN_SIZE) as u32,
+                        BodyKind::MbVerify16B32 => (32 * HIDDEN_SIZE) as u32,
+                        BodyKind::MbVerify16 => (64 * HIDDEN_SIZE) as u32,
+                        BodyKind::PrefillB128 => (128 * HIDDEN_SIZE) as u32,
                         BodyKind::PrefillB256 => (256 * HIDDEN_SIZE) as u32,
                         _ => 0,
                     },
@@ -1247,9 +1305,17 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::MultiBatch => {
+                BodyKind::Verify16
+                | BodyKind::Verify16Tree
+                | BodyKind::MbVerify16B32
+                | BodyKind::MultiBatch => {
                     let mlp_f16 = true;
                     let down_sk = 3u32; // 312 CTAs = 1.90 waves on RTX 3090 (82 SMs x 2), exact 78/3=26 blk/CTA!
+                    let ffn_f16_va = if kind == BodyKind::MbVerify16B32 {
+                        sb + scratch::FFN_ACT
+                    } else {
+                        sb + scratch::ACT_NVFP4_DATA
+                    };
                     self.push_k(
                         GlKernelId::Nvfp4W4a16GemmB16,
                         [(GATE_UP_DIM as u32).div_ceil(64), 1, 1],
@@ -1273,7 +1339,7 @@ impl GlimmerEngine {
                         [256, 1, 1],
                         &PGlSwigluQuantNvfp4 {
                             out_f32: sb + scratch::FFN_ACT,
-                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_data: ffn_f16_va,
                             out_scales: sb + scratch::ACT_NVFP4_SC,
                             out_s2: sb + scratch::ACT_NVFP4_S2,
                             gate_up_f32: sb + scratch::GATE_UP_OUT,
@@ -1289,7 +1355,7 @@ impl GlimmerEngine {
                         [256, 1, 1],
                         &PGlNvfp4W4a16GemmB16 {
                             out_f32: sb + scratch::DELTA,
-                            x_f32: if mlp_f16 { sb + scratch::ACT_NVFP4_DATA } else { sb + scratch::FFN_ACT },
+                            x_f32: if mlp_f16 { ffn_f16_va } else { sb + scratch::FFN_ACT },
                             w_data: wb + l.w_down_data,
                             w_scales: wb + l.w_down_scale,
                             batch_ptr,
@@ -1301,12 +1367,65 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::PrefillB128
-                | BodyKind::PrefillB256
-                | BodyKind::Prefill
-                | BodyKind::MbVerify16 => {
+                BodyKind::MbVerify16 => {
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmMb64,
+                        [(GATE_UP_DIM as u32).div_ceil(64), max_b.div_ceil(64), 1],
+                        [128, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::GATE_UP_OUT,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: 0,
+                            x_s2: 0,
+                            w_data: wb + l.w_gu_data,
+                            w_scales: wb + l.w_gu_scale,
+                            batch_ptr,
+                            n_out: GATE_UP_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                            w_s2: l.w_gu_s2,
+                            out_stride: (GATE_UP_DIM as u32) | X_F16_FLAG,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::SwigluQuantNvfp4,
+                        [max_b, 4, 1],
+                        [256, 1, 1],
+                        &PGlSwigluQuantNvfp4 {
+                            out_f32: sb + scratch::FFN_ACT,
+                            out_data: sb + scratch::FFN_ACT,
+                            out_scales: 0,
+                            out_s2: 0,
+                            gate_up_f32: sb + scratch::GATE_UP_OUT,
+                            batch_ptr,
+                            inter_size: INTERMEDIATE_SIZE as u32,
+                            write_nvfp4: 2,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmMb64,
+                        [(HIDDEN_SIZE as u32).div_ceil(64), max_b.div_ceil(64), 3],
+                        [128, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::DELTA,
+                            x_data: sb + scratch::FFN_ACT,
+                            x_scales: 0,
+                            x_s2: 0,
+                            w_data: wb + l.w_down_data,
+                            w_scales: wb + l.w_down_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: INTERMEDIATE_SIZE as u32,
+                            w_s2: l.w_down_s2,
+                            out_stride: (HIDDEN_SIZE as u32) | X_F16_FLAG,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::PrefillB128 | BodyKind::PrefillB256 | BodyKind::Prefill => {
                     let pf_sk = match kind {
-                        BodyKind::PrefillB128 | BodyKind::MbVerify16 => 3u32,
+                        BodyKind::PrefillB128 => 3u32,
                         BodyKind::PrefillB256 => 2u32,
                         _ => 1u32,
                     };
@@ -1404,6 +1523,7 @@ impl GlimmerEngine {
                     split_k_cnt: match kind {
                         BodyKind::Verify16
                         | BodyKind::Verify16Tree
+                        | BodyKind::MbVerify16B32
                         | BodyKind::MultiBatch
                         | BodyKind::PrefillB128
                         | BodyKind::MbVerify16 => 3,
@@ -1414,7 +1534,9 @@ impl GlimmerEngine {
                         BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::MultiBatch => {
                             (16 * HIDDEN_SIZE) as u32
                         }
-                        BodyKind::PrefillB128 | BodyKind::MbVerify16 => (128 * HIDDEN_SIZE) as u32,
+                        BodyKind::MbVerify16B32 => (32 * HIDDEN_SIZE) as u32,
+                        BodyKind::MbVerify16 => (64 * HIDDEN_SIZE) as u32,
+                        BodyKind::PrefillB128 => (128 * HIDDEN_SIZE) as u32,
                         BodyKind::PrefillB256 => (256 * HIDDEN_SIZE) as u32,
                         _ => 0,
                     },
@@ -2558,15 +2680,28 @@ impl GlimmerEngine {
         self.end_pdl_slice(start)
     }
 
-    /// Batched 52-layer target verification across `B = L*16 <= 64` tokens (`L = 2..4` concurrent slots).
-    /// Reads the 15.4 GiB NVFP4 backbone ONCE via `Nvfp4GemmPf` (`BM=128, BN=128`) and routes per-token
-    /// attention through `MbQkNormRopeCache` + `MbVerGqa`.
-    fn record_mb_verify16_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
+    /// Batched 52-layer target verification across `B = L*16` tokens (`L = 2` via `MbVerify16B32`
+    /// `W4A16` `BN=64, BK=256`, or `L = 3..4` via `MbVerify16` `BM=64xBN=64` 4-CTA/SM GEMM).
+    /// Reads draft token IDs directly from `SCALAR_MB_DRAFT_IDS` so Phase 1 -> 2 -> 3a chain in 1 submit.
+    fn record_mb_verify16_graph(
+        &mut self,
+        hdr: &GlimmerHeader,
+        b32_only: bool,
+    ) -> Result<GraphSlice, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let b_ptr = sb + scratch::SCALAR_BATCH;
         let pos_ptr = sb + scratch::SCALAR_POS;
-        let max_b = (GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE) as u32; // 64
+        let max_b = if b32_only {
+            (2 * DF_BLOCK_SIZE) as u32
+        } else {
+            (GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE) as u32
+        };
+        let body_kind = if b32_only {
+            BodyKind::MbVerify16B32
+        } else {
+            BodyKind::MbVerify16
+        };
         let start = self.begin_pdl_slice();
         self.push_k(
             GlKernelId::EmbedLookupNvfp4,
@@ -2574,7 +2709,7 @@ impl GlimmerEngine {
             [256, 1, 1],
             &PGlEmbedLookupNvfp4 {
                 out_f32: sb + scratch::RES,
-                tok_ids: sb + scratch::SCALAR_TOK_IDS,
+                tok_ids: sb + scratch::SCALAR_MB_DRAFT_IDS,
                 w_data: wb + hdr.embed_data_off,
                 w_scales: wb + hdr.embed_scale_off,
                 batch_ptr: b_ptr,
@@ -2583,9 +2718,9 @@ impl GlimmerEngine {
                 hidden_size: HIDDEN_SIZE as u32,
                 vocab_size: VOCAB_SIZE as u32,
             },
-            true,
+            false,
         )?;
-        self.record_target_layers(hdr, BodyKind::MbVerify16, max_b, b_ptr, pos_ptr, true)?;
+        self.record_target_layers(hdr, body_kind, max_b, b_ptr, pos_ptr, true)?;
         self.end_pdl_slice(start)
     }
 
@@ -2663,7 +2798,7 @@ impl GlimmerEngine {
                 hidden_size: HIDDEN_SIZE as u32,
                 _pad: 0,
             },
-            !is_hi,
+            false,
         )?;
         self.push_k(
             GlKernelId::LmHeadScreen1Q2,
@@ -3289,7 +3424,8 @@ impl GlimmerEngine {
 
             self.g_df16_spec = self.record_df16_spec_graph(hdr)?;
             self.g_df16_draft_only = self.record_df16_draft_graph(hdr)?;
-            self.g_mb_verify16 = self.record_mb_verify16_graph(hdr)?;
+            self.g_mb_verify16_b32 = self.record_mb_verify16_graph(hdr, true)?;
+            self.g_mb_verify16 = self.record_mb_verify16_graph(hdr, false)?;
             self.g_df16_tail_commit = self.record_df16_tail_commit_graph(hdr)?;
             for li in 1..GL_MB_DF16_MAX_LANES {
                 self.g_mb_lane_copy[li - 1] = self.record_mb_lane_copy_graph(li)?;
@@ -4263,228 +4399,152 @@ impl GlimmerEngine {
 
         let mut total_dt = 0u64;
         let mut lane_drafts = [[0u32; DF_BLOCK_SIZE]; GL_MB_DF16_MAX_LANES];
+        let mut accepts = [0u8; 4];
+        let mut out_all = [0u32; 64];
+        let verify_slice = if l_cnt == 2 && self.g_mb_verify16_b32.pb_bytes != 0 {
+            self.g_mb_verify16_b32
+        } else {
+            self.g_mb_verify16
+        };
 
-        // Phase 1: Single-submit batched 5L DFlash-2 draft + paired-30 Q2 LM-head (2x fewer Q2 sweeps!)
-        if self.lm_head_q2_va != 0 && self.g_mb_df_q2_pair_lo.pb_bytes != 0 {
+        // Fast path: chain Phase 1 (5L draft + paired-30 Q2 LM-head) -> Phase 2 (52L target verify
+        // reading SCALAR_MB_DRAFT_IDS directly via B=32 W4A16 or BM=64xBN=64) -> Phase 3a
+        // (paired-32 Q2 LM-head) in ONE GPU submit + ONE contiguous 564 B download, then 1 commit
+        // submit (4 -> 2 GPU submits per MB-DF16 step!).
+        if self.lm_head_q2_va != 0
+            && self.g_mb_df_q2_pair_lo.pb_bytes != 0
+            && self.g_mb_lm_pair32_lo.pb_bytes != 0
+        {
+            const OUT_TO_DRAFT_OFF: usize =
+                (scratch::SCALAR_MB_DRAFT_IDS - scratch::SCALAR_MB_OUT_TOK) as usize;
+            const _: () = assert!(
+                scratch::SCALAR_MB_DRAFT_IDS >= scratch::SCALAR_MB_OUT_TOK + 256
+                    && OUT_TO_DRAFT_OFF + 256 <= 640
+            );
+            let total_b = (l_cnt * DF_BLOCK_SIZE) as u32;
+            let total_b_bytes = total_b.to_le_bytes();
+            let lo_toks = (l_cnt.min(2) * DF_BLOCK_SIZE) as u32;
+            let hi_toks = (l_cnt.saturating_sub(2) * DF_BLOCK_SIZE) as u32;
+            let lo_b = lo_toks.to_le_bytes();
+            let hi_b = hi_toks.to_le_bytes();
+
             let mut df_meta = [0u8; 52]; // ANCHOR[4] + POS[4] + SLOT[4] + Q2_CNT_HI (1 u32)
             let mut invt_buf = [0u8; 16];
             let mut seed_buf = [0u8; 32];
             let mut cfg_buf = [0u8; 128];
+            let mut mb_meta = [0u8; 512]; // SCALAR_MB_VER_SLOTS (256 B) + SCALAR_MB_VER_POS (256 B)
+            let mut lane_b_buf = [0u8; GL_MB_DF16_MAX_LANES * 4];
             for li in 0..l_cnt {
                 let sid = sids[li];
+                let sid_u = sid as u32;
+                let base_pos = positions[li];
                 let s = self.active_slots[sid];
                 df_meta[li * 4..li * 4 + 4].copy_from_slice(&anchors[li].to_le_bytes());
-                df_meta[16 + li * 4..16 + li * 4 + 4].copy_from_slice(&positions[li].to_le_bytes());
-                df_meta[32 + li * 4..32 + li * 4 + 4].copy_from_slice(&(sid as u32).to_le_bytes());
+                df_meta[16 + li * 4..16 + li * 4 + 4].copy_from_slice(&base_pos.to_le_bytes());
+                df_meta[32 + li * 4..32 + li * 4 + 4].copy_from_slice(&sid_u.to_le_bytes());
                 invt_buf[li * 4..li * 4 + 4].copy_from_slice(&s.inv_temp.to_le_bytes());
                 seed_buf[li * 8..li * 8 + 8].copy_from_slice(&s.rng_seed.to_le_bytes());
                 let c = s.encode_samp_cfg(self.pen_counts_va, sid);
                 cfg_buf[li * 32..li * 32 + 32].copy_from_slice(&c);
+                lane_b_buf[li * 4..li * 4 + 4]
+                    .copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+                for k in 0..DF_BLOCK_SIZE {
+                    let idx = li * DF_BLOCK_SIZE + k;
+                    mb_meta[idx * 4..idx * 4 + 4].copy_from_slice(&sid_u.to_le_bytes());
+                    mb_meta[256 + idx * 4..256 + idx * 4 + 4]
+                        .copy_from_slice(&(base_pos + k as u32).to_le_bytes());
+                }
             }
             let hi_q2_cnt = (l_cnt.saturating_sub(2) * DF_NUM_DRAFTS) as u32;
             df_meta[48..52].copy_from_slice(&hi_q2_cnt.to_le_bytes());
-            self.rt.upload_vram_dma_batch(
-                bar0,
-                bar1,
-                &[
-                    (self.scratch_va + scratch::SCALAR_MB_DF_ANCHOR, &df_meta),
-                    (self.scratch_va + scratch::SCALAR_SLOT_INV_TEMP, &invt_buf[..l_cnt * 4]),
-                    (self.scratch_va + scratch::SCALAR_SLOT_SEED, &seed_buf[..l_cnt * 8]),
-                    (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &cfg_buf[..l_cnt * 32]),
-                ],
-            )?;
-            let mut p1_slices = [GraphSlice::default(); 10];
-            let mut ns = 0usize;
-            for li in 0..l_cnt {
-                p1_slices[ns] = self.g_mb_df_body[li];
-                ns += 1;
-            }
-            p1_slices[ns] = self.g_mb_df_q2_pair_lo;
-            ns += 1;
-            p1_slices[ns] = self.g_mb_df_sel[0];
-            ns += 1;
-            p1_slices[ns] = self.g_mb_df_sel[1];
-            ns += 1;
-            if l_cnt > 2 {
-                p1_slices[ns] = self.g_mb_df_q2_pair_hi;
-                ns += 1;
-                p1_slices[ns] = self.g_mb_df_sel[2];
-                ns += 1;
-                if l_cnt > 3 {
-                    p1_slices[ns] = self.g_mb_df_sel[3];
-                    ns += 1;
-                }
-            }
-            total_dt += self.rt.submit_slices_and_wait(
-                bar0,
-                bar1,
-                &p1_slices[..ns],
-                2_000_000_000,
-            )?;
-            let mut raw = [0u8; GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE * 4];
-            self.rt.download_vram_dma(
-                bar0,
-                bar1,
-                self.scratch_va + scratch::SCALAR_MB_DRAFT_IDS,
-                &mut raw[..l_cnt * DF_BLOCK_SIZE * 4],
-            )?;
-            for li in 0..l_cnt {
-                for k in 0..DF_BLOCK_SIZE {
-                    let idx = li * DF_BLOCK_SIZE + k;
-                    lane_drafts[li][k] =
-                        u32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap());
-                }
-            }
-        } else {
-            for li in 0..l_cnt {
-                let sid = sids[li];
-                let pos = positions[li];
-                let s = self.active_slots[sid];
-                let mut buf = [0u8; 108];
-                buf[0..4].copy_from_slice(&pos.to_le_bytes());
-                buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
-                buf[8..12].copy_from_slice(&s.inv_temp.to_le_bytes());
-                buf[16..24].copy_from_slice(&s.rng_seed.to_le_bytes());
-                buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
-                buf[96..100].copy_from_slice(&pos.to_le_bytes());
-                buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
-                let cfg = s.encode_samp_cfg(self.pen_counts_va, sid);
-                self.rt.upload_vram_dma_batch(
-                    bar0,
-                    bar1,
-                    &[
-                        (self.scratch_va + scratch::SCALARS, &buf),
-                        (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
-                    ],
-                )?;
-                total_dt += self.rt.submit_slices_and_wait(
-                    bar0,
-                    bar1,
-                    &[self.g_df16_draft_only],
-                    2_000_000_000,
-                )?;
-                let mut raw = [0u8; DF_BLOCK_SIZE * 4];
-                self.rt.download_vram_dma(
-                    bar0,
-                    bar1,
-                    self.scratch_va + scratch::SCALAR_DRAFT_IDS,
-                    &mut raw,
-                )?;
-                for k in 0..DF_BLOCK_SIZE {
-                    lane_drafts[li][k] = u32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap());
-                }
-            }
-        }
-
-        // Phase 2: Single batched 52-layer target verification across B = L*16 <= 64 tokens!
-        let total_b = (l_cnt * DF_BLOCK_SIZE) as u32;
-        let total_b_bytes = total_b.to_le_bytes();
-        let mut tok_buf = [0u8; GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE * 4];
-        let mut mb_meta = [0u8; 512]; // SCALAR_MB_VER_SLOTS (256 B) + SCALAR_MB_VER_POS (256 B)
-        let mut lane_b_buf = [0u8; GL_MB_DF16_MAX_LANES * 4];
-        for li in 0..l_cnt {
-            let sid_u = sids[li] as u32;
-            let base_pos = positions[li];
-            lane_b_buf[li * 4..li * 4 + 4].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
-            for k in 0..DF_BLOCK_SIZE {
-                let idx = li * DF_BLOCK_SIZE + k;
-                tok_buf[idx * 4..idx * 4 + 4].copy_from_slice(&lane_drafts[li][k].to_le_bytes());
-                mb_meta[idx * 4..idx * 4 + 4].copy_from_slice(&sid_u.to_le_bytes());
-                mb_meta[256 + idx * 4..256 + idx * 4 + 4]
-                    .copy_from_slice(&(base_pos + k as u32).to_le_bytes());
-            }
-        }
-        self.rt.upload_vram_dma_batch(
-            bar0,
-            bar1,
-            &[
-                (self.scratch_va + scratch::SCALAR_BATCH, &total_b_bytes),
-                (
-                    self.scratch_va + scratch::SCALAR_TOK_IDS,
-                    &tok_buf[..(total_b as usize) * 4],
-                ),
-                (self.scratch_va + scratch::SCALAR_MB_VER_SLOTS, &mb_meta),
-                (self.scratch_va + scratch::SCALAR_MB_LANE_B, &lane_b_buf),
-            ],
-        )?;
-        total_dt += self.rt.submit_slices_and_wait(
-            bar0,
-            bar1,
-            &[self.g_mb_verify16],
-            4_000_000_000,
-        )?;
-
-        // Phase 3: Single-submit batched paired-32 Q2 LM-head + single-submit zero-copy DFlash-2 ring commit!
-        let mut accepts = [0u8; 4];
-        let mut out_all = [0u32; 64];
-        if self.lm_head_q2_va != 0 && self.g_mb_lm_pair32_lo.pb_bytes != 0 {
-            let lo_toks = (l_cnt.min(2) * DF_BLOCK_SIZE) as u32;
-            let hi_toks = (l_cnt.saturating_sub(2) * DF_BLOCK_SIZE) as u32;
-            let mut invt_buf = [0u8; 16];
-            let mut seed_buf = [0u8; 32];
-            let mut cfg_buf = [0u8; 128];
-            for li in 0..l_cnt {
-                let sid = sids[li];
-                let s = self.active_slots[sid];
-                invt_buf[li * 4..li * 4 + 4].copy_from_slice(&s.inv_temp.to_le_bytes());
-                seed_buf[li * 8..li * 8 + 8].copy_from_slice(&s.rng_seed.to_le_bytes());
-                let c = s.encode_samp_cfg(self.pen_counts_va, sid);
-                cfg_buf[li * 32..li * 32 + 32].copy_from_slice(&c);
-            }
-            let lo_b = lo_toks.to_le_bytes();
-            let hi_b = hi_toks.to_le_bytes();
             if hi_toks > 0 {
                 self.rt.upload_vram_dma_batch(
                     bar0,
                     bar1,
                     &[
+                        (self.scratch_va + scratch::SCALAR_BATCH, &total_b_bytes),
                         (self.scratch_va + scratch::SCALAR_SAMPLE_CNT, &lo_b),
                         (self.scratch_va + scratch::SCALAR_SAMPLE_CNT_HI, &hi_b),
+                        (self.scratch_va + scratch::SCALAR_MB_DF_ANCHOR, &df_meta),
                         (self.scratch_va + scratch::SCALAR_SLOT_INV_TEMP, &invt_buf[..l_cnt * 4]),
                         (self.scratch_va + scratch::SCALAR_SLOT_SEED, &seed_buf[..l_cnt * 8]),
                         (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &cfg_buf[..l_cnt * 32]),
+                        (self.scratch_va + scratch::SCALAR_MB_VER_SLOTS, &mb_meta),
+                        (self.scratch_va + scratch::SCALAR_MB_LANE_B, &lane_b_buf),
                     ],
-                )?;
-                total_dt += self.rt.submit_slices_and_wait(
-                    bar0,
-                    bar1,
-                    &[self.g_mb_lm_pair32_lo, self.g_mb_lm_pair32_hi],
-                    2_000_000_000,
                 )?;
             } else {
                 self.rt.upload_vram_dma_batch(
                     bar0,
                     bar1,
                     &[
+                        (self.scratch_va + scratch::SCALAR_BATCH, &total_b_bytes),
                         (self.scratch_va + scratch::SCALAR_SAMPLE_CNT, &lo_b),
+                        (self.scratch_va + scratch::SCALAR_MB_DF_ANCHOR, &df_meta),
                         (self.scratch_va + scratch::SCALAR_SLOT_INV_TEMP, &invt_buf[..l_cnt * 4]),
                         (self.scratch_va + scratch::SCALAR_SLOT_SEED, &seed_buf[..l_cnt * 8]),
                         (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &cfg_buf[..l_cnt * 32]),
+                        (self.scratch_va + scratch::SCALAR_MB_VER_SLOTS, &mb_meta),
+                        (self.scratch_va + scratch::SCALAR_MB_LANE_B, &lane_b_buf),
                     ],
-                )?;
-                total_dt += self.rt.submit_slices_and_wait(
-                    bar0,
-                    bar1,
-                    &[self.g_mb_lm_pair32_lo],
-                    2_000_000_000,
                 )?;
             }
 
-            let mut raw = [0u8; 64 * 4];
+            let mut chain = [GraphSlice::default(); 13];
+            let mut ns = 0usize;
+            for li in 0..l_cnt {
+                chain[ns] = self.g_mb_df_body[li];
+                ns += 1;
+            }
+            chain[ns] = self.g_mb_df_q2_pair_lo;
+            ns += 1;
+            chain[ns] = self.g_mb_df_sel[0];
+            ns += 1;
+            chain[ns] = self.g_mb_df_sel[1];
+            ns += 1;
+            if l_cnt > 2 {
+                chain[ns] = self.g_mb_df_q2_pair_hi;
+                ns += 1;
+                chain[ns] = self.g_mb_df_sel[2];
+                ns += 1;
+                if l_cnt > 3 {
+                    chain[ns] = self.g_mb_df_sel[3];
+                    ns += 1;
+                }
+            }
+            chain[ns] = verify_slice;
+            ns += 1;
+            chain[ns] = self.g_mb_lm_pair32_lo;
+            ns += 1;
+            if hi_toks > 0 {
+                chain[ns] = self.g_mb_lm_pair32_hi;
+                ns += 1;
+            }
+            total_dt += self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &chain[..ns],
+                4_000_000_000,
+            )?;
+
+            let dl_len = OUT_TO_DRAFT_OFF + l_cnt * DF_BLOCK_SIZE * 4;
+            let mut raw = [0u8; OUT_TO_DRAFT_OFF + GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE * 4];
             self.rt.download_vram_dma(
                 bar0,
                 bar1,
                 self.scratch_va + scratch::SCALAR_MB_OUT_TOK,
-                &mut raw[..l_cnt * DF_BLOCK_SIZE * 4],
+                &mut raw[..dl_len],
             )?;
             let mut commit_meta = [0u8; 48]; // SCALAR_MB_COMMIT_SLOT[4] + B[4] + POS[4]
             let mut slot0_new_ctx: Option<[u8; 4]> = None;
             for li in 0..l_cnt {
                 let base = li * DF_BLOCK_SIZE;
                 for k in 0..DF_BLOCK_SIZE {
-                    out_all[base + k] = u32::from_le_bytes(
-                        raw[(base + k) * 4..(base + k) * 4 + 4].try_into().unwrap(),
-                    );
+                    let off = (base + k) * 4;
+                    out_all[base + k] = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+                    let doff = OUT_TO_DRAFT_OFF + off;
+                    lane_drafts[li][k] =
+                        u32::from_le_bytes(raw[doff..doff + 4].try_into().unwrap());
                 }
                 let mut acc = 1u32;
                 for k in 0..(DF_BLOCK_SIZE - 1) {
@@ -4541,6 +4601,85 @@ impl GlimmerEngine {
                 )?;
             }
         } else {
+            for li in 0..l_cnt {
+                let sid = sids[li];
+                let pos = positions[li];
+                let s = self.active_slots[sid];
+                let mut buf = [0u8; 108];
+                buf[0..4].copy_from_slice(&pos.to_le_bytes());
+                buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+                buf[8..12].copy_from_slice(&s.inv_temp.to_le_bytes());
+                buf[16..24].copy_from_slice(&s.rng_seed.to_le_bytes());
+                buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
+                buf[96..100].copy_from_slice(&pos.to_le_bytes());
+                buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
+                let cfg = s.encode_samp_cfg(self.pen_counts_va, sid);
+                self.rt.upload_vram_dma_batch(
+                    bar0,
+                    bar1,
+                    &[
+                        (self.scratch_va + scratch::SCALARS, &buf),
+                        (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+                    ],
+                )?;
+                total_dt += self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.g_df16_draft_only],
+                    2_000_000_000,
+                )?;
+                let mut raw = [0u8; DF_BLOCK_SIZE * 4];
+                self.rt.download_vram_dma(
+                    bar0,
+                    bar1,
+                    self.scratch_va + scratch::SCALAR_DRAFT_IDS,
+                    &mut raw,
+                )?;
+                for k in 0..DF_BLOCK_SIZE {
+                    lane_drafts[li][k] =
+                        u32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap());
+                }
+            }
+
+            let total_b = (l_cnt * DF_BLOCK_SIZE) as u32;
+            let total_b_bytes = total_b.to_le_bytes();
+            let mut tok_buf = [0u8; GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE * 4];
+            let mut mb_meta = [0u8; 512];
+            let mut lane_b_buf = [0u8; GL_MB_DF16_MAX_LANES * 4];
+            for li in 0..l_cnt {
+                let sid_u = sids[li] as u32;
+                let base_pos = positions[li];
+                lane_b_buf[li * 4..li * 4 + 4]
+                    .copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+                for k in 0..DF_BLOCK_SIZE {
+                    let idx = li * DF_BLOCK_SIZE + k;
+                    tok_buf[idx * 4..idx * 4 + 4]
+                        .copy_from_slice(&lane_drafts[li][k].to_le_bytes());
+                    mb_meta[idx * 4..idx * 4 + 4].copy_from_slice(&sid_u.to_le_bytes());
+                    mb_meta[256 + idx * 4..256 + idx * 4 + 4]
+                        .copy_from_slice(&(base_pos + k as u32).to_le_bytes());
+                }
+            }
+            self.rt.upload_vram_dma_batch(
+                bar0,
+                bar1,
+                &[
+                    (self.scratch_va + scratch::SCALAR_BATCH, &total_b_bytes),
+                    (
+                        self.scratch_va + scratch::SCALAR_MB_DRAFT_IDS,
+                        &tok_buf[..(total_b as usize) * 4],
+                    ),
+                    (self.scratch_va + scratch::SCALAR_MB_VER_SLOTS, &mb_meta),
+                    (self.scratch_va + scratch::SCALAR_MB_LANE_B, &lane_b_buf),
+                ],
+            )?;
+            total_dt += self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[verify_slice],
+                4_000_000_000,
+            )?;
+
             for li in 0..l_cnt {
                 let sid = sids[li];
                 let pos = positions[li];
