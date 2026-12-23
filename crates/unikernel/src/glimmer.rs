@@ -196,6 +196,10 @@ pub struct GlimmerEngine {
     g_mb_lm_pair32_lo: GraphSlice,
     g_mb_lm_pair32_hi: GraphSlice,
     g_mb_df_commit: [GraphSlice; GL_MB_DF16_MAX_LANES],
+    g_mb_df_body: [GraphSlice; GL_MB_DF16_MAX_LANES],
+    g_mb_df_q2_pair_lo: GraphSlice,
+    g_mb_df_q2_pair_hi: GraphSlice,
+    g_mb_df_sel: [GraphSlice; GL_MB_DF16_MAX_LANES],
     g_vis_encode: GraphSlice,
     g_pen_update: GraphSlice,
     // ReAnchor slot ownership tracking (zero SCALAR_RA_LEN on any slot switch / prefill / reset)
@@ -320,6 +324,10 @@ impl GlimmerEngine {
             g_mb_lm_pair32_lo: GraphSlice::default(),
             g_mb_lm_pair32_hi: GraphSlice::default(),
             g_mb_df_commit: [GraphSlice::default(); GL_MB_DF16_MAX_LANES],
+            g_mb_df_body: [GraphSlice::default(); GL_MB_DF16_MAX_LANES],
+            g_mb_df_q2_pair_lo: GraphSlice::default(),
+            g_mb_df_q2_pair_hi: GraphSlice::default(),
+            g_mb_df_sel: [GraphSlice::default(); GL_MB_DF16_MAX_LANES],
             g_vis_encode: GraphSlice::default(),
             g_pen_update: GraphSlice::default(),
             last_df16_slot: None,
@@ -1869,15 +1877,23 @@ impl GlimmerEngine {
         Ok(())
     }
 
-    /// Record the 5-layer DFlash-2 draft (`B_df = 16`, exact GA102 ridge point!) + Q2 top-16
-    /// + CandidateSelector Bayes-Optimal `B=16` Adaptive Tree (with Host Suffix Grafting) or linear walk.
-    fn record_df16_draft_ops(&mut self, hdr: &GlimmerHeader, use_tree: bool) -> Result<(), ExecError> {
+    /// Record the 5-layer DFlash-2 draft body (`DF_X` -> `DF_XN[0..16]`) using caller-supplied
+    /// per-lane scalar pointers so multi-batch Phase 1 can chain all lanes in one GPU submit.
+    #[allow(clippy::too_many_arguments)]
+    fn record_df16_body_ops_at(
+        &mut self,
+        hdr: &GlimmerHeader,
+        anchor_ptr: u64,
+        pos_ptr: u64,
+        ctx_len_ptr: u64,
+        active_slot_ptr: u64,
+        first_pdl_wait: bool,
+    ) -> Result<(), ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let dfh = &hdr.dflash2;
         let b_df: u32 = DF_BLOCK_SIZE as u32;
         let b_df_ptr = sb + scratch::SCALAR_DF_BATCH_16;
-        let pos_ptr = sb + scratch::SCALAR_POS;
 
         // 1. Initialize DF_X[0..15] from raw un-normed GPU NVFP4 embed_tokens
         self.push_k(
@@ -1886,7 +1902,7 @@ impl GlimmerEngine {
             [256, 1, 1],
             &PGlDfInitBlock {
                 x_out: sb + scratch::DF_X,
-                anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
+                anchor_ptr,
                 ra_meta_ptr: 0,
                 embed_data: wb + hdr.embed_data_off,
                 embed_scales: wb + hdr.embed_scale_off,
@@ -1895,7 +1911,7 @@ impl GlimmerEngine {
                 hidden_size: HIDDEN_SIZE as u32,
                 block_size: b_df,
             },
-            true,
+            first_pdl_wait,
         )?;
 
         // Initial layer-0 RMSNorm
@@ -1987,7 +2003,7 @@ impl GlimmerEngine {
                     k_norm_w: wb + dlo.k_norm,
                     pos_ptr,
                     batch_ptr: b_df_ptr,
-                    active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                    active_slot_ptr,
                     ring_slot_stride: DF_RING_SLOT_BYTES,
                     ra_len_ptr: 0,
                     commit_only: 0,
@@ -2007,8 +2023,8 @@ impl GlimmerEngine {
                     k_blk: sb + scratch::DF_K_BLK,
                     v_blk: sb + scratch::DF_V_BLK,
                     ring_layer: ring_va,
-                    ctx_len_ptr: sb + scratch::SCALAR_DF_CTX_LEN,
-                    active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                    ctx_len_ptr,
+                    active_slot_ptr,
                     ring_slot_stride: DF_RING_SLOT_BYTES,
                     ra_kv_layer: 0,
                     ra_len_ptr: 0,
@@ -2166,6 +2182,23 @@ impl GlimmerEngine {
                 true,
             )?;
         }
+        Ok(())
+    }
+
+    /// Record the 5-layer DFlash-2 draft (`B_df = 16`, exact GA102 ridge point!) + Q2 top-16
+    /// + CandidateSelector Bayes-Optimal `B=16` Adaptive Tree (with Host Suffix Grafting) or linear walk.
+    fn record_df16_draft_ops(&mut self, hdr: &GlimmerHeader, use_tree: bool) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let dfh = &hdr.dflash2;
+        self.record_df16_body_ops_at(
+            hdr,
+            sb + scratch::SCALAR_DF_ANCHOR,
+            sb + scratch::SCALAR_POS,
+            sb + scratch::SCALAR_DF_CTX_LEN,
+            sb + scratch::SCALAR_ACTIVE_SLOT,
+            true,
+        )?;
 
         // 3. Full-vocab top-16 (Basalt Q2 proxy + 100% exact NVFP4 rescore) + CandidateSelector
         let df_xn_slots = sb + scratch::DF_XN + (HIDDEN_SIZE as u64) * 4;
@@ -2711,6 +2744,201 @@ impl GlimmerEngine {
         self.end_pdl_slice(start)
     }
 
+    /// Per-lane 5L DFlash-2 draft body writing its 15 draft hidden states contiguously into
+    /// `NORM_OUT[lane_idx * 15 .. (lane_idx + 1) * 15]` for paired-30 Q2 LM-head screening.
+    fn record_mb_df_body_graph(
+        &mut self,
+        hdr: &GlimmerHeader,
+        lane_idx: usize,
+    ) -> Result<GraphSlice, ExecError> {
+        let sb = self.scratch_va;
+        let off = (lane_idx as u64) * 4;
+        let num_u32 = (DF_NUM_DRAFTS * HIDDEN_SIZE) as u64;
+        let lane_bytes = num_u32 * 4;
+        let start = self.begin_pdl_slice();
+        self.record_df16_body_ops_at(
+            hdr,
+            sb + scratch::SCALAR_MB_DF_ANCHOR + off,
+            sb + scratch::SCALAR_MB_DF_POS + off,
+            sb + scratch::SCALAR_MB_DF_POS + off,
+            sb + scratch::SCALAR_MB_DF_SLOT + off,
+            lane_idx == 0,
+        )?;
+        self.push_k(
+            GlKernelId::KvCopy,
+            [(num_u32.div_ceil(1024) as u32).min(1024), 1, 1],
+            [256, 1, 1],
+            &PGlKvCopy {
+                dst: sb + scratch::NORM_OUT + (lane_idx as u64) * lane_bytes,
+                src: sb + scratch::DF_XN + (HIDDEN_SIZE as u64) * 4,
+                num_u32,
+            },
+            true,
+        )?;
+        self.end_pdl_slice(start)
+    }
+
+    /// Paired-30 Basalt Q2 LM-head top-16 (`mode = 2`) for 1..=2 MB-DF16 draft lanes (`15` or `30`
+    /// tokens), reading the 400.8 MiB Q2 matrix ONCE per 2 lanes and writing `DF_CAND_{VAL,ID}[0..30]`.
+    fn record_mb_df_q2_pair_graph(
+        &mut self,
+        hdr: &GlimmerHeader,
+        is_hi: bool,
+    ) -> Result<GraphSlice, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let x_ptr = sb + scratch::NORM_OUT + if is_hi { (30 * HIDDEN_SIZE * 4) as u64 } else { 0 };
+        let (fixed_cnt, scnt_ptr) = if is_hi {
+            (0u32, sb + scratch::SCALAR_MB_DF_Q2_CNT_HI)
+        } else {
+            (30u32, 0u64)
+        };
+        let start = self.begin_pdl_slice();
+        self.push_k(
+            GlKernelId::Q2QuantX,
+            [30, 1, 1],
+            [256, 1, 1],
+            &PGlQ2QuantX {
+                q2_xi: sb + scratch::Q2_X32_I8,
+                q2_xd: sb + scratch::Q2_X32_D,
+                q2_xs: sb + scratch::Q2_X32_SUM,
+                q2_bad: sb + scratch::Q2_X32_BAD,
+                x_f32: x_ptr,
+                batch_ptr: 0,
+                sample_cnt_ptr: scnt_ptr,
+                fixed_cnt,
+                is_tail: 0,
+                hidden_size: HIDDEN_SIZE as u32,
+                _pad: 0,
+            },
+            false,
+        )?;
+        self.push_k(
+            GlKernelId::LmHeadScreen1Q2,
+            [LM_HEAD_GRID, 1, 1],
+            [128, 1, 1],
+            &PGlLmHeadScreen1Q2 {
+                cand_vals: sb + scratch::Q2_CAND32_VAL,
+                cand_ids: sb + scratch::Q2_CAND32_ID,
+                q2_xi: sb + scratch::Q2_X32_I8,
+                q2_xd: sb + scratch::Q2_X32_D,
+                q2_xs: sb + scratch::Q2_X32_SUM,
+                wq: self.lm_head_q2_va,
+                sc: self.lm_head_q2_sc_va,
+                sample_cnt_ptr: scnt_ptr,
+                inv_temp_ptr: 0,
+                seed_ptr: 0,
+                out_mult: 1.0,
+                softcap: 0.0,
+                fixed_cnt,
+                mode: 2,
+                num_tiles: GL_Q2_TILES as u32,
+                grid_x: LM_HEAD_GRID,
+                samp_cfg_ptr: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            GlKernelId::LmHeadRescoreNvfp4,
+            [30, 1, 1],
+            [512, 1, 1],
+            &PGlLmHeadRescoreNvfp4 {
+                out_a: sb + scratch::DF_CAND_VAL,
+                out_b: sb + scratch::DF_CAND_ID,
+                cand_vals: sb + scratch::Q2_CAND32_VAL,
+                cand_ids: sb + scratch::Q2_CAND32_ID,
+                x_f32: x_ptr,
+                w_data: wb + hdr.lm_head_data_off,
+                w_scales: wb + hdr.lm_head_scale_off,
+                q2_bad: sb + scratch::Q2_X32_BAD,
+                batch_ptr: 0,
+                sample_cnt_ptr: scnt_ptr,
+                inv_temp_ptr: 0,
+                seed_ptr: 0,
+                w_s2: hdr.lm_head_s2,
+                out_mult: 1.0,
+                softcap: 0.0,
+                flags_grid: pack_gl_rescore_flags(fixed_cnt, 0, 2, LM_HEAD_GRID),
+                vocab_size: VOCAB_SIZE as u32,
+                hidden_size: HIDDEN_SIZE as u32,
+                samp_cfg_ptr: 0,
+            },
+            true,
+        )?;
+        self.end_pdl_slice(start)
+    }
+
+    /// Per-lane DFlash-2 CandidateSelector + Zero-Entropy walk reading paired `DF_CAND_{VAL,ID}`
+    /// and writing `SCALAR_MB_DRAFT_IDS[lane_idx * 16 .. (lane_idx + 1) * 16]`.
+    fn record_mb_df_sel_graph(
+        &mut self,
+        hdr: &GlimmerHeader,
+        lane_idx: usize,
+    ) -> Result<GraphSlice, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let dfh = &hdr.dflash2;
+        let in_pair = lane_idx & 1;
+        let x_ptr = sb + scratch::NORM_OUT + ((lane_idx * DF_NUM_DRAFTS * HIDDEN_SIZE) as u64) * 4;
+        let cand_off = (in_pair * DF_NUM_DRAFTS * 16 * 4) as u64;
+        let cand_val_ptr = sb + scratch::DF_CAND_VAL + cand_off;
+        let cand_id_ptr = sb + scratch::DF_CAND_ID + cand_off;
+        let off4 = (lane_idx as u64) * 4;
+        let start = self.begin_pdl_slice();
+        self.push_k(
+            GlKernelId::DfHiddenProjBf16,
+            [(DF_SEL_RANK as u32).div_ceil(8), 1, 1],
+            [256, 1, 1],
+            &PGlDfHiddenProjBf16 {
+                out_f32: sb + scratch::DF_SEL_H,
+                x_f32: x_ptr,
+                w_bf16: wb + dfh.sel_hidden_proj,
+                num_slots: DF_NUM_DRAFTS as u32,
+                hidden_size: HIDDEN_SIZE as u32,
+                rank: DF_SEL_RANK as u32,
+                _pad: 0,
+            },
+            false,
+        )?;
+        self.push_k(
+            GlKernelId::DfPairScores,
+            [DF_NUM_DRAFTS as u32, 16, 1],
+            [256, 1, 1],
+            &PGlDfPairScores {
+                scores_out: sb + scratch::DF_PAIR_SCORES,
+                cand_vals: cand_val_ptr,
+                cand_ids: cand_id_ptr,
+                sel_h: sb + scratch::DF_SEL_H,
+                pred_cb_bf16: wb + dfh.sel_pred_codebook,
+                succ_cb_bf16: wb + dfh.sel_succ_codebook,
+                anchor_ptr: sb + scratch::SCALAR_MB_DF_ANCHOR + off4,
+                num_slots: DF_NUM_DRAFTS as u32,
+                rank: DF_SEL_RANK as u32,
+            },
+            true,
+        )?;
+        self.push_k(
+            GlKernelId::DfSelectWalk,
+            [1, 1, 1],
+            [32, 1, 1],
+            &PGlDfSelectWalk {
+                draft_ids_out: sb + scratch::SCALAR_MB_DRAFT_IDS + ((lane_idx * DF_BLOCK_SIZE * 4) as u64),
+                scores_in: sb + scratch::DF_PAIR_SCORES,
+                cand_ids: cand_id_ptr,
+                anchor_ptr: sb + scratch::SCALAR_MB_DF_ANCHOR + off4,
+                inv_temp_ptr: sb + scratch::SCALAR_SLOT_INV_TEMP + off4,
+                seed_ptr: sb + scratch::SCALAR_SLOT_SEED + (lane_idx as u64) * 8,
+                out_mult: 1.0,
+                softcap: 0.0,
+                num_slots: DF_NUM_DRAFTS as u32,
+                _pad: 0,
+                samp_cfg_ptr: sb + scratch::SCALAR_SLOT_SAMP_CFG + (lane_idx as u64) * 32,
+            },
+            true,
+        )?;
+        self.end_pdl_slice(start)
+    }
+
     pub fn finalize_graph(
         &mut self,
         bar0: &MmioRegion,
@@ -3072,6 +3300,12 @@ impl GlimmerEngine {
             if self.lm_head_q2_va != 0 {
                 self.g_mb_lm_pair32_lo = self.record_mb_lm_pair32_graph(hdr, false)?;
                 self.g_mb_lm_pair32_hi = self.record_mb_lm_pair32_graph(hdr, true)?;
+                for li in 0..GL_MB_DF16_MAX_LANES {
+                    self.g_mb_df_body[li] = self.record_mb_df_body_graph(hdr, li)?;
+                    self.g_mb_df_sel[li] = self.record_mb_df_sel_graph(hdr, li)?;
+                }
+                self.g_mb_df_q2_pair_lo = self.record_mb_df_q2_pair_graph(hdr, false)?;
+                self.g_mb_df_q2_pair_hi = self.record_mb_df_q2_pair_graph(hdr, true)?;
             }
         }
 
@@ -4030,44 +4264,115 @@ impl GlimmerEngine {
         let mut total_dt = 0u64;
         let mut lane_drafts = [[0u32; DF_BLOCK_SIZE]; GL_MB_DF16_MAX_LANES];
 
-        // Phase 1: Per-lane 5-layer DFlash-2 draft (~1.6 ms/lane) -> download 16 draft IDs per lane
-        for li in 0..l_cnt {
-            let sid = sids[li];
-            let pos = positions[li];
-            let s = self.active_slots[sid];
-            let mut buf = [0u8; 108];
-            buf[0..4].copy_from_slice(&pos.to_le_bytes());
-            buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
-            // Zero Entropy Spec: align per-lane draft Gumbel-Max + top_p/min_p/penalty with Phase 3 verify!
-            buf[8..12].copy_from_slice(&s.inv_temp.to_le_bytes());
-            buf[16..24].copy_from_slice(&s.rng_seed.to_le_bytes());
-            buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
-            buf[96..100].copy_from_slice(&pos.to_le_bytes());
-            buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
-            let cfg = s.encode_samp_cfg(self.pen_counts_va, sid);
+        // Phase 1: Single-submit batched 5L DFlash-2 draft + paired-30 Q2 LM-head (2x fewer Q2 sweeps!)
+        if self.lm_head_q2_va != 0 && self.g_mb_df_q2_pair_lo.pb_bytes != 0 {
+            let mut df_meta = [0u8; 52]; // ANCHOR[4] + POS[4] + SLOT[4] + Q2_CNT_HI (1 u32)
+            let mut invt_buf = [0u8; 16];
+            let mut seed_buf = [0u8; 32];
+            let mut cfg_buf = [0u8; 128];
+            for li in 0..l_cnt {
+                let sid = sids[li];
+                let s = self.active_slots[sid];
+                df_meta[li * 4..li * 4 + 4].copy_from_slice(&anchors[li].to_le_bytes());
+                df_meta[16 + li * 4..16 + li * 4 + 4].copy_from_slice(&positions[li].to_le_bytes());
+                df_meta[32 + li * 4..32 + li * 4 + 4].copy_from_slice(&(sid as u32).to_le_bytes());
+                invt_buf[li * 4..li * 4 + 4].copy_from_slice(&s.inv_temp.to_le_bytes());
+                seed_buf[li * 8..li * 8 + 8].copy_from_slice(&s.rng_seed.to_le_bytes());
+                let c = s.encode_samp_cfg(self.pen_counts_va, sid);
+                cfg_buf[li * 32..li * 32 + 32].copy_from_slice(&c);
+            }
+            let hi_q2_cnt = (l_cnt.saturating_sub(2) * DF_NUM_DRAFTS) as u32;
+            df_meta[48..52].copy_from_slice(&hi_q2_cnt.to_le_bytes());
             self.rt.upload_vram_dma_batch(
                 bar0,
                 bar1,
                 &[
-                    (self.scratch_va + scratch::SCALARS, &buf),
-                    (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+                    (self.scratch_va + scratch::SCALAR_MB_DF_ANCHOR, &df_meta),
+                    (self.scratch_va + scratch::SCALAR_SLOT_INV_TEMP, &invt_buf[..l_cnt * 4]),
+                    (self.scratch_va + scratch::SCALAR_SLOT_SEED, &seed_buf[..l_cnt * 8]),
+                    (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &cfg_buf[..l_cnt * 32]),
                 ],
             )?;
+            let mut p1_slices = [GraphSlice::default(); 10];
+            let mut ns = 0usize;
+            for li in 0..l_cnt {
+                p1_slices[ns] = self.g_mb_df_body[li];
+                ns += 1;
+            }
+            p1_slices[ns] = self.g_mb_df_q2_pair_lo;
+            ns += 1;
+            p1_slices[ns] = self.g_mb_df_sel[0];
+            ns += 1;
+            p1_slices[ns] = self.g_mb_df_sel[1];
+            ns += 1;
+            if l_cnt > 2 {
+                p1_slices[ns] = self.g_mb_df_q2_pair_hi;
+                ns += 1;
+                p1_slices[ns] = self.g_mb_df_sel[2];
+                ns += 1;
+                if l_cnt > 3 {
+                    p1_slices[ns] = self.g_mb_df_sel[3];
+                    ns += 1;
+                }
+            }
             total_dt += self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
-                &[self.g_df16_draft_only],
+                &p1_slices[..ns],
                 2_000_000_000,
             )?;
-            let mut raw = [0u8; DF_BLOCK_SIZE * 4];
+            let mut raw = [0u8; GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE * 4];
             self.rt.download_vram_dma(
                 bar0,
                 bar1,
-                self.scratch_va + scratch::SCALAR_DRAFT_IDS,
-                &mut raw,
+                self.scratch_va + scratch::SCALAR_MB_DRAFT_IDS,
+                &mut raw[..l_cnt * DF_BLOCK_SIZE * 4],
             )?;
-            for k in 0..DF_BLOCK_SIZE {
-                lane_drafts[li][k] = u32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap());
+            for li in 0..l_cnt {
+                for k in 0..DF_BLOCK_SIZE {
+                    let idx = li * DF_BLOCK_SIZE + k;
+                    lane_drafts[li][k] =
+                        u32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap());
+                }
+            }
+        } else {
+            for li in 0..l_cnt {
+                let sid = sids[li];
+                let pos = positions[li];
+                let s = self.active_slots[sid];
+                let mut buf = [0u8; 108];
+                buf[0..4].copy_from_slice(&pos.to_le_bytes());
+                buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+                buf[8..12].copy_from_slice(&s.inv_temp.to_le_bytes());
+                buf[16..24].copy_from_slice(&s.rng_seed.to_le_bytes());
+                buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
+                buf[96..100].copy_from_slice(&pos.to_le_bytes());
+                buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
+                let cfg = s.encode_samp_cfg(self.pen_counts_va, sid);
+                self.rt.upload_vram_dma_batch(
+                    bar0,
+                    bar1,
+                    &[
+                        (self.scratch_va + scratch::SCALARS, &buf),
+                        (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+                    ],
+                )?;
+                total_dt += self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.g_df16_draft_only],
+                    2_000_000_000,
+                )?;
+                let mut raw = [0u8; DF_BLOCK_SIZE * 4];
+                self.rt.download_vram_dma(
+                    bar0,
+                    bar1,
+                    self.scratch_va + scratch::SCALAR_DRAFT_IDS,
+                    &mut raw,
+                )?;
+                for k in 0..DF_BLOCK_SIZE {
+                    lane_drafts[li][k] = u32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap());
+                }
             }
         }
 

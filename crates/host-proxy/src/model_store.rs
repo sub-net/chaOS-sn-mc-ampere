@@ -875,6 +875,8 @@ pub struct ShmClient {
     host_prefix_bytes: usize,
     host_prefix_max_bytes: usize,
     park_buf_pool: Vec<Vec<u8>>,
+    park_prefetch_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    park_high_water_bytes: usize,
     park_idle_secs: u64,
     park_keep_vram: usize,
     host_parks_total: u64,
@@ -930,6 +932,8 @@ impl ShmClient {
             host_prefix_bytes: 0,
             host_prefix_max_bytes: host_cache_mib.saturating_mul(1024 * 1024),
             park_buf_pool: Vec::new(),
+            park_prefetch_rx: None,
+            park_high_water_bytes: 128 * 1024 * 1024,
             park_idle_secs,
             park_keep_vram,
             host_parks_total: 0,
@@ -1220,6 +1224,7 @@ impl ShmClient {
                 let _ = self.reset_session(SamplingParams::default(), 1, loop_depth);
                 self.apply_env_clock_offsets();
                 self.apply_env_power_limit();
+                self.maybe_prefetch_park_buf();
                 eprintln!(
                     "[load] REATTACHED ({}) in {:.2}s (model already resident in VRAM, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
                     model.engine_kind().as_str(),
@@ -1394,6 +1399,7 @@ impl ShmClient {
             self.query_cache_info().unwrap_or((0, max_seq_len, 512));
         self.apply_env_clock_offsets();
         self.apply_env_power_limit();
+        self.maybe_prefetch_park_buf();
         eprintln!(
             "[load] READY ({}) in {:.2}s ({} pre-recorded sm_86 QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
             model.engine_kind().as_str(),
@@ -2536,7 +2542,10 @@ impl ShmClient {
         } else {
             BULK_CHUNK_MAX
         };
+        self.drain_prefetched_park_buf();
         let mut data = take_park_buf(&mut self.park_buf_pool, total_bytes);
+        self.park_high_water_bytes = self.park_high_water_bytes.max(total_bytes);
+        self.maybe_prefetch_park_buf();
         let mut total_dma_ns = 0u64;
         if use_ping_pong {
             // Overlap host `ivshmem -> DDR5` copy of chunk `k-1` with guest GPU CE DMA of chunk `k`.
@@ -2669,6 +2678,47 @@ impl ShmClient {
             (self.host_prefix_bytes as f64) / (1024.0 * 1024.0),
         );
         true
+    }
+
+    /// Drain a completed background pre-faulted park buffer into `park_buf_pool` (non-blocking).
+    fn drain_prefetched_park_buf(&mut self) {
+        if let Some(rx) = &self.park_prefetch_rx {
+            match rx.try_recv() {
+                Ok(buf) => {
+                    self.park_prefetch_rx = None;
+                    recycle_park_buf(&mut self.park_buf_pool, buf);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.park_prefetch_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    /// Keep 1 spare park buffer pre-faulted asynchronously off the GPU scheduler thread so
+    /// fresh VRAM->DDR5 parks hit zero 4 KiB page-fault stalls (`wall ≈ dma`).
+    fn maybe_prefetch_park_buf(&mut self) {
+        self.drain_prefetched_park_buf();
+        if self.host_prefix_max_bytes < 256 * 1024 * 1024
+            || !self.park_buf_pool.is_empty()
+            || self.park_prefetch_rx.is_some()
+        {
+            return;
+        }
+        let max_spare = (self.host_prefix_max_bytes / 4).min(512 * 1024 * 1024);
+        let want = self.park_high_water_bytes.clamp(64 * 1024 * 1024, max_spare);
+        if self.host_prefix_bytes.saturating_add(want) > self.host_prefix_max_bytes {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.park_prefetch_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("park-prefault".into())
+            .spawn(move || {
+                let buf = alloc_prefaulted_park_buf(want);
+                let _ = tx.send(buf);
+            });
     }
 
     /// Park one idle GDDR7 prefix slot to host DDR5 RAM when occupied VRAM slots exceed
@@ -3650,6 +3700,17 @@ fn hint_hugepage_buf(buf: &mut Vec<u8>) {
 #[cfg(not(target_os = "linux"))]
 fn hint_hugepage_buf(_buf: &mut Vec<u8>) {}
 
+/// Allocate a `need`-byte park buffer and pre-fault every 4 KiB page (1 byte per page, safe Rust)
+/// so subsequent `extend_from_slice` on the GPU scheduler thread incurs zero page-fault stalls.
+fn alloc_prefaulted_park_buf(need: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(need);
+    hint_hugepage_buf(&mut buf);
+    for page in buf.spare_capacity_mut().chunks_mut(4096) {
+        page[0].write(0);
+    }
+    buf
+}
+
 /// Recycle a large parked DDR5 buffer into the warm pool (keeping the largest pre-faulted
 /// buffers up to `PARK_BUF_POOL_MAX`) so subsequent parks skip Linux `mmap`/page-fault overhead.
 fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
@@ -3973,6 +4034,15 @@ mod prefix_eviction_tests {
         assert!(!parse_thp_defrag_nonblocking("always defer defer+madvise [madvise] never\n"));
         assert!(!parse_thp_defrag_nonblocking("always defer [defer+madvise] madvise never\n"));
         assert!(!parse_thp_defrag_nonblocking("[always] defer defer+madvise madvise never\n"));
+
+        // Pre-faulted spare park buffer keeps len=0 with full capacity and reuses cleanly via pool.
+        let prefaulted = alloc_prefaulted_park_buf(4 * 1024 * 1024);
+        assert_eq!(prefaulted.len(), 0);
+        assert!(prefaulted.capacity() >= 4 * 1024 * 1024);
+        let mut p = Vec::new();
+        recycle_park_buf(&mut p, prefaulted);
+        let borrowed = take_park_buf(&mut p, 4 * 1024 * 1024);
+        assert!(borrowed.capacity() >= 4 * 1024 * 1024);
     }
 
     #[test]

@@ -437,6 +437,12 @@ pub mod scratch {
     pub const SCALAR_MB_COMMIT_SLOT: u64 = SCALARS + 5556;// u32[4] (5556..5572: per-lane active slot ID)
     pub const SCALAR_MB_COMMIT_B: u64 = SCALARS + 5572;   // u32[4] (5572..5588: per-lane accept count)
     pub const SCALAR_MB_COMMIT_POS: u64 = SCALARS + 5588; // u32[4] (5588..5604: per-lane start pos)
+    // Batched Phase 1 paired-30 DFlash-2 draft scalars (5604..5912):
+    pub const SCALAR_MB_DRAFT_IDS: u64 = SCALARS + 5604;    // u32[64] (5604..5860: 4 lanes x 16 draft tokens)
+    pub const SCALAR_MB_DF_ANCHOR: u64 = SCALARS + 5860;    // u32[4]  (5860..5876: per-lane anchor token)
+    pub const SCALAR_MB_DF_POS: u64 = SCALARS + 5876;       // u32[4]  (5876..5892: per-lane pos & ctx_len)
+    pub const SCALAR_MB_DF_SLOT: u64 = SCALARS + 5892;      // u32[4]  (5892..5908: per-lane active slot ID)
+    pub const SCALAR_MB_DF_Q2_CNT_HI: u64 = SCALARS + 5908; // u32     (15 for L=3, 30 for L=4)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -1455,7 +1461,7 @@ mod tests {
         assert!(size_of::<PGlDfTreeAccept>() <= 128);
         assert!(size_of::<PGlTreeKvCompact>() <= 128);
         assert!(size_of::<PGlPenUpdate>() <= 128);
-        assert!(scratch::SCALAR_MB_COMMIT_POS + 16 <= scratch::EMBED_BF16);
+        assert!(scratch::SCALAR_MB_DF_Q2_CNT_HI + 4 <= scratch::EMBED_BF16);
         assert!(scratch::DF_X + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_XN);
         assert!(scratch::DF_XN + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_CONV_COEFF);
         assert!(scratch::DF_CONV_COEFF + (32 * DF_CONV_PROJ_DIM * 4) as u64 <= scratch::DF_CONV_OUT);
