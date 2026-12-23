@@ -2278,6 +2278,7 @@ impl GlimmerEngine {
                     softcap: 0.0,
                     num_slots: DF_NUM_DRAFTS as u32,
                     _pad: 16, // tree_cap = 16 (GA102 W4A16 ridge point!)
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -2297,6 +2298,7 @@ impl GlimmerEngine {
                     softcap: 0.0,
                     num_slots: DF_NUM_DRAFTS as u32,
                     _pad: 0,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -3852,13 +3854,25 @@ impl GlimmerEngine {
         for li in 0..l_cnt {
             let sid = sids[li];
             let pos = positions[li];
+            let s = self.active_slots[sid];
             let mut buf = [0u8; 108];
             buf[0..4].copy_from_slice(&pos.to_le_bytes());
             buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+            // Zero Entropy Spec: align per-lane draft Gumbel-Max + top_p/min_p/penalty with Phase 3 verify!
+            buf[8..12].copy_from_slice(&s.inv_temp.to_le_bytes());
+            buf[16..24].copy_from_slice(&s.rng_seed.to_le_bytes());
             buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
             buf[96..100].copy_from_slice(&pos.to_le_bytes());
             buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
-            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)?;
+            let cfg = s.encode_samp_cfg(self.pen_counts_va, sid);
+            self.rt.upload_vram_dma_batch(
+                bar0,
+                bar1,
+                &[
+                    (self.scratch_va + scratch::SCALARS, &buf),
+                    (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+                ],
+            )?;
             total_dt += self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,

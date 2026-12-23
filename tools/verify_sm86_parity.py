@@ -699,7 +699,7 @@ def main() -> int:
         cu.func("k_gl_df_select_walk"), (1, 1, 1), (32, 1, 1),
         [ddf_out, ddf_sc, ddf_ci, ddf_anc,
          ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_float(1.0), ctypes.c_float(0.0),
-         ctypes.c_uint32(df_slots), ctypes.c_uint32(0)],
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(0), ctypes.c_uint64(0)],
     )
     cu.sync()
     got_draft = np.empty((16,), dtype=np.uint32)
@@ -725,7 +725,7 @@ def main() -> int:
         cu.func("k_gl_df_select_walk"), (1, 1, 1), (32, 1, 1),
         [ddf_out, ddf_sc, ddf_ci, ddf_anc,
          ddf_invt, ddf_seed, ctypes.c_float(1.0), ctypes.c_float(0.0),
-         ctypes.c_uint32(df_slots), ctypes.c_uint32(0)],
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(0), ctypes.c_uint64(0)],
     )
     cu.sync()
     got_ze1 = np.empty((16,), dtype=np.uint32)
@@ -734,7 +734,7 @@ def main() -> int:
         cu.func("k_gl_df_select_walk"), (1, 1, 1), (32, 1, 1),
         [ddf_out, ddf_sc, ddf_ci, ddf_anc,
          ddf_invt, ddf_seed, ctypes.c_float(1.0), ctypes.c_float(0.0),
-         ctypes.c_uint32(df_slots), ctypes.c_uint32(0)],
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(0), ctypes.c_uint64(0)],
     )
     cu.sync()
     got_ze2 = np.empty((16,), dtype=np.uint32)
@@ -755,7 +755,7 @@ def main() -> int:
         [d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, ddf_sc, ddf_ci, ddf_anc,
          ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
          ctypes.c_float(1.0), ctypes.c_float(0.0),
-         ctypes.c_uint32(df_slots), ctypes.c_uint32(0)],
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(0), ctypes.c_uint64(0)],
     )
     cu.sync()
     ttok_h = np.empty(32, dtype=np.uint32); tpar_h = np.empty(32, dtype=np.uint32)
@@ -865,7 +865,7 @@ def main() -> int:
         [d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, d_sc32, d_ci32, ddf_anc,
          ctypes.c_uint64(0), ctypes.c_uint64(0), d_ra_in, d_suf_in,
          ctypes.c_float(1.0), ctypes.c_float(0.0),
-         ctypes.c_uint32(df_slots), ctypes.c_uint32(0)],
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(0), ctypes.c_uint64(0)],
     )
     cu.sync()
     cu.dtoh(ttok_h, d_ttok); cu.dtoh(tpar_h, d_tpar); cu.dtoh(tdep_h, d_tdep); cu.dtoh(tanc_h, d_tanc)
@@ -913,7 +913,7 @@ def main() -> int:
         [d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, d_schi, ddf_ci, ddf_anc,
          ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
          ctypes.c_float(1.0), ctypes.c_float(0.0),
-         ctypes.c_uint32(df_slots), ctypes.c_uint32(16)],
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(16), ctypes.c_uint64(0)],
     )
     cu.sync()
     cu.dtoh(ttok_h, d_ttok); cu.dtoh(tpar_h, d_tpar); cu.dtoh(tdep_h, d_tdep); cu.dtoh(tanc_h, d_tanc)
@@ -935,7 +935,7 @@ def main() -> int:
         [d_ttok, d_tpar, d_tdep, d_tanc, d_tsd, d_tit, d_scamb, ddf_ci, ddf_anc,
          ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), d_suf16,
          ctypes.c_float(1.0), ctypes.c_float(0.0),
-         ctypes.c_uint32(df_slots), ctypes.c_uint32(16)],
+         ctypes.c_uint32(df_slots), ctypes.c_uint32(16), ctypes.c_uint64(0)],
     )
     cu.sync()
     cu.dtoh(ttok_h, d_ttok); cu.dtoh(tpar_h, d_tpar); cu.dtoh(tdep_h, d_tdep); cu.dtoh(tanc_h, d_tanc)

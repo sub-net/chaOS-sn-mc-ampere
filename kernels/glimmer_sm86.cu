@@ -566,6 +566,196 @@ __device__ __forceinline__ float gl_apply_penalty(
     return logit;
 }
 
+__device__ __forceinline__ void gl_df_cand16_select_warp(
+    uint32_t lane,
+    float raw_v,
+    uint32_t tok,
+    float inv_temp,
+    uint64_t sd,
+    float out_mult,
+    float softcap,
+    float cfg_top_p,
+    float cfg_min_p,
+    const uint8_t* cfg_pen_ptr,
+    float cfg_pres,
+    float cfg_freq,
+    uint32_t& out_best_c,
+    float& out_best_lp
+) {
+    float sc = -1.0e30f;
+    if (lane < 16u) {
+        float lv = gl_apply_penalty(raw_v, tok, cfg_pen_ptr, cfg_pres, cfg_freq);
+        sc = (inv_temp > 0.0f) ? (gl_softcap_logit(lv, out_mult, softcap) * inv_temp) : lv;
+    }
+    const float mv = gl_warp_max(sc);
+    const float w = (lane < 16u && sc > -1.0e29f) ? __expf(sc - mv) : 0.0f;
+    const float z = fmaxf(gl_warp_sum(w), 1.0e-30f);
+    const float p = w / z;
+    if (inv_temp <= 0.0f) {
+        const uint32_t mask = __ballot_sync(0xffffffffu, (lane < 16u) && (sc == mv));
+        out_best_c = (mask != 0u) ? (uint32_t)(__ffs(mask) - 1) : 0u;
+        out_best_lp = __logf(fmaxf(1.0f / z, 1.0e-12f));
+        return;
+    }
+    const float p_max = 1.0f / z;
+    bool rem = (lane < 16u) && (cfg_min_p <= 0.0f || p >= cfg_min_p * p_max);
+    bool in_nuc = false;
+    if (cfg_top_p < 0.9999f) {
+        float cum = 0.0f;
+        for (int it = 0; it < 16; ++it) {
+            const float pm = gl_warp_max(rem ? p : -1.0f);
+            if (pm < 0.0f) break;
+            const uint32_t m = __ballot_sync(0xffffffffu, rem && (p == pm));
+            if (m == 0u) break;
+            const uint32_t win = (uint32_t)(__ffs(m) - 1);
+            if (lane == win) {
+                in_nuc = true;
+                rem = false;
+            }
+            cum += pm;
+            if (cum >= cfg_top_p) break;
+        }
+    } else {
+        in_nuc = rem;
+    }
+    if (__ballot_sync(0xffffffffu, in_nuc) == 0u) {
+        const uint32_t m0 = __ballot_sync(0xffffffffu, (lane < 16u) && (sc == mv));
+        const uint32_t w0 = (m0 != 0u) ? (uint32_t)(__ffs(m0) - 1) : 0u;
+        in_nuc = (lane == w0);
+    }
+    const float p_kept = fmaxf(gl_warp_sum(in_nuc ? p : 0.0f), 1.0e-30f);
+    const float g_val = in_nuc ? (sc + gl_gumbel_noise(sd, tok)) : -1.0e30f;
+    const float best_g = gl_warp_max(g_val);
+    const uint32_t bmask = __ballot_sync(0xffffffffu, in_nuc && (g_val == best_g));
+    const uint32_t bc = (bmask != 0u) ? (uint32_t)(__ffs(bmask) - 1) : 0u;
+    const float bp = __shfl_sync(0xffffffffu, p, (int)bc) / p_kept;
+    out_best_c = bc;
+    out_best_lp = __logf(fmaxf(bp, 1.0e-12f));
+}
+
+__device__ __forceinline__ void gl_df_cand16_best_unused(
+    const float* row_s,
+    const uint32_t* row_id,
+    uint32_t used,
+    float inv_temp,
+    uint64_t sd,
+    float out_mult,
+    float softcap,
+    float cfg_top_p,
+    float cfg_min_p,
+    const uint8_t* cfg_pen_ptr,
+    float cfg_pres,
+    float cfg_freq,
+    float& out_delta_lp,
+    uint32_t& out_bc
+) {
+    float sc[16];
+    float mv = -1.0e30f;
+    uint32_t argm = 0u;
+#pragma unroll
+    for (uint32_t c = 0u; c < 16u; ++c) {
+        float lv = gl_apply_penalty(row_s[c], row_id[c], cfg_pen_ptr, cfg_pres, cfg_freq);
+        float v = (inv_temp > 0.0f) ? (gl_softcap_logit(lv, out_mult, softcap) * inv_temp) : lv;
+        sc[c] = v;
+        if (v > mv) { mv = v; argm = c; }
+    }
+    float p[16];
+    float z = 0.0f;
+#pragma unroll
+    for (uint32_t c = 0u; c < 16u; ++c) {
+        float w = __expf(sc[c] - mv);
+        p[c] = w;
+        z += w;
+    }
+    const float inv_z = 1.0f / fmaxf(z, 1.0e-30f);
+#pragma unroll
+    for (uint32_t c = 0u; c < 16u; ++c) p[c] *= inv_z;
+
+    if (inv_temp <= 0.0f) {
+        float best_u = -1.0e30f;
+        float best_p = 1.0e-12f;
+        uint32_t bc = 0u;
+#pragma unroll
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            if (((used >> c) & 1u) == 0u && sc[c] > best_u) {
+                best_u = sc[c];
+                best_p = p[c];
+                bc = c;
+            }
+        }
+        out_bc = bc;
+        out_delta_lp = (best_u > -1.0e29f) ? __logf(fmaxf(best_p, 1.0e-12f)) : -1.0e30f;
+        return;
+    }
+
+    const float p_max = inv_z;
+    uint32_t rem_mask = 0u;
+#pragma unroll
+    for (uint32_t c = 0u; c < 16u; ++c) {
+        if (cfg_min_p <= 0.0f || p[c] >= cfg_min_p * p_max) rem_mask |= (1u << c);
+    }
+    uint32_t keep_mask = 0u;
+    if (cfg_top_p < 0.9999f) {
+        float cum = 0.0f;
+        for (int it = 0; it < 16 && rem_mask != 0u; ++it) {
+            float pm = -1.0f;
+            uint32_t win = 0u;
+#pragma unroll
+            for (uint32_t c = 0u; c < 16u; ++c) {
+                if (((rem_mask >> c) & 1u) != 0u && p[c] > pm) {
+                    pm = p[c];
+                    win = c;
+                }
+            }
+            if (pm < 0.0f) break;
+            keep_mask |= (1u << win);
+            rem_mask &= ~(1u << win);
+            cum += pm;
+            if (cum >= cfg_top_p) break;
+        }
+    } else {
+        keep_mask = rem_mask;
+    }
+    if (keep_mask == 0u) keep_mask = (1u << argm);
+
+    float p_kept = 0.0f;
+#pragma unroll
+    for (uint32_t c = 0u; c < 16u; ++c) {
+        if (((keep_mask >> c) & 1u) != 0u) p_kept += p[c];
+    }
+    p_kept = fmaxf(p_kept, 1.0e-30f);
+
+    const uint32_t avail_kept = keep_mask & ~used;
+    if (avail_kept != 0u) {
+        float best_g = -1.0e30f;
+        float best_p = 1.0e-12f;
+        uint32_t bc = 0u;
+#pragma unroll
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            if (((avail_kept >> c) & 1u) != 0u) {
+                float gv = sc[c] + gl_gumbel_noise(sd, row_id[c]);
+                if (gv > best_g) { best_g = gv; best_p = p[c]; bc = c; }
+            }
+        }
+        out_bc = bc;
+        out_delta_lp = __logf(fmaxf(best_p / p_kept, 1.0e-12f));
+    } else {
+        float best_u = -1.0e30f;
+        float best_p = 1.0e-12f;
+        uint32_t bc = 0u;
+#pragma unroll
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            if (((used >> c) & 1u) == 0u && sc[c] > best_u) {
+                best_u = sc[c];
+                best_p = p[c];
+                bc = c;
+            }
+        }
+        out_bc = bc;
+        out_delta_lp = (best_u > -1.0e29f) ? (-15.0f + __logf(fmaxf(best_p, 1.0e-12f))) : -1.0e30f;
+    }
+}
+
 // ===========================================================================
 // [0] k_gl_embed_lookup_nvfp4: Direct GPU W4A16 NVFP4 embed_tokens lookup.
 //     apply_norm=1 applies scaleless RMSNorm(eps=1e-5) for target model;
@@ -4749,7 +4939,8 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_select_walk(
     float out_mult,
     float softcap,
     uint32_t num_slots,
-    uint32_t _pad
+    uint32_t _pad,
+    const uint32_t* __restrict__ samp_cfg_ptr
 ) {
     (void)_pad;
     gl_pdl_wait();
@@ -4759,21 +4950,24 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_select_walk(
     }
     const float inv_temp = (inv_temp_ptr != nullptr) ? gl_ld_f32_coh(inv_temp_ptr) : 0.0f;
     const uint64_t base_sd = (seed_ptr != nullptr) ? gl_ld_u64_coh(seed_ptr) : 0ULL;
+    float cfg_top_p, cfg_min_p, cfg_pres, cfg_freq;
+    uint32_t cfg_top_k;
+    const uint8_t* cfg_pen_ptr;
+    gl_load_samp_cfg(samp_cfg_ptr, cfg_top_p, cfg_min_p, cfg_top_k, cfg_pres, cfg_freq, cfg_pen_ptr);
+    (void)cfg_top_k;
     uint32_t cur_p = 0u;
     for (uint32_t e = 0u; e < num_slots; ++e) {
-        float val = -1e30f;
-        if (lane < 16u) {
-            val = scores_in[((size_t)e * 16u + cur_p) * 16u + lane];
-            // Zero Entropy Spec (arXiv:2612.25280): condition draft walk on target's exact Gumbel-Max noise!
-            if (inv_temp > 0.0f) {
-                const uint32_t tok = cand_ids[(size_t)e * 16u + lane];
-                const uint64_t sd = base_sd ^ ((uint64_t)e * 0x517CC1B727220A95ULL);
-                val = gl_softcap_logit(val, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, tok);
-            }
-        }
-        float best_v = gl_warp_max(val);
-        uint32_t mask = __ballot_sync(0xffffffffu, (lane < 16u) && (val == best_v));
-        uint32_t best_c = (mask != 0u) ? (uint32_t)(__ffs(mask) - 1) : 0u;
+        const float raw_v = (lane < 16u) ? scores_in[((size_t)e * 16u + cur_p) * 16u + lane] : -1e30f;
+        const uint32_t tok = (lane < 16u) ? cand_ids[(size_t)e * 16u + lane] : 0u;
+        const uint64_t sd = base_sd ^ ((uint64_t)e * 0x517CC1B727220A95ULL);
+        uint32_t best_c = 0u;
+        float best_lp = 0.0f;
+        gl_df_cand16_select_warp(
+            lane, raw_v, tok, inv_temp, sd, out_mult, softcap,
+            cfg_top_p, cfg_min_p, cfg_pen_ptr, cfg_pres, cfg_freq,
+            best_c, best_lp
+        );
+        (void)best_lp;
         if (lane == 0u) {
             draft_ids_out[e + 1u] = cand_ids[(size_t)e * 16u + best_c];
         }
@@ -8166,7 +8360,8 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
     float out_mult,
     float softcap,
     uint32_t num_slots,
-    uint32_t tree_cap_in
+    uint32_t tree_cap_in,
+    const uint32_t* __restrict__ samp_cfg_ptr
 ) {
     gl_pdl_wait();
     const uint32_t lane = threadIdx.x;
@@ -8174,6 +8369,11 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
     const bool adaptive_b16 = (tree_cap <= 16u);
     const float inv_temp = (inv_temp_ptr != nullptr) ? gl_ld_f32_coh(inv_temp_ptr) : 0.0f;
     const uint64_t base_sd = (seed_ptr != nullptr) ? gl_ld_u64_coh(seed_ptr) : 0ULL;
+    float cfg_top_p, cfg_min_p, cfg_pres, cfg_freq;
+    uint32_t cfg_top_k;
+    const uint8_t* cfg_pen_ptr;
+    gl_load_samp_cfg(samp_cfg_ptr, cfg_top_p, cfg_min_p, cfg_top_k, cfg_pres, cfg_freq, cfg_pen_ptr);
+    (void)cfg_top_k;
 
     __shared__ uint32_t s_tok[32];
     __shared__ uint32_t s_par[32];
@@ -8217,31 +8417,15 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
                     const uint32_t* row_id = cand_ids + (size_t)d * 16u;
                     const uint64_t sd = base_sd ^ ((uint64_t)d * 0x517CC1B727220A95ULL);
 
-                    float vals[16];
-                    float mv = -1.0e30f;
-                    float best_unused = -1.0e30f;
+                    float delta_lp = -1.0e30f;
                     uint32_t bc = 0u;
-#pragma unroll
-                    for (uint32_t c = 0u; c < 16u; ++c) {
-                        float v = row_s[c];
-                        if (inv_temp > 0.0f) {
-                            v = gl_softcap_logit(v, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, row_id[c]);
-                        }
-                        vals[c] = v;
-                        if (v > mv) mv = v;
-                        if (((used >> c) & 1u) == 0u && v > best_unused) {
-                            best_unused = v;
-                            bc = c;
-                        }
-                    }
-                    if (best_unused > -1.0e29f) {
-                        float se = 0.0f;
-#pragma unroll
-                        for (uint32_t c = 0u; c < 16u; ++c) {
-                            se += __expf(vals[c] - mv);
-                        }
-                        const float lse = mv + __logf(fmaxf(se, 1.0e-30f));
-                        my_score = s_logp[lane] + (best_unused - lse);
+                    gl_df_cand16_best_unused(
+                        row_s, row_id, used, inv_temp, sd, out_mult, softcap,
+                        cfg_top_p, cfg_min_p, cfg_pen_ptr, cfg_pres, cfg_freq,
+                        delta_lp, bc
+                    );
+                    if (delta_lp > -1.0e29f) {
+                        my_score = s_logp[lane] + delta_lp;
                         my_best_c = bc;
                     }
                 }
@@ -8335,22 +8519,16 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
         uint32_t cur_p = 0u;
         float spine_lp = 0.0f;
         for (uint32_t e = 0u; e < num_slots; ++e) {
-            float val = -1.0e30f;
-            if (lane < 16u) {
-                val = scores_in[((size_t)e * 16u + cur_p) * 16u + lane];
-                if (inv_temp > 0.0f) {
-                    const uint32_t tok = cand_ids[(size_t)e * 16u + lane];
-                    const uint64_t sd = base_sd ^ ((uint64_t)e * 0x517CC1B727220A95ULL);
-                    val = gl_softcap_logit(val, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, tok);
-                }
-            }
-            const float max_v = gl_warp_max(val);
-            const float ex = (lane < 16u) ? __expf(val - max_v) : 0.0f;
-            const float sum_e = gl_warp_sum(ex);
-            const float lse = max_v + __logf(fmaxf(sum_e, 1.0e-30f));
-            const uint32_t mask = __ballot_sync(0xffffffffu, (lane < 16u) && (val == max_v));
-            const uint32_t best_c = (mask != 0u) ? (uint32_t)(__ffs(mask) - 1) : 0u;
-            const float best_lp = max_v - lse;
+            const float raw_v = (lane < 16u) ? scores_in[((size_t)e * 16u + cur_p) * 16u + lane] : -1.0e30f;
+            const uint32_t tok = (lane < 16u) ? cand_ids[(size_t)e * 16u + lane] : 0u;
+            const uint64_t sd = base_sd ^ ((uint64_t)e * 0x517CC1B727220A95ULL);
+            uint32_t best_c = 0u;
+            float best_lp = 0.0f;
+            gl_df_cand16_select_warp(
+                lane, raw_v, tok, inv_temp, sd, out_mult, softcap,
+                cfg_top_p, cfg_min_p, cfg_pen_ptr, cfg_pres, cfg_freq,
+                best_c, best_lp
+            );
             spine_lp += best_lp;
             if (lane == 0u) {
                 const uint32_t nid = e + 1u;
@@ -8386,18 +8564,17 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
                 const uint32_t* ra_cids = cand_ids + (size_t)16u * 16u;
                 uint32_t rp = 0u;
                 for (uint32_t e = 0u; e < num_slots; ++e) {
-                    float val = -1.0e30f;
-                    if (lane < 16u) {
-                        val = ra_scores[((size_t)e * 16u + rp) * 16u + lane];
-                        if (inv_temp > 0.0f) {
-                            const uint32_t tok = ra_cids[(size_t)e * 16u + lane];
-                            const uint64_t sd = base_sd ^ ((uint64_t)(match_t + e) * 0x517CC1B727220A95ULL);
-                            val = gl_softcap_logit(val, out_mult, softcap) * inv_temp + gl_gumbel_noise(sd, tok);
-                        }
-                    }
-                    const float max_v = gl_warp_max(val);
-                    const uint32_t mask = __ballot_sync(0xffffffffu, (lane < 16u) && (val == max_v));
-                    const uint32_t bc = (mask != 0u) ? (uint32_t)(__ffs(mask) - 1) : 0u;
+                    const float raw_v = (lane < 16u) ? ra_scores[((size_t)e * 16u + rp) * 16u + lane] : -1.0e30f;
+                    const uint32_t tok = (lane < 16u) ? ra_cids[(size_t)e * 16u + lane] : 0u;
+                    const uint64_t sd = base_sd ^ ((uint64_t)(match_t + e) * 0x517CC1B727220A95ULL);
+                    uint32_t bc = 0u;
+                    float blp = 0.0f;
+                    gl_df_cand16_select_warp(
+                        lane, raw_v, tok, inv_temp, sd, out_mult, softcap,
+                        cfg_top_p, cfg_min_p, cfg_pen_ptr, cfg_pres, cfg_freq,
+                        bc, blp
+                    );
+                    (void)blp;
                     if (lane == 0u) s_ra_chain[e] = ra_cids[(size_t)e * 16u + bc];
                     rp = bc;
                     __syncwarp();

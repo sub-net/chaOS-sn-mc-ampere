@@ -1,7 +1,7 @@
 //! OpenAI `/v1/chat/completions` request parsing, SSE streaming, Qwen4 `<think>` /
 //! `<tool_call>` formatting, and 3D mRoPE multimodal prompt preparation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -567,7 +567,7 @@ fn prepare_chat_job(
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .unwrap_or(state.max_gen_tokens)
+        .unwrap_or(state.default_max_tokens)
         .clamp(1, state.max_gen_tokens);
     let temperature = req.temperature.unwrap_or(state.default_sampling.temperature);
     if !temperature.is_finite() || temperature < 0.0 {
@@ -611,7 +611,17 @@ fn prepare_chat_job(
         presence_penalty,
         frequency_penalty,
     };
-    let seed = req.seed.unwrap_or_else(unix_ts);
+    let req_seq = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let seed = req.seed.unwrap_or_else(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or_else(|_| unix_ts());
+        let mut z = nanos ^ req_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)).max(1)
+    });
     let is_stream = req.stream.unwrap_or(false);
     let include_usage = req
         .stream_options
@@ -639,7 +649,6 @@ fn prepare_chat_job(
         raw_loop_depth
     };
 
-    let req_seq = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let req_id = format!("chatcmpl-chaos-{}-{req_seq}", unix_ts());
     let created = unix_ts();
     let eos_id = state
@@ -713,23 +722,45 @@ struct CompletionOutcome {
     finish_reason: &'static str,
 }
 
-/// Detects exact repeating token cycles inside reasoning blocks (`to=self` / `<think>`).
-/// Bounds a stuck reasoning loop within ~256-512 tokens without clipping deep non-repeating CoT.
-struct ThinkLoopGuard {
+/// Detects both exact repeating token cycles and quasi-periodic high-repetition loops
+/// (e.g. numbered lines repeating the same template) in reasoning or content output.
+struct OutputLoopGuard {
     tail: Vec<u32>,
     since_check: usize,
+    min_run_tokens: usize,
+    min_repeats: usize,
+    ngram_window: usize,
+    ngram_repeat_pct: usize,
+    ngram_uniq_pct: usize,
 }
 
-impl ThinkLoopGuard {
-    const MAX_TAIL: usize = 1024;
+impl OutputLoopGuard {
+    const MAX_TAIL: usize = 1536;
     const MAX_PERIOD: usize = 128;
-    const MIN_RUN_TOKENS: usize = 256;
-    const MIN_REPEATS: usize = 6;
+    const NGRAM_HISTORY: usize = 512;
+    const NGRAM_LEN: usize = 5;
 
-    fn new() -> Self {
+    fn for_thinking() -> Self {
         Self {
             tail: Vec::with_capacity(Self::MAX_TAIL),
             since_check: 0,
+            min_run_tokens: 256,
+            min_repeats: 6,
+            ngram_window: 256,
+            ngram_repeat_pct: 65,
+            ngram_uniq_pct: 40,
+        }
+    }
+
+    fn for_content() -> Self {
+        Self {
+            tail: Vec::with_capacity(Self::MAX_TAIL),
+            since_check: 0,
+            min_run_tokens: 384,
+            min_repeats: 8,
+            ngram_window: 384,
+            ngram_repeat_pct: 68,
+            ngram_uniq_pct: 38,
         }
     }
 
@@ -738,20 +769,31 @@ impl ThinkLoopGuard {
         self.since_check = 0;
     }
 
+    #[inline]
+    fn hash_ngram(s: &[u32]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &tok in s {
+            h ^= tok as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
     fn push_and_check(&mut self, tok: u32) -> bool {
         if self.tail.len() == Self::MAX_TAIL {
-            self.tail.drain(..Self::MAX_TAIL / 2);
+            self.tail.drain(..Self::MAX_TAIL / 3);
         }
         self.tail.push(tok);
         self.since_check += 1;
-        if self.since_check < 16 || self.tail.len() < Self::MIN_RUN_TOKENS {
+        if self.since_check < 16 || self.tail.len() < self.min_run_tokens {
             return false;
         }
         self.since_check = 0;
         let n = self.tail.len();
-        let max_p = Self::MAX_PERIOD.min(n / Self::MIN_REPEATS);
+        // 1. Exact periodic cycle check (`1 <= p <= 128`)
+        let max_p = Self::MAX_PERIOD.min(n / self.min_repeats);
         for p in 1..=max_p {
-            let need = Self::MIN_RUN_TOKENS.max(p * Self::MIN_REPEATS);
+            let need = self.min_run_tokens.max(p * self.min_repeats);
             if n < need {
                 continue;
             }
@@ -764,6 +806,31 @@ impl ThinkLoopGuard {
                 }
             }
             if matched {
+                return true;
+            }
+        }
+        // 2. Quasi-periodic 8-gram repetition check (catches slightly varying numbered/template loops)
+        let need_ng = Self::NGRAM_HISTORY + self.ngram_window;
+        if n >= need_ng {
+            let win_start = n - self.ngram_window;
+            let hist_start = win_start - Self::NGRAM_HISTORY;
+            let mut hist = HashSet::with_capacity(Self::NGRAM_HISTORY);
+            for i in hist_start..=(win_start - Self::NGRAM_LEN) {
+                hist.insert(Self::hash_ngram(&self.tail[i..i + Self::NGRAM_LEN]));
+            }
+            let total = self.ngram_window - Self::NGRAM_LEN + 1;
+            let mut hits = 0usize;
+            let mut uniq = HashSet::with_capacity(total);
+            for i in win_start..=(n - Self::NGRAM_LEN) {
+                let h = Self::hash_ngram(&self.tail[i..i + Self::NGRAM_LEN]);
+                uniq.insert(h);
+                if hist.contains(&h) {
+                    hits += 1;
+                }
+            }
+            if hits * 100 >= total * self.ngram_repeat_pct
+                && uniq.len() * 100 <= total * self.ngram_uniq_pct
+            {
                 return true;
             }
         }
@@ -803,7 +870,8 @@ fn run_completion_stream(
     let mut gl_in_tool = false;
     let mut comp_tokens = 0u32;
     let mut think_tokens = 0u32;
-    let mut loop_guard = ThinkLoopGuard::new();
+    let mut think_guard = OutputLoopGuard::for_thinking();
+    let mut content_guard = OutputLoopGuard::for_content();
     let mut decode_gpu_ns = 0u64;
     let mut spec_rounds = 0u32;
     let mut spec_accepted = 0u32;
@@ -1036,18 +1104,43 @@ fn run_completion_stream(
                     }
                 }
                 if in_think {
+                    if !content_guard.tail.is_empty() {
+                        content_guard.clear();
+                    }
                     think_tokens += 1;
                     let hit_budget = state.max_thinking_tokens > 0
                         && think_tokens >= state.max_thinking_tokens;
                     let hit_loop =
-                        state.loop_guard_enabled && loop_guard.push_and_check(cur_tok);
+                        state.loop_guard_enabled && think_guard.push_and_check(cur_tok);
                     if hit_budget || hit_loop {
+                        eprintln!(
+                            "[http] req={} stopped by {} at comp={} think={}",
+                            prep.req_id,
+                            if hit_loop { "think_loop_guard" } else { "max_thinking_tokens" },
+                            comp_tokens,
+                            think_tokens,
+                        );
                         cancelled.store(true, Ordering::Relaxed);
                         finish_reason = "length";
                         break;
                     }
-                } else if !loop_guard.tail.is_empty() {
-                    loop_guard.clear();
+                } else {
+                    if !think_guard.tail.is_empty() {
+                        think_guard.clear();
+                    }
+                    if !gl_in_tool && !in_tool_call && !gl_in_header {
+                        if state.loop_guard_enabled && content_guard.push_and_check(cur_tok) {
+                            eprintln!(
+                                "[http] req={} stopped by content_loop_guard at comp={} think={}",
+                                prep.req_id, comp_tokens, think_tokens,
+                            );
+                            cancelled.store(true, Ordering::Relaxed);
+                            finish_reason = "length";
+                            break;
+                        }
+                    } else if !content_guard.tail.is_empty() {
+                        content_guard.clear();
+                    }
                 }
             }
             JobEvent::Done { finish_reason: fr } => {
@@ -1702,22 +1795,51 @@ mod tests {
 
     #[test]
     fn think_loop_guard_catches_repeating_cycles_and_allows_normal_cot() {
-        let mut g = ThinkLoopGuard::new();
-        // 1,000 distinct non-repeating tokens must never trip.
-        for tok in 0u32..1000 {
-            assert!(!g.push_and_check(tok));
+        let mut tg = OutputLoopGuard::for_thinking();
+        let mut cg = OutputLoopGuard::for_content();
+        // 1,200 distinct non-repeating tokens must never trip either guard.
+        for tok in 0u32..1200 {
+            assert!(!tg.push_and_check(tok));
+            assert!(!cg.push_and_check(tok));
         }
-        // Repeating 12-token phrase must trip within ~272 tokens.
+        // Exact repeating 12-token phrase must trip thinking <= 280 and content <= 410.
         let phrase = [10u32, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
-        let mut tripped_at = None;
-        for step in 0..400 {
-            if g.push_and_check(phrase[step % phrase.len()]) {
-                tripped_at = Some(step);
+        let mut tripped_t = None;
+        let mut tripped_c = None;
+        for step in 0..500 {
+            let tk = phrase[step % phrase.len()];
+            if tripped_t.is_none() && tg.push_and_check(tk) {
+                tripped_t = Some(step);
+            }
+            if tripped_c.is_none() && cg.push_and_check(tk) {
+                tripped_c = Some(step);
+            }
+        }
+        assert!(tripped_t.expect("thinking exact loop") <= 280);
+        assert!(tripped_c.expect("content exact loop") <= 410);
+
+        // Quasi-periodic numbered loop (`Step N: <15 fixed tokens>`) must trip content guard.
+        let mut qg = OutputLoopGuard::for_content();
+        let mut tripped_q = None;
+        for line in 0u32..80 {
+            let seq = [
+                1000 + line, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011,
+                2012, 2013, 2014, 2015,
+            ];
+            for (k, &tk) in seq.iter().enumerate() {
+                if qg.push_and_check(tk) {
+                    tripped_q = Some((line as usize) * seq.len() + k);
+                    break;
+                }
+            }
+            if tripped_q.is_some() {
                 break;
             }
         }
-        let at = tripped_at.expect("expected repeating thinking cycle to trip ThinkLoopGuard");
-        assert!(at <= 280, "tripped too late at {at}");
+        assert!(
+            tripped_q.is_some(),
+            "expected quasi-periodic numbered content loop to trip OutputLoopGuard"
+        );
     }
 
     #[test]

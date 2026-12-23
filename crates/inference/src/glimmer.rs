@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 8;
+pub const KERNEL_VERSION: u32 = 9;
 pub const NUM_KERNELS: usize = 55;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -827,6 +827,7 @@ pub struct PGlDfTreeBuild {
     pub softcap: f32,
     pub num_slots: u32,
     pub _pad: u32,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -1136,6 +1137,7 @@ pub struct PGlDfSelectWalk {
     pub softcap: f32,
     pub num_slots: u32,
     pub _pad: u32,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]

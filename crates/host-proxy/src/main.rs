@@ -688,19 +688,21 @@ fn main() -> ExitCode {
                 );
                 let default_sampling = default_sampling_for_dialect(tokenizer.dialect());
                 let max_gen_tokens = env_u32("CHAOS_MAX_GEN_TOKENS", 65_536).clamp(1, 131_072);
+                let default_max_tokens = env_u32("CHAOS_DEFAULT_MAX_TOKENS", 16_384).clamp(1, max_gen_tokens);
                 let max_thinking_tokens = env_u32("CHAOS_MAX_THINKING_TOKENS", 16_384);
                 let loop_guard_enabled = std::env::var("CHAOS_LOOP_GUARD")
                     .ok()
                     .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
                     .unwrap_or(true);
                 eprintln!(
-                    "[http] defaults: temp={:.2} top_p={:.2} top_k={} min_p={:.3} pres={:.2} freq={:.2} max_gen={} max_think={} loop_guard={}",
+                    "[http] defaults: temp={:.2} top_p={:.2} top_k={} min_p={:.3} pres={:.2} freq={:.2} def_max={} max_gen={} max_think={} loop_guard={}",
                     default_sampling.temperature,
                     default_sampling.top_p,
                     default_sampling.top_k,
                     default_sampling.min_p,
                     default_sampling.presence_penalty,
                     default_sampling.frequency_penalty,
+                    default_max_tokens,
                     max_gen_tokens,
                     max_thinking_tokens,
                     loop_guard_enabled,
@@ -709,6 +711,7 @@ fn main() -> ExitCode {
                     model_name: cfg.model_name,
                     default_loop_depth: cfg.loop_depth,
                     default_sampling,
+                    default_max_tokens,
                     max_gen_tokens,
                     max_thinking_tokens,
                     loop_guard_enabled,

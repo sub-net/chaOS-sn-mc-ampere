@@ -77,6 +77,7 @@ pub struct ServerState {
     pub model_name: String,
     pub default_loop_depth: u32,
     pub default_sampling: SamplingParams,
+    pub default_max_tokens: u32,
     pub max_gen_tokens: u32,
     pub max_thinking_tokens: u32,
     pub loop_guard_enabled: bool,
