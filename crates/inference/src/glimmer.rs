@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 11;
+pub const KERNEL_VERSION: u32 = 12;
 pub const NUM_KERNELS: usize = 56;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -444,6 +444,7 @@ pub mod scratch {
     pub const SCALAR_MB_DF_POS: u64 = SCALARS + 5876;       // u32[4]  (5876..5892: per-lane pos & ctx_len)
     pub const SCALAR_MB_DF_SLOT: u64 = SCALARS + 5892;      // u32[4]  (5892..5908: per-lane active slot ID)
     pub const SCALAR_MB_DF_Q2_CNT_HI: u64 = SCALARS + 5908; // u32     (15 for L=3, 30 for L=4)
+    pub const SCALAR_MB_DF_Q2_CNT: u64 = SCALARS + 5912;    // u32     (15*L: 30, 45, or 60 draft tokens in 1 Q2 sweep)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -502,7 +503,21 @@ pub mod scratch {
     pub const DF_RA_TAPS: u64 = 0x14B1_0000;           // 1.00 MiB  [6, 5 * 6656] FP32 (798,720 B)
     pub const DF_RA_CTX: u64 = 0x14C1_0000;            // 256 KiB   [6, 6656] FP32 (159,744 B)
     pub const DF_RA_KV: u64 = 0x14C5_0000;             //  64 KiB   [5, 6, 2112 B] FP8 E4M3FN KV (63,360 B)
-    // End of scratch used: 0x14C6_0000 (~332.4 MiB) < 384 MiB (0x1800_0000)
+    // Basalt Q2 64-column scratch + batched 4-lane DFlash-2 draft scratch (~8.2 MiB, 64 KiB aligned)
+    pub const Q2_X64_I8: u64 = 0x14C6_0000;            // 512 KiB   [208, 64, 8] int32 (425,984 B)
+    pub const Q2_X64_D: u64 = 0x14CE_0000;             //  64 KiB   [208, 64] FP32 (53,248 B)
+    pub const Q2_X64_SUM: u64 = 0x14CF_0000;           //  64 KiB   [208, 64] FP32 (53,248 B)
+    pub const Q2_X64_BAD: u64 = 0x14D0_0000;           //   4 KiB   [64] u32 (256 B)
+    pub const Q2_CAND64_VAL: u64 = 0x14D1_0000;        //   1 MiB   [64, 1020 * 2] FP32 (522,240 B)
+    pub const Q2_CAND64_ID: u64 = 0x14E1_0000;         //   1 MiB   [64, 1020 * 2] u32 (522,240 B)
+    pub const MB_DF_CAND_VAL: u64 = 0x14F1_0000;       //   4 KiB   [60, 16] FP32 (3,840 B)
+    pub const MB_DF_CAND_ID: u64 = 0x14F1_1000;        //   4 KiB   [60, 16] u32 (3,840 B)
+    pub const MB_DF_CONV_COEFF: u64 = 0x14F2_0000;     // 512 KiB   [64, 1664] FP32 (425,984 B)
+    pub const MB_DF_CONV_OUT: u64 = 0x14FA_0000;       //   2 MiB   [64, 6656] FP32 (1,703,936 B)
+    pub const MB_DF_CONV_PART: u64 = 0x151A_0000;      //   2 MiB   [4, 2, 16, 1664] FP32 (851,968 B)
+    pub const MB_DF_K_BLK: u64 = 0x153A_0000;          // 256 KiB   [64, 1024] FP32 (262,144 B)
+    pub const MB_DF_V_BLK: u64 = 0x153E_0000;          // 256 KiB   [64, 1024] FP32 (262,144 B)
+    // End of scratch used: 0x1542_0000 (~340.1 MiB) < 384 MiB (0x1800_0000)
 }
 
 /// Meta Muse Glimmer 1.5 50-layer Ring-0 ViT (`muse_glimmer_vision` + `vision_adapter` + `vision_projection`)
