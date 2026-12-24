@@ -21,8 +21,8 @@ import tempfile
 from pathlib import Path
 
 CHGLKERN_MAGIC = b"CHGLKERN"
-CHGLKERN_VERSION = 12
-CHGLKERN_NUM_KERNELS = 56
+CHGLKERN_VERSION = 13
+CHGLKERN_NUM_KERNELS = 57
 
 
 def validate_kernel_bundle(data: bytes, label: str) -> str:
