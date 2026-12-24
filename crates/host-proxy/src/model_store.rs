@@ -767,8 +767,12 @@ const PREFIX_SUPERSEDE_MAX_DELTA: usize = 8192;
 /// Minimum uncached prefill delta over an existing prefix hit before saving an intermediate
 /// `prompt_len - 1` checkpoint during prefill (short turns save once on completion).
 const PREFIX_INTERMEDIATE_MIN_DELTA: usize = 2048;
-/// Maximum pre-faulted park buffers kept warm in DDR5 to avoid per-park `mmap`/page-fault stalls.
+/// Maximum pre-faulted park buffers kept warm in DDR5 (1 small <=32 MiB + 1 large >=64 MiB).
 const PARK_BUF_POOL_MAX: usize = 2;
+/// Small pre-faulted spare park buffer size (covers 16-24 MiB short parks without RSS bloat).
+const PARK_SMALL_SPARE_BYTES: usize = 24 * 1024 * 1024;
+/// Upper capacity threshold classifying a pooled park buffer as a small spare.
+const PARK_SMALL_MAX_CAP: usize = 32 * 1024 * 1024;
 
 /// One serialized GDDR7 prefix-cache checkpoint parked in host DDR5 RAM.
 struct ParkedPrefixEntry {
@@ -2730,18 +2734,33 @@ impl ShmClient {
         }
     }
 
-    /// Keep 1 spare park buffer pre-faulted asynchronously off the GPU scheduler thread so
-    /// fresh VRAM->DDR5 parks hit zero 4 KiB page-fault stalls (`wall ≈ dma`).
+    /// Keep up to 2 spare park buffers (1 small 24 MiB + 1 large >=64 MiB) pre-faulted
+    /// asynchronously off the GPU scheduler thread so both short and deep VRAM->DDR5 parks hit
+    /// zero 4 KiB page-fault stalls (`wall ≈ dma`) without trapping oversized DDR5 RSS.
     fn maybe_prefetch_park_buf(&mut self) {
         self.drain_prefetched_park_buf();
         if self.host_prefix_max_bytes < 256 * 1024 * 1024
-            || !self.park_buf_pool.is_empty()
+            || self.park_buf_pool.len() >= PARK_BUF_POOL_MAX
             || self.park_prefetch_rx.is_some()
         {
             return;
         }
+        let has_small = self
+            .park_buf_pool
+            .iter()
+            .any(|b| b.capacity() <= PARK_SMALL_MAX_CAP);
+        let has_large = self
+            .park_buf_pool
+            .iter()
+            .any(|b| b.capacity() > PARK_SMALL_MAX_CAP);
         let max_spare = (self.host_prefix_max_bytes / 4).min(512 * 1024 * 1024);
-        let want = self.park_high_water_bytes.clamp(64 * 1024 * 1024, max_spare);
+        let want = if !has_small {
+            PARK_SMALL_SPARE_BYTES
+        } else if !has_large {
+            self.park_high_water_bytes.clamp(64 * 1024 * 1024, max_spare)
+        } else {
+            return;
+        };
         if self.host_prefix_bytes.saturating_add(want) > self.host_prefix_max_bytes {
             return;
         }
@@ -3846,8 +3865,8 @@ fn alloc_prefaulted_park_buf(need: usize) -> Vec<u8> {
     buf
 }
 
-/// Recycle a large parked DDR5 buffer into the warm pool (keeping the largest pre-faulted
-/// buffers up to `PARK_BUF_POOL_MAX`) so subsequent parks skip Linux `mmap`/page-fault overhead.
+/// Recycle a parked DDR5 buffer into the warm pool (preserving 1 small <=32 MiB and 1 large
+/// >32 MiB pre-faulted buffer up to `PARK_BUF_POOL_MAX`) so subsequent parks skip page faults.
 fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
     if buf.capacity() < 4 * 1024 * 1024 {
         return;
@@ -3855,22 +3874,50 @@ fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
     buf.clear();
     pool.push(buf);
     while pool.len() > PARK_BUF_POOL_MAX {
-        if let Some((min_idx, _)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity()) {
-            pool.swap_remove(min_idx);
+        let smalls: Vec<(usize, usize)> = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() <= PARK_SMALL_MAX_CAP)
+            .map(|(i, b)| (i, b.capacity()))
+            .collect();
+        let drop_idx = if smalls.len() > 1 {
+            smalls.iter().min_by_key(|(_, c)| *c).map(|(i, _)| *i)
+        } else {
+            let larges: Vec<(usize, usize)> = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.capacity() > PARK_SMALL_MAX_CAP)
+                .map(|(i, b)| (i, b.capacity()))
+                .collect();
+            if larges.len() > 1 {
+                larges.iter().min_by_key(|(_, c)| *c).map(|(i, _)| *i)
+            } else {
+                pool.iter().enumerate().min_by_key(|(_, b)| b.capacity()).map(|(i, _)| i)
+            }
+        };
+        if let Some(i) = drop_idx {
+            pool.swap_remove(i);
         } else {
             break;
         }
     }
 }
 
-/// Borrow a pre-faulted buffer from `pool` (preferring the tightest fit `>= need`, else largest).
+/// Borrow a pre-faulted buffer from `pool`, refusing grossly oversized buffers (`cap > max(2*need, 32 MiB)`)
+/// so tiny 16–24 MiB parks never trap 128–256 MiB spare allocations in host DDR5 RSS.
 fn take_park_buf(pool: &mut Vec<Vec<u8>>, need: usize) -> Vec<u8> {
+    let max_cap = need.saturating_mul(2).max(PARK_SMALL_MAX_CAP);
     let picked = pool
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.capacity() >= need)
+        .filter(|(_, b)| b.capacity() >= need && b.capacity() <= max_cap)
         .min_by_key(|(_, b)| b.capacity())
-        .or_else(|| pool.iter().enumerate().max_by_key(|(_, b)| b.capacity()))
+        .or_else(|| {
+            pool.iter()
+                .enumerate()
+                .filter(|(_, b)| b.capacity() < need)
+                .max_by_key(|(_, b)| b.capacity())
+        })
         .map(|(i, _)| i);
     if let Some(i) = picked {
         let mut buf = pool.swap_remove(i);
@@ -4176,14 +4223,20 @@ mod prefix_eviction_tests {
         assert!(!parse_thp_defrag_nonblocking("always defer [defer+madvise] madvise never\n"));
         assert!(!parse_thp_defrag_nonblocking("[always] defer defer+madvise madvise never\n"));
 
-        // Pre-faulted spare park buffer keeps len=0 with full capacity and reuses cleanly via pool.
-        let prefaulted = alloc_prefaulted_park_buf(4 * 1024 * 1024);
-        assert_eq!(prefaulted.len(), 0);
-        assert!(prefaulted.capacity() >= 4 * 1024 * 1024);
+        // Pre-faulted small+large spare park pool keeps both classes and refuses 128 MiB -> 16 MiB bloat.
         let mut p = Vec::new();
-        recycle_park_buf(&mut p, prefaulted);
-        let borrowed = take_park_buf(&mut p, 4 * 1024 * 1024);
-        assert!(borrowed.capacity() >= 4 * 1024 * 1024);
+        recycle_park_buf(&mut p, alloc_prefaulted_park_buf(128 * 1024 * 1024));
+        let small_fresh = take_park_buf(&mut p, 16 * 1024 * 1024);
+        assert!(small_fresh.capacity() < 32 * 1024 * 1024);
+        assert_eq!(p.len(), 1, "128 MiB spare must stay pooled for large parks");
+        recycle_park_buf(&mut p, alloc_prefaulted_park_buf(24 * 1024 * 1024));
+        assert_eq!(p.len(), 2, "pool must keep both 24 MiB small and 128 MiB large spares");
+        let small_hit = take_park_buf(&mut p, 18 * 1024 * 1024);
+        assert!(small_hit.capacity() >= 18 * 1024 * 1024 && small_hit.capacity() <= 32 * 1024 * 1024);
+        assert_eq!(p.len(), 1);
+        let large_hit = take_park_buf(&mut p, 100 * 1024 * 1024);
+        assert!(large_hit.capacity() >= 100 * 1024 * 1024);
+        assert!(p.is_empty());
     }
 
     #[test]
