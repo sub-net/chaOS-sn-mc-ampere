@@ -65,10 +65,8 @@ Verified end-to-end on an ASUS RTX 3090 (24 GiB, Proxmox VE VM `9101`, GSP `620.
 | --- | ---: |
 | Cold boot, model load, and hot reattach | `6.83 s` to `ShmLayout READY`, `16.34 GiB` in `17.59 s` (`0.93 GiB/s`, Gen3 x8), `0.07 s` proxy reattach |
 | Resident VRAM and multi-slot (`v0.14.2`) | `23,862 / 24,576 MiB` (`714 MiB` free), **`4` active batch slots + `4` VRAM prefix slots** + `32 GiB` Host DDR5 spill |
-| Prefill (`v0.14.2`, 4K / 16K idle, `B=384` 2-stream) | **`1,239` / `1,254 tok/s`** GPU idle (vision off), **`1,272.5 tok/s` p50** (`301 ms` p50 chunk) on `B=384` interleaved prefill |
+| Prefill (`v0.14.2`, 2.8K / 10.8K idle, `B=384` 2-stream) | **`1,208.5` / `1,259.5 tok/s`** GPU idle, **`1,272.5 tok/s` p50** (`301 ms` p50 chunk) on `B=384` interleaved prefill |
 | Prefix cache hit (`v0.14.2`) | `6,191 / 6,192` repeat (**`24.9 ms` TTFT**), `5,034 / 5,050` (`99.7%`) thinking-stripped follow-up (**`108.9 ms` TTFT**) |
-| Decode and quality (`v0.14.2`, idle) | `177` / `166 tok/s` GPU thinking decode (`df2_acc=5.65/16`), `20/20` text quality (`5/6` vision with ViT on) |
-| 8-stream stress (`v0.14.2`, 10 min, vision off) | `27` requests, `0` errors, **`130 tok/s`** GPU decode p50 (`25 tok/s` wall), `1,198 tok/s` prefill p50, `74.8 °C` |
 | Live multi-stream (`v0.14.1`, `n=641`, `CHGLKERN` v11) | `335`–`423 tok/s` GPU decode (light, `96.6%` cached), `179`–`226 tok/s` GPU (6–7 streams), `7.8`–`10.5%` proxy CPU |
 | R620 clocks and controls | `mclk+1800 / gpc+195` (`375 W` VBIOS TGP cap, P0, `0x2080_E0AF`, RUSD telemetry) |
 
