@@ -313,11 +313,10 @@ const B0_MAX_FAST_CHAIN: u32 = 4;
 /// prefill turns instead of starving for 500-650 s behind warm cached turns.
 const B0_MAX_FAST_PREEMPTS: u32 = 3;
 /// Maximum consecutive ORAS VRAM-resident / fast-hit admission bypasses before admitting FIFO head.
-const ORAS_MAX_BYPASS: u32 = 3;
-/// Maximum seconds the FIFO head may wait in `self.waiting` before ORAS bypasses are disabled.
-/// `60 s` stays above normal ~15-30 s warm turn dwell (preserving halved TTFT p50) while hard-capping
-/// tail wait time for cold sessions.
-const ORAS_MAX_FIFO_WAIT_SECS: u64 = 60;
+/// Set to `1` (1:1 alternation between VRAM-hot fast-hits and FIFO head, no age cliff) so every
+/// queued cold first-turn advances 1 slot every 2 completions (bounding TTFT p99/max) while still
+/// prioritizing VRAM-resident turns to keep parks minimal.
+const ORAS_MAX_BYPASS: u32 = 1;
 /// SLOWeave (`arxiv:2609.07883`) multiplicative safety margin (`delta = 8%`) for deadline chunking.
 const SLOWEAVE_SAFETY_MARGIN: f64 = 1.08;
 
@@ -900,10 +899,8 @@ impl Scheduler {
                     in_vram: peek.in_vram,
                 });
             }
-            let fifo_aged_out = head.created_at.elapsed().as_secs() >= ORAS_MAX_FIFO_WAIT_SECS;
-            let eff_bypasses = if fifo_aged_out { ORAS_MAX_BYPASS } else { self.oras_bypasses };
             let Some((chosen_qidx, bypassed)) =
-                select_waiting_admission_index(&cands, eff_bypasses)
+                select_waiting_admission_index(&cands, self.oras_bypasses)
             else {
                 break;
             };

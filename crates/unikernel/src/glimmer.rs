@@ -1424,14 +1424,11 @@ impl GlimmerEngine {
                 BodyKind::PrefillB128
                 | BodyKind::PrefillB256
                 | BodyKind::Prefill => {
-                    const OUT_BF16_FLAG: u32 = 0x4000_0000;
                     let pf_sk = match kind {
                         BodyKind::PrefillB128 => 3u32,
                         BodyKind::PrefillB256 => 2u32,
                         _ => 1u32,
                     };
-                    // Write `GATE_UP_OUT` as BF16 (bit 30) -> halves GDDR6X traffic (~4.05 GiB saved
-                    // per 512-tok prefill across 52 layers) with zero exponent overflow risk!
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
                         [(GATE_UP_DIM as u32).div_ceil(128), max_b.div_ceil(128), 1],
@@ -1447,11 +1444,11 @@ impl GlimmerEngine {
                             n_out: GATE_UP_DIM as u32,
                             k_in: HIDDEN_SIZE as u32,
                             w_s2: l.w_gu_s2,
-                            out_stride: (GATE_UP_DIM as u32) | X_F16_FLAG | OUT_BF16_FLAG,
+                            out_stride: (GATE_UP_DIM as u32) | X_F16_FLAG,
                         },
                         true,
                     )?;
-                    // Fused BF16 SwiGLU -> pre-scaled FP16 (write_nvfp4 = 6: read BF16, write FP16*0.25!)
+                    // Fused SwiGLU -> pre-scaled FP16 (19.5 MiB for B=512, fits inside 39 MiB FFN_ACT!)
                     self.push_k(
                         GlKernelId::SwigluQuantNvfp4,
                         [max_b, 4, 1],
@@ -1464,7 +1461,7 @@ impl GlimmerEngine {
                             gate_up_f32: sb + scratch::GATE_UP_OUT,
                             batch_ptr,
                             inter_size: INTERMEDIATE_SIZE as u32,
-                            write_nvfp4: 6,
+                            write_nvfp4: 2,
                         },
                         true,
                     )?;

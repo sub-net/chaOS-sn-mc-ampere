@@ -1318,7 +1318,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_matvec(
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const bool x_is_f16 = (out_stride & 0x80000000u) != 0u;
-    const uint32_t raw_stride = out_stride & 0x3FFFFFFFu;
+    const uint32_t raw_stride = out_stride & 0x7FFFFFFFu;
     const uint32_t stride = (raw_stride != 0u) ? raw_stride : n_out;
     float* out_r = out_f32 + (size_t)r * stride;
 
@@ -1622,7 +1622,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_gemm_pf(
     if (B == 0u || flat >= num_m * num_n) return;
 
     const bool x_is_f16 = (out_stride & 0x80000000u) != 0u;
-    const uint32_t raw_stride = out_stride & 0x3FFFFFFFu;
+    const uint32_t raw_stride = out_stride & 0x7FFFFFFFu;
     const uint32_t stride = (raw_stride != 0u) ? raw_stride : n_out;
 
     const uint32_t grp_m = 8u;
@@ -1816,62 +1816,29 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_gemm_pf(
     // Undo 2^-2 (x * 0.25f) * 2^-7 (raw14 * x128) = * 512.0f
     // When gridDim.z > 1 (Split-K for B<=256 wave saturation), each z-shard writes to
     // out_f32 + sk_id * (gridDim.y * 128) * stride for fused PostNormAddPreNorm reduction!
-    // Bit 30 of `out_stride` writes BF16 (halving `GATE_UP_OUT` DRAM bandwidth in prefill!).
     const float sc = w_s2 * 512.0f;
-    if ((out_stride & 0x40000000u) != 0u) {
-        uint16_t* out_bf16 = reinterpret_cast<uint16_t*>(out_f32)
-            + (size_t)sk_id * (size_t)(gridDim.y * 128u) * (size_t)stride;
+    float* out_shard = out_f32 + (size_t)sk_id * (size_t)(gridDim.y * 128u) * (size_t)stride;
 #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            const uint32_t gm0 = m0 + wm + mi * 16u + group;
-            const uint32_t gm1 = gm0 + 8u;
-            uint16_t* row0 = out_bf16 + (size_t)gm0 * stride;
-            uint16_t* row1 = out_bf16 + (size_t)gm1 * stride;
+    for (int mi = 0; mi < 4; ++mi) {
+        const uint32_t gm0 = m0 + wm + mi * 16u + group;
+        const uint32_t gm1 = gm0 + 8u;
+        float* row0 = out_shard + (size_t)gm0 * stride;
+        float* row1 = out_shard + (size_t)gm1 * stride;
 #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                const uint32_t gc0 = n0 + wn + ni * 8u + t4 * 2u;
-                if (gm0 < B) {
-                    const uint32_t b0 = gl_f32x2_to_bf16x2_rn(acc[mi][ni][0] * sc, acc[mi][ni][1] * sc);
-                    if (gc0 + 1u < n_out) {
-                        *reinterpret_cast<uint32_t*>(row0 + gc0) = b0;
-                    } else if (gc0 < n_out) {
-                        row0[gc0] = (uint16_t)(b0 & 0xFFFFu);
-                    }
-                }
-                if (gm1 < B) {
-                    const uint32_t b1 = gl_f32x2_to_bf16x2_rn(acc[mi][ni][2] * sc, acc[mi][ni][3] * sc);
-                    if (gc0 + 1u < n_out) {
-                        *reinterpret_cast<uint32_t*>(row1 + gc0) = b1;
-                    } else if (gc0 < n_out) {
-                        row1[gc0] = (uint16_t)(b1 & 0xFFFFu);
-                    }
+        for (int ni = 0; ni < 4; ++ni) {
+            const uint32_t gc0 = n0 + wn + ni * 8u + t4 * 2u;
+            if (gm0 < B) {
+                if (gc0 + 1u < n_out) {
+                    *reinterpret_cast<float2*>(row0 + gc0) = make_float2(acc[mi][ni][0] * sc, acc[mi][ni][1] * sc);
+                } else if (gc0 < n_out) {
+                    row0[gc0] = acc[mi][ni][0] * sc;
                 }
             }
-        }
-    } else {
-        float* out_shard = out_f32 + (size_t)sk_id * (size_t)(gridDim.y * 128u) * (size_t)stride;
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            const uint32_t gm0 = m0 + wm + mi * 16u + group;
-            const uint32_t gm1 = gm0 + 8u;
-            float* row0 = out_shard + (size_t)gm0 * stride;
-            float* row1 = out_shard + (size_t)gm1 * stride;
-#pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                const uint32_t gc0 = n0 + wn + ni * 8u + t4 * 2u;
-                if (gm0 < B) {
-                    if (gc0 + 1u < n_out) {
-                        *reinterpret_cast<float2*>(row0 + gc0) = make_float2(acc[mi][ni][0] * sc, acc[mi][ni][1] * sc);
-                    } else if (gc0 < n_out) {
-                        row0[gc0] = acc[mi][ni][0] * sc;
-                    }
-                }
-                if (gm1 < B) {
-                    if (gc0 + 1u < n_out) {
-                        *reinterpret_cast<float2*>(row1 + gc0) = make_float2(acc[mi][ni][2] * sc, acc[mi][ni][3] * sc);
-                    } else if (gc0 < n_out) {
-                        row1[gc0] = acc[mi][ni][2] * sc;
-                    }
+            if (gm1 < B) {
+                if (gc0 + 1u < n_out) {
+                    *reinterpret_cast<float2*>(row1 + gc0) = make_float2(acc[mi][ni][2] * sc, acc[mi][ni][3] * sc);
+                } else if (gc0 < n_out) {
+                    row1[gc0] = acc[mi][ni][2] * sc;
                 }
             }
         }
@@ -1914,36 +1881,6 @@ extern "C" __global__ void __launch_bounds__(256, 6) k_gl_swiglu_quant_nvfp4(
             const float4 u = *reinterpret_cast<const float4*>(u_ptr + i);
             *reinterpret_cast<float4*>(y_ptr + i) = make_float4(
                 gl_silu(g.x) * u.x, gl_silu(g.y) * u.y, gl_silu(g.z) * u.z, gl_silu(g.w) * u.w
-            );
-        }
-        return;
-    }
-
-    if (write_nvfp4 == 6u) {
-        // Fused BF16 Gate|Up -> SwiGLU -> pre-scaled FP16 (* 0.25f) into out_data (halves DRAM traffic!)
-        const uint16_t* g_bf = reinterpret_cast<const uint16_t*>(gate_up_f32) + (size_t)r * (2u * inter_size);
-        const uint16_t* u_bf = g_bf + inter_size;
-        uint2* y64 = reinterpret_cast<uint2*>(out_data) + (size_t)r * (inter_size >> 2);
-        const uint32_t n_v4 = inter_size >> 2;
-        const uint32_t lo = (n_v4 * blockIdx.y) / gridDim.y;
-        const uint32_t hi = (n_v4 * (blockIdx.y + 1u)) / gridDim.y;
-        for (uint32_t v = lo + tid; v < hi; v += 256u) {
-            const uint32_t i = v << 2;
-            const uint2 gb = *reinterpret_cast<const uint2*>(g_bf + i);
-            const uint2 ub = *reinterpret_cast<const uint2*>(u_bf + i);
-            const float gx = gl_bf16_to_f32((uint16_t)(gb.x & 0xFFFFu));
-            const float gy = gl_bf16_to_f32((uint16_t)(gb.x >> 16));
-            const float gz = gl_bf16_to_f32((uint16_t)(gb.y & 0xFFFFu));
-            const float gw = gl_bf16_to_f32((uint16_t)(gb.y >> 16));
-            const float ux = gl_bf16_to_f32((uint16_t)(ub.x & 0xFFFFu));
-            const float uy = gl_bf16_to_f32((uint16_t)(ub.x >> 16));
-            const float uz = gl_bf16_to_f32((uint16_t)(ub.y & 0xFFFFu));
-            const float uw = gl_bf16_to_f32((uint16_t)(ub.y >> 16));
-            const __half2 h0 = __floats2half2_rn(gl_silu(gx) * ux * 0.25f, gl_silu(gy) * uy * 0.25f);
-            const __half2 h1 = __floats2half2_rn(gl_silu(gz) * uz * 0.25f, gl_silu(gw) * uw * 0.25f);
-            y64[v] = make_uint2(
-                *reinterpret_cast<const uint32_t*>(&h0),
-                *reinterpret_cast<const uint32_t*>(&h1)
             );
         }
         return;
@@ -8537,10 +8474,11 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
                     const uint64_t sd = base_sd ^ ((uint64_t)d * 0x517CC1B727220A95ULL);
 
                     // DForkTree (arXiv:2611.12356 §4.2): position k=1 (d==0) keeps exact q_1;
-                    // positions k>=2 (d>=1) condition on (grandparent, parent, cand) with
-                    // lambda = 0.30 on-spine and 0.60 off-spine.
+                    // positions k>=2 (d>=1) condition on repeated session (grandparent, parent, cand)
+                    // with lambda = 0.20 on-spine and 0.40 off-spine (no global -0.48 off-spine
+                    // penalty, which hurt temp=1.0 forks at B=16).
                     const bool is_off = (((s_off_spine_mask >> lane) & 1u) != 0u);
-                    const float pmi_lam = (d >= 1u && pmi_tbl != nullptr) ? (is_off ? 0.60f : 0.30f) : 0.0f;
+                    const float pmi_lam = (d >= 1u && pmi_tbl != nullptr) ? (is_off ? 0.40f : 0.20f) : 0.0f;
                     const uint32_t pmi_par = (d >= 1u) ? s_tok[lane] : 0u;
                     const uint32_t pmi_gp = (d >= 1u) ? s_tok[s_par[lane]] : 0u;
 
@@ -8552,13 +8490,7 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
                         delta_lp, bc, pmi_tbl, pmi_gp, pmi_par, pmi_lam
                     );
                     if (delta_lp > -1.0e29f) {
-                        // DForkTree (arXiv:2611.12356 §5.5): DFlash-2's 16-way renormalized
-                        // selector drops tail mass rho_k and overpredicts off-spine acceptance
-                        // (8.7% predicted vs 5.4% accepted -> ln(5.4/8.7) = -0.48). Apply that
-                        // calibration to descendants of already-off-spine nodes so deep forks
-                        // do not steal B=16 slots from the 98.5%-coverage spine.
-                        const float off_pen = is_off ? -0.48f : 0.0f;
-                        my_score = s_logp[lane] + delta_lp + off_pen;
+                        my_score = s_logp[lane] + delta_lp;
                         my_best_c = bc;
                     }
                 }
@@ -9044,7 +8976,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_nvfp4_gemm_mb64(
     if (B == 0u || flat >= num_m * num_n) return;
 
     const bool x_is_f16 = (out_stride & 0x80000000u) != 0u;
-    const uint32_t raw_stride = out_stride & 0x3FFFFFFFu;
+    const uint32_t raw_stride = out_stride & 0x7FFFFFFFu;
     const uint32_t stride = (raw_stride != 0u) ? raw_stride : n_out;
 
     const uint32_t grp_m = 8u;

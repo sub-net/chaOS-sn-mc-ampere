@@ -774,6 +774,128 @@ const PARK_SMALL_SPARE_BYTES: usize = 24 * 1024 * 1024;
 /// Upper capacity threshold classifying a pooled park buffer as a small spare.
 const PARK_SMALL_MAX_CAP: usize = 32 * 1024 * 1024;
 
+/// Backing payload for a parked DDR5 prefix checkpoint (`v0.21.0`: zero-copy delta sharing).
+/// `Delta` holds only `SWA + 13 x Global[base_pos..saved_pos) + DF2` (~108–123 MiB) and shares the
+/// immutable `[0..base_pos)` Global KV rows from a `Flat` ancestor via `Arc<Vec<u8>>` — zero
+/// 268 MiB DDR5 memcpy on park and zero reconstruction copy on reload!
+enum ParkedPrefixData {
+    Flat(Arc<Vec<u8>>),
+    Delta {
+        base: Arc<Vec<u8>>,
+        base_pos: usize,
+        swa_bytes: usize,
+        num_global_layers: usize,
+        old_glb_layer: usize,
+        new_glb_layer: usize,
+        df_bytes: usize,
+        logical_len: usize,
+        /// Packed `[SWA | 13 x delta_glb (new_glb_layer - old_glb_layer each) | DF2]`.
+        delta_buf: Vec<u8>,
+    },
+}
+
+impl ParkedPrefixData {
+    #[inline]
+    fn flat(buf: Vec<u8>) -> Self {
+        Self::Flat(Arc::new(buf))
+    }
+
+    #[inline]
+    fn logical_len(&self) -> usize {
+        match self {
+            Self::Flat(v) => v.len(),
+            Self::Delta { logical_len, .. } => *logical_len,
+        }
+    }
+
+    /// Underlying flat base `(arc, pos, swa_bytes, old_glb_layer, df_bytes)` usable for chaining
+    /// depth-1 delta parks without copying immutable Global KV rows.
+    fn delta_base(&self, entry_pos: usize, swa_bytes: usize, num_global_layers: usize, global_row_bytes: usize, df_bytes: usize) -> Option<(Arc<Vec<u8>>, usize)> {
+        match self {
+            Self::Flat(arc) => {
+                let glb = entry_pos.checked_mul(global_row_bytes)?;
+                let exp = swa_bytes
+                    .checked_add(num_global_layers.checked_mul(glb)?)?
+                    .checked_add(df_bytes)?;
+                if arc.len() == exp {
+                    Some((Arc::clone(arc), entry_pos))
+                } else {
+                    None
+                }
+            }
+            Self::Delta { base, base_pos, swa_bytes: s, num_global_layers: ng, df_bytes: df, .. } => {
+                if *s == swa_bytes && *ng == num_global_layers && *df == df_bytes {
+                    Some((Arc::clone(base), *base_pos))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Copy logical byte range `[offset .. offset + dst.len())` directly into `dst` (e.g. an
+    /// `ivshmem` import chunk) with zero intermediate allocation.
+    fn copy_range_into(&self, offset: usize, dst: &mut [u8]) {
+        match self {
+            Self::Flat(v) => dst.copy_from_slice(&v[offset..offset + dst.len()]),
+            Self::Delta {
+                base,
+                swa_bytes,
+                num_global_layers,
+                old_glb_layer,
+                new_glb_layer,
+                df_bytes,
+                delta_buf,
+                ..
+            } => {
+                let end = offset + dst.len();
+                let delta_glb_layer = *new_glb_layer - *old_glb_layer;
+                let mut cursor = 0usize;
+                let mut copy_seg = |src: &[u8]| {
+                    let slen = src.len();
+                    let ov_s = cursor.max(offset);
+                    let ov_e = (cursor + slen).min(end);
+                    if ov_s < ov_e {
+                        let dst_lo = ov_s - offset;
+                        let src_lo = ov_s - cursor;
+                        let n = ov_e - ov_s;
+                        dst[dst_lo..dst_lo + n].copy_from_slice(&src[src_lo..src_lo + n]);
+                    }
+                    cursor += slen;
+                };
+                copy_seg(&delta_buf[0..*swa_bytes]);
+                for g in 0..*num_global_layers {
+                    let b_lo = *swa_bytes + g * *old_glb_layer;
+                    copy_seg(&base[b_lo..b_lo + *old_glb_layer]);
+                    let d_lo = *swa_bytes + g * delta_glb_layer;
+                    copy_seg(&delta_buf[d_lo..d_lo + delta_glb_layer]);
+                }
+                if *df_bytes > 0 {
+                    let df_lo = *swa_bytes + *num_global_layers * delta_glb_layer;
+                    copy_seg(&delta_buf[df_lo..df_lo + *df_bytes]);
+                }
+            }
+        }
+    }
+
+    /// Return owned backing buffers to `park_buf_pool` (unwrapping `Arc` when last owner).
+    fn recycle_into(self, pool: &mut Vec<Vec<u8>>) {
+        match self {
+            Self::Flat(arc) => {
+                if let Ok(buf) = Arc::try_unwrap(arc) {
+                    recycle_park_buf(pool, buf);
+                }
+            }
+            Self::Delta { base, delta_buf, .. } => {
+                recycle_park_buf(pool, delta_buf);
+                if let Ok(buf) = Arc::try_unwrap(base) {
+                    recycle_park_buf(pool, buf);
+                }
+            }
+        }
+    }
+}
+
 /// One serialized GDDR7 prefix-cache checkpoint parked in host DDR5 RAM.
 struct ParkedPrefixEntry {
     tokens: Vec<u32>,
@@ -785,7 +907,7 @@ struct ParkedPrefixEntry {
     hits: u64,
     is_system_prefix: bool,
     is_post_decode: bool,
-    data: Vec<u8>,
+    data: ParkedPrefixData,
     hidraft_pages: Vec<Arc<[u8]>>,
 }
 
@@ -2600,15 +2722,10 @@ impl ShmClient {
         } else {
             BULK_CHUNK_MAX
         };
-        self.drain_prefetched_park_buf();
-        let mut data = take_park_buf(&mut self.park_buf_pool, total_bytes);
-        self.park_high_water_bytes = self.park_high_water_bytes.max(total_bytes);
-        self.maybe_prefetch_park_buf();
-        let mut total_dma_ns = 0u64;
-
-        // Delta-only DDR5 park (`v0.20.0`): when an ancestor of this Glimmer prefix is already in
-        // Host DDR5, Global KV rows `[0..anc_pos)` are immutable — copy them locally in DDR5 RAM
-        // while streaming only `SWA + Global[anc_pos..saved_pos) + DF2` over `ivshmem` (~70% less DMA).
+        // Zero-copy delta DDR5 park (`v0.21.0`): when a base ancestor of this Glimmer prefix is
+        // already in Host DDR5, stream ONLY `SWA + 13 x Global[base_pos..saved_pos) + DF2`
+        // (~108–123 MiB) into a compact pooled buffer and share `[0..base_pos)` via `Arc<Vec<u8>>`
+        // (zero 268 MiB DDR5 memcpy and zero 391 MiB page-fault stall!).
         let delta_plan = if self.guest_engine == Some(EngineKind::Glimmer) {
             plan_glimmer_delta_park(
                 &self.host_prefix_cache,
@@ -2622,29 +2739,27 @@ impl ShmClient {
         } else {
             None
         };
-        let (segments, delta_anc_idx, xfer_bytes) = if let Some(plan) = delta_plan {
-            (plan.segments, Some((plan.anc_idx, plan.anc_pos)), plan.xfer_bytes)
+        let xfer_bytes = delta_plan.as_ref().map_or(total_bytes, |p| p.xfer_bytes);
+        self.drain_prefetched_park_buf();
+        let mut xfer_buf = take_park_buf(&mut self.park_buf_pool, xfer_bytes);
+        self.park_high_water_bytes = self.park_high_water_bytes.max(xfer_bytes);
+        self.maybe_prefetch_park_buf();
+        let mut total_dma_ns = 0u64;
+
+        let dma_list: Vec<(usize, usize)> = if let Some(ref plan) = delta_plan {
+            plan.dma_ranges.clone()
         } else {
-            let mut segs = Vec::with_capacity(total_bytes.div_ceil(chunk_cap));
+            let mut v = Vec::with_capacity(total_bytes.div_ceil(chunk_cap));
             let mut off = 0usize;
             while off < total_bytes {
                 let len = (total_bytes - off).min(chunk_cap);
-                segs.push(ParkSegment::Dma { off, len });
+                v.push((off, len));
                 off += len;
             }
-            (segs, None, total_bytes)
+            v
         };
 
         if use_ping_pong {
-            // Collect DMA segment indices so we can pipeline chunk `k+1` onto the GPU CE while
-            // copying chunk `k` out of `ivshmem` AND overlapping local DDR5 ancestor copies.
-            let dma_list: Vec<(usize, usize)> = segments
-                .iter()
-                .filter_map(|s| match *s {
-                    ParkSegment::Dma { off, len } => Some((off, len)),
-                    ParkSegment::CopyAnc { .. } => None,
-                })
-                .collect();
             let mut dma_push_idx = 0usize;
             let mut in_flight: Option<(u64, usize, usize)> = None;
             if let Some(&(off0, len0)) = dma_list.first() {
@@ -2661,113 +2776,92 @@ impl ShmClient {
                     }
                     Err(e) => {
                         eprintln!("[park] VRAM->DDR5 export push failed slot={slot_idx}: {e}");
-                        recycle_park_buf(&mut self.park_buf_pool, data);
+                        recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
                         return false;
                     }
                 }
             }
-            for seg in &segments {
-                match *seg {
-                    ParkSegment::CopyAnc { anc_off, len } => {
-                        let (anc_idx, _) = delta_anc_idx.expect("CopyAnc requires delta_anc_idx");
-                        data.extend_from_slice(
-                            &self.host_prefix_cache[anc_idx].data[anc_off..anc_off + len],
-                        );
+            while let Some((seq, prev_bulk_off, prev_len)) = in_flight.take() {
+                let resp = match self.wait_reply(MsgType::TokenStep, seq, Duration::from_secs(30)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
+                        recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                        return false;
                     }
-                    ParkSegment::Dma { .. } => {
-                        let Some((seq, prev_bulk_off, prev_len)) = in_flight.take() else {
-                            recycle_park_buf(&mut self.park_buf_pool, data);
-                            return false;
-                        };
-                        let resp =
-                            match self.wait_reply(MsgType::TokenStep, seq, Duration::from_secs(30)) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    eprintln!(
-                                        "[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}"
-                                    );
-                                    recycle_park_buf(&mut self.park_buf_pool, data);
-                                    return false;
-                                }
-                            };
-                        let rp = ReplySlice(resp.payload_slice());
-                        if rp.u32_or(0, 0) as usize != prev_len {
-                            recycle_park_buf(&mut self.park_buf_pool, data);
+                };
+                let rp = ReplySlice(resp.payload_slice());
+                if rp.u32_or(0, 0) as usize != prev_len {
+                    recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                    return false;
+                }
+                total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                if let Some(&(next_off, next_len)) = dma_list.get(dma_push_idx) {
+                    let next_bulk_off = (dma_push_idx & 1) * PARK_PING_PONG_CHUNK;
+                    let mut cp = PayloadWriter::new();
+                    cp.u32(slot_idx as u32)
+                        .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
+                        .u64(next_off as u64)
+                        .u32(next_len as u32)
+                        .u32(next_bulk_off as u32);
+                    match self.push_req(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                        Ok(next_seq) => {
+                            in_flight = Some((next_seq, next_bulk_off, next_len));
+                            dma_push_idx += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("[park] VRAM->DDR5 export push failed slot={slot_idx}: {e}");
+                            recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
                             return false;
                         }
-                        total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-                        if let Some(&(next_off, next_len)) = dma_list.get(dma_push_idx) {
-                            let next_bulk_off = (dma_push_idx & 1) * PARK_PING_PONG_CHUNK;
-                            let mut cp = PayloadWriter::new();
-                            cp.u32(slot_idx as u32)
-                                .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
-                                .u64(next_off as u64)
-                                .u32(next_len as u32)
-                                .u32(next_bulk_off as u32);
-                            match self.push_req(
-                                MsgType::TokenStep,
-                                cp.as_slice(),
-                                Duration::from_secs(30),
-                            ) {
-                                Ok(next_seq) => {
-                                    in_flight = Some((next_seq, next_bulk_off, next_len));
-                                    dma_push_idx += 1;
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "[park] VRAM->DDR5 export push failed slot={slot_idx}: {e}"
-                                    );
-                                    recycle_park_buf(&mut self.park_buf_pool, data);
-                                    return false;
-                                }
-                            }
-                        }
-                        data.extend_from_slice(self.bulk_slice_at(prev_bulk_off, prev_len));
                     }
                 }
+                xfer_buf.extend_from_slice(self.bulk_slice_at(prev_bulk_off, prev_len));
             }
         } else {
-            for seg in &segments {
-                match *seg {
-                    ParkSegment::CopyAnc { anc_off, len } => {
-                        let (anc_idx, _) = delta_anc_idx.expect("CopyAnc requires delta_anc_idx");
-                        data.extend_from_slice(
-                            &self.host_prefix_cache[anc_idx].data[anc_off..anc_off + len],
-                        );
+            for &(off, len) in &dma_list {
+                let mut cp = PayloadWriter::new();
+                cp.u32(slot_idx as u32)
+                    .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
+                    .u64(off as u64)
+                    .u32(len as u32);
+                let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
+                        recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                        return false;
                     }
-                    ParkSegment::Dma { off, len } => {
-                        let mut cp = PayloadWriter::new();
-                        cp.u32(slot_idx as u32)
-                            .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
-                            .u64(off as u64)
-                            .u32(len as u32);
-                        let resp =
-                            match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30))
-                            {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    eprintln!(
-                                        "[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}"
-                                    );
-                                    recycle_park_buf(&mut self.park_buf_pool, data);
-                                    return false;
-                                }
-                            };
-                        let rp = ReplySlice(resp.payload_slice());
-                        if rp.u32_or(0, 0) as usize != len {
-                            recycle_park_buf(&mut self.park_buf_pool, data);
-                            return false;
-                        }
-                        total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-                        data.extend_from_slice(self.bulk_slice(len));
-                    }
+                };
+                let rp = ReplySlice(resp.payload_slice());
+                if rp.u32_or(0, 0) as usize != len {
+                    recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                    return false;
                 }
+                total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                xfer_buf.extend_from_slice(self.bulk_slice(len));
             }
         }
-        if data.len() != total_bytes {
-            recycle_park_buf(&mut self.park_buf_pool, data);
+        if xfer_buf.len() != xfer_bytes {
+            recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
             return false;
         }
+        let delta_anc_pos = delta_plan.as_ref().map(|p| p.base_pos);
+        let parked_data = if let Some(plan) = delta_plan {
+            ParkedPrefixData::Delta {
+                base: plan.base,
+                base_pos: plan.base_pos,
+                swa_bytes: plan.swa_bytes,
+                num_global_layers: plan.num_global_layers,
+                old_glb_layer: plan.old_glb_layer,
+                new_glb_layer: plan.new_glb_layer,
+                df_bytes: plan.df_bytes,
+                logical_len: total_bytes,
+                delta_buf: xfer_buf,
+            }
+        } else {
+            ParkedPrefixData::flat(xfer_buf)
+        };
 
         let entry = ParkedPrefixEntry {
             tokens,
@@ -2779,7 +2873,7 @@ impl ShmClient {
             hits,
             is_system_prefix,
             is_post_decode,
-            data,
+            data: parked_data,
             hidraft_pages,
         };
         if !insert_host_cache_entry(
@@ -2796,7 +2890,7 @@ impl ShmClient {
             let _ = self.evict_vram_slot_rpc(slot_idx);
             self.prefix_slots[slot_idx] = None;
         }
-        if let Some((_, anc_pos)) = delta_anc_idx {
+        if let Some(anc_pos) = delta_anc_pos {
             eprintln!(
                 "[park] VRAM->DDR5 delta slot={} tok={} (anc={}) xfer={:.1}/{:.1}MiB dma={:.1}ms wall={:.1}ms evict={} (ddr5={}/{:.1}MiB)",
                 slot_idx,
@@ -2933,7 +3027,7 @@ impl ShmClient {
         }
         let t_total = Instant::now();
         let entry = self.host_prefix_cache.swap_remove(host_idx);
-        self.host_prefix_bytes = self.host_prefix_bytes.saturating_sub(entry.data.len());
+        self.host_prefix_bytes = self.host_prefix_bytes.saturating_sub(entry.data.logical_len());
 
         let target_idx =
             pick_prefix_eviction_slot(&self.prefix_slots, Instant::now(), &self.queued_vram_rank);
@@ -2982,7 +3076,7 @@ impl ShmClient {
                 self.prefix_slots[cid] = None;
             }
         }
-        if expected_total != entry.data.len() {
+        if expected_total != entry.data.logical_len() {
             let _ = self.evict_vram_slot_rpc(target_idx);
             let _ = insert_host_cache_entry(
                 &mut self.host_prefix_cache,
@@ -3012,8 +3106,7 @@ impl ShmClient {
                 let chunk = (expected_total - off).min(chunk_cap);
                 let is_final = off + chunk == expected_total;
                 let bulk_off = (idx & 1) * IMPORT_PING_PONG_CHUNK;
-                self.bulk_mut_at(bulk_off, chunk)
-                    .copy_from_slice(&entry.data[off..off + chunk]);
+                entry.data.copy_range_into(off, self.bulk_mut_at(bulk_off, chunk));
                 if let Some((prev_seq, prev_len)) = in_flight.take() {
                     match self.wait_reply(MsgType::TokenStep, prev_seq, Duration::from_secs(30)) {
                         Ok(r) => {
@@ -3072,7 +3165,7 @@ impl ShmClient {
             while off < expected_total {
                 let chunk = (expected_total - off).min(chunk_cap);
                 let is_final = off + chunk == expected_total;
-                self.bulk_mut(chunk).copy_from_slice(&entry.data[off..off + chunk]);
+                entry.data.copy_range_into(off, self.bulk_mut(chunk));
                 let mut cp = PayloadWriter::new();
                 cp.u32(target_idx as u32)
                     .u32(STEP_MODE_CACHE_IMPORT_CHUNK)
@@ -3110,7 +3203,7 @@ impl ShmClient {
 
         let p2 = entry.prev2;
         let p1 = entry.prev1;
-        let size_bytes = entry.data.len();
+        let size_bytes = entry.data.logical_len();
         self.prefix_clock = self.prefix_clock.wrapping_add(1);
         self.prefix_slots[target_idx] = Some(PrefixEntry {
             tokens: entry.tokens.clone(),
@@ -3830,21 +3923,21 @@ fn is_pinned_system_prefix(is_system_prefix: bool, hits: u64, idle_secs: f64) ->
 ///      `>= 4 h` for shared system prefixes).
 ///    - Tier 1 (active session): reused single-session prefixes (`hits > 0 && idle < 30 min`).
 ///    - Tier 2 (pinned shared system prefix): reused system+tools boundary checkpoints
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ParkSegment {
-    Dma { off: usize, len: usize },
-    CopyAnc { anc_off: usize, len: usize },
-}
-
 struct GlimmerDeltaParkPlan {
-    anc_idx: usize,
-    anc_pos: usize,
-    segments: Vec<ParkSegment>,
+    base: Arc<Vec<u8>>,
+    base_pos: usize,
+    swa_bytes: usize,
+    num_global_layers: usize,
+    old_glb_layer: usize,
+    new_glb_layer: usize,
+    df_bytes: usize,
+    dma_ranges: Vec<(usize, usize)>,
     xfer_bytes: usize,
 }
 
-/// Build a bit-exact delta export plan for a Glimmer VRAM prefix slot when an immutable ancestor
-/// (`anc_pos >= 4096`, `anc_pos * 2 > saved_pos`) already sits in Host DDR5.
+/// Build a zero-copy depth-1 delta export plan for a Glimmer VRAM prefix slot when a flat base
+/// (`base_pos >= 4096`, `base_pos * 2 > saved_pos`, `saved_pos - base_pos <= 16384`) already sits
+/// in Host DDR5 (either directly as `Flat` or shared via a prior `Delta` entry's `Arc`).
 fn plan_glimmer_delta_park(
     cache: &[ParkedPrefixEntry],
     tokens: &[u32],
@@ -3866,6 +3959,7 @@ fn plan_glimmer_delta_park(
         inference::glimmer::NUM_GLOBAL_LAYERS,
         inference::glimmer::GLOBAL_KV_ROW_BYTES,
         4_096,
+        16_384,
     )
 }
 
@@ -3882,6 +3976,7 @@ fn plan_glimmer_delta_park_with_geom(
     num_global_layers: usize,
     global_row_bytes: usize,
     min_anc_tokens: usize,
+    max_delta_tokens: usize,
 ) -> Option<GlimmerDeltaParkPlan> {
     if chunk_cap == 0 || saved_pos <= min_anc_tokens || tokens.len() != saved_pos {
         return None;
@@ -3890,54 +3985,67 @@ fn plan_glimmer_delta_park_with_geom(
     let new_glb_total = num_global_layers.checked_mul(new_glb_layer)?;
     let df_bytes = total_bytes.checked_sub(swa_bytes.checked_add(new_glb_total)?)?;
 
-    let mut best: Option<(usize, usize)> = None;
-    for (idx, ent) in cache.iter().enumerate() {
-        let clen = ent.tokens.len();
-        if ent.loop_depth != loop_depth
-            || ent.use_t1 != use_t1
-            || clen < min_anc_tokens
-            || clen >= saved_pos
-            || clen * 2 <= saved_pos
+    let mut best: Option<(Arc<Vec<u8>>, usize)> = None;
+    for ent in cache {
+        if ent.loop_depth != loop_depth || ent.use_t1 != use_t1 {
+            continue;
+        }
+        let Some((base_arc, base_pos)) = ent.data.delta_base(
+            ent.tokens.len(),
+            swa_bytes,
+            num_global_layers,
+            global_row_bytes,
+            df_bytes,
+        ) else {
+            continue;
+        };
+        if base_pos < min_anc_tokens
+            || base_pos >= saved_pos
+            || base_pos * 2 <= saved_pos
+            || saved_pos - base_pos > max_delta_tokens
+            || ent.tokens.len() < base_pos
+            || tokens[..base_pos] != ent.tokens[..base_pos]
         {
             continue;
         }
-        let old_glb_layer = clen.checked_mul(global_row_bytes)?;
-        let expected_old = swa_bytes
-            .checked_add(num_global_layers.checked_mul(old_glb_layer)?)?
-            .checked_add(df_bytes)?;
-        if ent.data.len() != expected_old || !tokens.starts_with(&ent.tokens) {
-            continue;
-        }
-        if best.is_none_or(|(_, blen)| clen > blen) {
-            best = Some((idx, clen));
+        if best.as_ref().is_none_or(|(_, bp)| base_pos > *bp) {
+            best = Some((base_arc, base_pos));
         }
     }
-    let (anc_idx, anc_pos) = best?;
-    let old_glb_layer = anc_pos * global_row_bytes;
+    let (base, base_pos) = best?;
+    let old_glb_layer = base_pos * global_row_bytes;
     let delta_glb_layer = new_glb_layer - old_glb_layer;
 
-    let mut segments = Vec::with_capacity(swa_bytes.div_ceil(chunk_cap) + num_global_layers * 2 + 8);
+    let mut dma_ranges = Vec::with_capacity(swa_bytes.div_ceil(chunk_cap) + num_global_layers + 8);
     let mut xfer_bytes = 0usize;
-    let push_dma = |segments: &mut Vec<ParkSegment>, xfer_bytes: &mut usize, mut off: usize, mut rem: usize| {
+    let push_dma = |ranges: &mut Vec<(usize, usize)>, xfer: &mut usize, mut off: usize, mut rem: usize| {
         while rem > 0 {
             let take = rem.min(chunk_cap);
-            segments.push(ParkSegment::Dma { off, len: take });
-            *xfer_bytes += take;
+            ranges.push((off, take));
+            *xfer += take;
             off += take;
             rem -= take;
         }
     };
-    push_dma(&mut segments, &mut xfer_bytes, 0, swa_bytes);
+    push_dma(&mut dma_ranges, &mut xfer_bytes, 0, swa_bytes);
     for g in 0..num_global_layers {
-        let anc_off = swa_bytes + g * old_glb_layer;
-        segments.push(ParkSegment::CopyAnc { anc_off, len: old_glb_layer });
         let delta_off = swa_bytes + g * new_glb_layer + old_glb_layer;
-        push_dma(&mut segments, &mut xfer_bytes, delta_off, delta_glb_layer);
+        push_dma(&mut dma_ranges, &mut xfer_bytes, delta_off, delta_glb_layer);
     }
     if df_bytes > 0 {
-        push_dma(&mut segments, &mut xfer_bytes, swa_bytes + new_glb_total, df_bytes);
+        push_dma(&mut dma_ranges, &mut xfer_bytes, swa_bytes + new_glb_total, df_bytes);
     }
-    Some(GlimmerDeltaParkPlan { anc_idx, anc_pos, segments, xfer_bytes })
+    Some(GlimmerDeltaParkPlan {
+        base,
+        base_pos,
+        swa_bytes,
+        num_global_layers,
+        old_glb_layer,
+        new_glb_layer,
+        df_bytes,
+        dma_ranges,
+        xfer_bytes,
+    })
 }
 
 /// Build a 32 KiB L1-cached session-local bigram/trigram PMI hash table (`DForkTree`,
@@ -3977,10 +4085,11 @@ pub fn build_session_pmi_table(prompt_tokens: &[u32]) -> Vec<u8> {
             *c3.entry(k3).or_insert(0) += 1;
         }
     }
-    let min_c2 = if slice.len() >= 2048 { 2u32 } else { 1u32 };
+    // Require cnt >= 2 for both bigrams and trigrams so single-occurrence prompt n-grams do not
+    // add spurious bias on short prompts (e.g. nothink-55) while capturing real domain repeats.
     let mut cands: Vec<(u32, u16, u64)> = Vec::with_capacity(c2.len().min(4096) + c3.len().min(4096));
     for (&k2, &cnt) in &c2 {
-        if cnt < min_c2 {
+        if cnt < 2 {
             continue;
         }
         let b = ((k2 >> 20) & 0xF_FFFF) as u32;
@@ -3996,6 +4105,9 @@ pub fn build_session_pmi_table(prompt_tokens: &[u32]) -> Vec<u8> {
         }
     }
     for (&k3, &cnt) in &c3 {
+        if cnt < 2 {
+            continue;
+        }
         let a = ((k3 >> 40) & 0xF_FFFF) as u32;
         let b = ((k3 >> 20) & 0xF_FFFF) as u32;
         let c = (k3 & 0xF_FFFF) as u32;
@@ -4400,9 +4512,9 @@ fn insert_host_cache_entry(
     pool: &mut Vec<Vec<u8>>,
     entry: ParkedPrefixEntry,
 ) -> bool {
-    let need = entry.data.len();
+    let need = entry.data.logical_len();
     if need == 0 || need > max_bytes {
-        recycle_park_buf(pool, entry.data);
+        entry.data.recycle_into(pool);
         return false;
     }
     // Collapse linear multi-turn agent chains: supersede any single-use (`hits <= 1`) non-system
@@ -4422,8 +4534,8 @@ fn insert_host_cache_entry(
             && entry.tokens.starts_with(&e.tokens);
         if is_linear_ancestor {
             let removed = cache.swap_remove(i);
-            *used_bytes = used_bytes.saturating_sub(removed.data.len());
-            recycle_park_buf(pool, removed.data);
+            *used_bytes = used_bytes.saturating_sub(removed.data.logical_len());
+            removed.data.recycle_into(pool);
         } else {
             i += 1;
         }
@@ -4442,8 +4554,8 @@ fn insert_host_cache_entry(
             break;
         };
         let removed = cache.swap_remove(victim);
-        *used_bytes = used_bytes.saturating_sub(removed.data.len());
-        recycle_park_buf(pool, removed.data);
+        *used_bytes = used_bytes.saturating_sub(removed.data.logical_len());
+        removed.data.recycle_into(pool);
     }
     *used_bytes = used_bytes.saturating_add(need);
     cache.push(entry);
@@ -4628,7 +4740,7 @@ mod prefix_eviction_tests {
             hits: 0,
             is_system_prefix: false,
             is_post_decode: false,
-            data: old_flat,
+            data: ParkedPrefixData::flat(old_flat),
             hidraft_pages: Vec::new(),
         }];
         let new_toks: Vec<u32> = (0..new_pos as u32).collect();
@@ -4644,22 +4756,36 @@ mod prefix_eviction_tests {
             num_glb,
             row_bytes,
             32,
+            64,
         )
         .expect("delta park plan must trigger");
 
         assert!(plan.xfer_bytes < new_flat.len() / 4);
-        let mut rebuilt = Vec::with_capacity(new_flat.len());
-        for seg in &plan.segments {
-            match *seg {
-                ParkSegment::CopyAnc { anc_off, len } => {
-                    rebuilt.extend_from_slice(&cache[plan.anc_idx].data[anc_off..anc_off + len]);
-                }
-                ParkSegment::Dma { off, len } => {
-                    rebuilt.extend_from_slice(&new_flat[off..off + len]);
-                }
-            }
+        let mut delta_buf = Vec::with_capacity(plan.xfer_bytes);
+        for &(off, len) in &plan.dma_ranges {
+            delta_buf.extend_from_slice(&new_flat[off..off + len]);
         }
-        assert_eq!(rebuilt, new_flat);
+        let delta_data = ParkedPrefixData::Delta {
+            base: plan.base,
+            base_pos: plan.base_pos,
+            swa_bytes: plan.swa_bytes,
+            num_global_layers: plan.num_global_layers,
+            old_glb_layer: plan.old_glb_layer,
+            new_glb_layer: plan.new_glb_layer,
+            df_bytes: plan.df_bytes,
+            logical_len: new_flat.len(),
+            delta_buf,
+        };
+        // Stream out in arbitrary unaligned chunks (e.g. 73 B) as `promote_host_prefix_to_vram` does
+        // and verify bit-for-bit equality with the full flat export!
+        let mut streamed = vec![0u8; new_flat.len()];
+        let mut off = 0usize;
+        while off < new_flat.len() {
+            let chunk = (new_flat.len() - off).min(73);
+            delta_data.copy_range_into(off, &mut streamed[off..off + chunk]);
+            off += chunk;
+        }
+        assert_eq!(streamed, new_flat);
     }
 
     #[test]
@@ -4812,7 +4938,7 @@ mod prefix_eviction_tests {
             hits,
             is_system_prefix: false,
             is_post_decode: false,
-            data: vec![0u8; bytes],
+            data: ParkedPrefixData::flat(vec![0u8; bytes]),
             hidraft_pages: Vec::new(),
         };
 
@@ -4897,7 +5023,7 @@ mod prefix_eviction_tests {
             hits,
             is_system_prefix: false,
             is_post_decode: false,
-            data: vec![0u8; 100],
+            data: ParkedPrefixData::flat(vec![0u8; 100]),
             hidraft_pages: Vec::new(),
         };
 
@@ -4984,7 +5110,7 @@ mod prefix_eviction_tests {
             hits: 0,
             is_system_prefix: false,
             is_post_decode,
-            data: vec![0u8; 100],
+            data: ParkedPrefixData::flat(vec![0u8; 100]),
             hidraft_pages: Vec::new(),
         };
 
