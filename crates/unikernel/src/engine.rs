@@ -448,6 +448,16 @@ impl ActiveEngine {
         self.0.step_gl_mb_df16(bar0, bar1, lane_slots, anchors)
     }
 
+    pub fn upload_gl_pmi_table(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        table_bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        self.0.upload_gl_pmi_table(bar0, bar1, slot_id, table_bytes)
+    }
+
     pub fn step_nc_mb_spec4(
         &mut self,
         _bar0: &MmioRegion,

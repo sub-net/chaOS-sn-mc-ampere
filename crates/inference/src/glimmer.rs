@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 16;
+pub const KERNEL_VERSION: u32 = 17;
 pub const NUM_KERNELS: usize = 57;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -530,7 +530,9 @@ pub mod scratch {
     pub const MB_DF_CONV_PART: u64 = 0x151A_0000;      //   2 MiB   [4, 2, 16, 1664] FP32 (851,968 B)
     pub const MB_DF_K_BLK: u64 = 0x153A_0000;          // 256 KiB   [64, 1024] FP32 (262,144 B)
     pub const MB_DF_V_BLK: u64 = 0x153E_0000;          // 256 KiB   [64, 1024] FP32 (262,144 B)
-    // End of scratch used: 0x1542_0000 (~340.1 MiB) < 384 MiB (0x1800_0000)
+    // Session-local DForkTree bigram/trigram PMI hash tables (v0.20.0, 4 slots x 4096 x 8 B = 128 KiB)
+    pub const DF_PMI_TABLE: u64 = 0x1542_0000;         // 128 KiB   [4, 4096] u64 (131,072 B)
+    // End of scratch used: 0x1544_0000 (~340.25 MiB) < 384 MiB (0x1800_0000)
 }
 
 /// Meta Muse Glimmer 1.5 50-layer Ring-0 ViT (`muse_glimmer_vision` + `vision_adapter` + `vision_projection`)
@@ -1196,6 +1198,170 @@ pub struct MbDvlLayout {
     pub lane_k: [u32; 4],
 }
 
+/// DForkTree (`arxiv:2611.12356`) session-local GPU n-gram PMI table geometry (`v0.20.0`).
+/// 4 active slots x 4,096 u64 entries = 128 KiB (32 KiB/slot -> L1/L2-resident on GA102).
+pub const DF_PMI_SLOTS: usize = 4;
+pub const DF_PMI_ENTRIES: usize = 4096;
+pub const DF_PMI_SLOT_BYTES: usize = DF_PMI_ENTRIES * 8;
+
+/// SplitMix64 hash matching `gl_df_pmi_mix64` in `kernels/glimmer_sm86.cu` bit-for-bit.
+#[inline]
+pub const fn df_pmi_mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Pack a bigram `(b, c)` into a collision-free 64-bit key (vocab `< 2^18` fits in 20 bits/token).
+#[inline]
+pub const fn df_pmi_bigram_key(b: u32, c: u32) -> u64 {
+    (((b as u64) & 0xF_FFFF) << 20) | ((c as u64) & 0xF_FFFF)
+}
+
+/// Pack a trigram `(a, b, c)` into a collision-free 64-bit key (bit 63 distinguishes trigrams).
+#[inline]
+pub const fn df_pmi_trigram_key(a: u32, b: u32, c: u32) -> u64 {
+    (1u64 << 63)
+        | (((a as u64) & 0xF_FFFF) << 40)
+        | (((b as u64) & 0xF_FFFF) << 20)
+        | ((c as u64) & 0xF_FFFF)
+}
+
+/// Encode `(hash, pmi_q8)` into a non-zero 64-bit table entry (`[63..16]=tag48`, `[15..0]=pmi_q8`).
+#[inline]
+pub const fn df_pmi_pack_entry(h: u64, pmi_q8: u16) -> u64 {
+    let tag = h & !0xFFFFu64;
+    let safe_tag = if tag == 0 { 0x0001_0000u64 } else { tag };
+    safe_tag | (pmi_q8 as u64)
+}
+
+/// Closed-loop online speculative verification budget model (`LightSpec`, `arxiv:2612.17465`).
+/// Tracks measured GPU step-time EMAs for `B=32`, `B=48`, and `B=64` MB-DF16 verify shapes and
+/// picks the `Q_TILE=8` DVL layout maximizing `expected_committed_tokens / measured_gpu_ns`.
+#[derive(Clone, Copy, Debug)]
+pub struct LightSpecCostModel {
+    pub b32_ns_ema: f32,
+    pub b48_ns_ema: f32,
+    pub b64_ns_ema: f32,
+}
+
+impl Default for LightSpecCostModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LightSpecCostModel {
+    pub const fn new() -> Self {
+        // Initial priors calibrated to GA102 RTX 3090 (375 W, mclk+1800 / gpc+195).
+        Self {
+            b32_ns_ema: 34_000_000.0,
+            b48_ns_ema: 44_000_000.0,
+            b64_ns_ema: 50_000_000.0,
+        }
+    }
+
+    /// Update the measured GPU latency EMA for `total_b` (`<=32`, `33..=48`, or `>48`),
+    /// preserving monotonicity `b32 <= b48 <= b64`.
+    pub fn observe(&mut self, total_b: u32, dt_ns: u64) {
+        if dt_ns < 5_000_000 || dt_ns > 500_000_000 {
+            return;
+        }
+        let obs = dt_ns as f32;
+        const ALPHA: f32 = 0.20;
+        if total_b <= 32 {
+            self.b32_ns_ema = (1.0 - ALPHA) * self.b32_ns_ema + ALPHA * obs;
+            if self.b48_ns_ema < self.b32_ns_ema {
+                self.b48_ns_ema = self.b32_ns_ema;
+            }
+            if self.b64_ns_ema < self.b48_ns_ema {
+                self.b64_ns_ema = self.b48_ns_ema;
+            }
+        } else if total_b <= 48 {
+            self.b48_ns_ema = (1.0 - ALPHA) * self.b48_ns_ema + ALPHA * obs;
+            if self.b48_ns_ema < self.b32_ns_ema {
+                self.b32_ns_ema = self.b48_ns_ema;
+            }
+            if self.b64_ns_ema < self.b48_ns_ema {
+                self.b64_ns_ema = self.b48_ns_ema;
+            }
+        } else {
+            self.b64_ns_ema = (1.0 - ALPHA) * self.b64_ns_ema + ALPHA * obs;
+            if self.b48_ns_ema > self.b64_ns_ema {
+                self.b48_ns_ema = self.b64_ns_ema;
+            }
+            if self.b32_ns_ema > self.b48_ns_ema {
+                self.b32_ns_ema = self.b48_ns_ema;
+            }
+        }
+    }
+
+    /// Select the `Q_TILE=8`-aligned DVL layout maximizing `expected_committed_tokens / ns`:
+    /// - `L <= 2`: always `full_width(L)` (`16 + 16 = 32` already fits `B=32`).
+    /// - `L == 3`: compare `B=32` (`16+8+8`, highest-EMA lane gets 16) vs `B=48` (`16+16+16`).
+    /// - `L == 4`: compare `B=32` (`8+8+8+8`) vs `B=48` (`16+16+8+8`, top-2 lanes get 16) vs `B=64` (`16*4`).
+    pub fn choose(&self, l_cnt: usize, acc_emas: &[f32; 4]) -> MbDvlLayout {
+        let l = l_cnt.clamp(1, 4);
+        if l <= 2 {
+            return MbDvlLayout::full_width(l);
+        }
+        let exp_toks = |lane_k: &[u32; 4]| -> f32 {
+            let mut s = 0.0f32;
+            for i in 0..l {
+                let k = lane_k[i] as f32;
+                let e = acc_emas[i].clamp(1.0, 16.0);
+                s += if e < k { e } else { k };
+            }
+            s
+        };
+        if l == 3 {
+            let mut hi = 0usize;
+            for i in 1..3 {
+                if acc_emas[i] > acc_emas[hi] {
+                    hi = i;
+                }
+            }
+            let mut k32 = [8u32, 8, 8, 0];
+            k32[hi] = 16;
+            let k48 = [16u32, 16, 16, 0];
+            let v32 = exp_toks(&k32) / self.b32_ns_ema.max(1.0);
+            let v48 = exp_toks(&k48) / self.b48_ns_ema.max(1.0);
+            return if v48 > v32 {
+                MbDvlLayout::from_lane_k(3, k48)
+            } else {
+                MbDvlLayout::from_lane_k(3, k32)
+            };
+        }
+        // L == 4: rank indices by descending acceptance EMA.
+        let mut order = [0usize, 1, 2, 3];
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                if acc_emas[order[j]] > acc_emas[order[i]] {
+                    order.swap(i, j);
+                }
+            }
+        }
+        let k32 = [8u32, 8, 8, 8];
+        let mut k48 = [8u32, 8, 8, 8];
+        k48[order[0]] = 16;
+        k48[order[1]] = 16;
+        let k64 = [16u32, 16, 16, 16];
+
+        let v32 = exp_toks(&k32) / self.b32_ns_ema.max(1.0);
+        let v48 = exp_toks(&k48) / self.b48_ns_ema.max(1.0);
+        let v64 = exp_toks(&k64) / self.b64_ns_ema.max(1.0);
+        if v64 > v48 && v64 > v32 {
+            MbDvlLayout::from_lane_k(4, k64)
+        } else if v48 > v32 {
+            MbDvlLayout::from_lane_k(4, k48)
+        } else {
+            MbDvlLayout::from_lane_k(4, k32)
+        }
+    }
+}
+
 impl MbDvlLayout {
     /// Ceiling-reactive acceptance EMA threshold below which an 8-token DVL slice avoids wasted
     /// verify rows while keeping high-acceptance bursts at full 16 tokens (`arxiv:2608.30427`).
@@ -1633,6 +1799,7 @@ mod tests {
         assert!(scratch::SCALAR_MB_DF_Q2_CNT_HI + 4 <= scratch::EMBED_BF16);
         assert!(scratch::SCALAR_MB_DVL_HDR + 48 <= scratch::EMBED_BF16);
         assert!(scratch::SCALAR_MB_DF_BODY_B + 4 <= scratch::EMBED_BF16);
+        assert!(scratch::DF_PMI_TABLE + (DF_PMI_SLOTS * DF_PMI_SLOT_BYTES) as u64 <= scratch::ARENA_BYTES);
         assert!(scratch::DF_X + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_XN);
         assert!(scratch::DF_XN + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_CONV_COEFF);
         assert!(scratch::DF_CONV_COEFF + (32 * DF_CONV_PROJ_DIM * 4) as u64 <= scratch::DF_CONV_OUT);
@@ -1680,5 +1847,36 @@ mod tests {
         assert_eq!(l4_full.lane_k, [16, 16, 16, 16]);
         assert_eq!(l4_full.tile_lanes, 0x3322_1100);
         assert_eq!(l4_full.tile_offs, 0x1010_1010);
+    }
+
+    #[test]
+    fn lightspec_closed_loop_dvl_picks_b32_b48_or_b64_by_measured_throughput() {
+        let mut m = LightSpecCostModel::new();
+        // Low/moderate acceptance across all 4 lanes -> B=32 (8+8+8+8) wins easily.
+        let low4 = m.choose(4, &[5.5, 6.0, 5.0, 6.5]);
+        assert_eq!(low4.total_b, 32);
+        assert_eq!(low4.lane_k, [8, 8, 8, 8]);
+
+        // Mixed 4way (2 high-accept think lanes at ~14 + 2 low-accept nothink lanes at ~4.5):
+        // B=48 (16+16+8+8) beats both B=32 (clips both think lanes) and B=64 (wastes 16 rows).
+        let mixed4 = m.choose(4, &[14.0, 4.5, 13.5, 4.5]);
+        assert_eq!(mixed4.total_b, 48);
+        assert_eq!(mixed4.lane_k, [16, 8, 16, 8]);
+        assert_eq!(mixed4.lane_base, [0, 16, 24, 40]);
+
+        // All 4 lanes high-accept (~14.5) -> B=64 wins.
+        let hi4 = m.choose(4, &[14.5, 14.0, 14.5, 14.0]);
+        assert_eq!(hi4.total_b, 64);
+        assert_eq!(hi4.lane_k, [16, 16, 16, 16]);
+
+        // Online observation updates preserve monotonicity and shift decisions when B=64 is slow.
+        for _ in 0..10 {
+            m.observe(32, 30_000_000);
+            m.observe(48, 42_000_000);
+            m.observe(64, 70_000_000);
+        }
+        assert!(m.b32_ns_ema <= m.b48_ns_ema && m.b48_ns_ema <= m.b64_ns_ema);
+        let adapted = m.choose(4, &[10.5, 10.5, 10.5, 10.5]);
+        assert_eq!(adapted.total_b, 32);
     }
 }

@@ -1874,6 +1874,32 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 59);
                                 }
                             }
+                            inference::ipc::STEP_MODE_GL_PMI_UPLOAD => {
+                                // payload: [0..4] slot_id (arg0), [4..8] mode, [8..12] byte_len (0 = zero table, 32768 = bulk)
+                                let byte_len = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize
+                                } else {
+                                    0
+                                };
+                                let res = if byte_len == 0 {
+                                    eng.upload_gl_pmi_table(bar0, bar1.as_ref(), arg0, &[])
+                                } else if byte_len == inference::glimmer::DF_PMI_SLOT_BYTES {
+                                    if let Some(bulk) = shm_bulk_slice(shm, byte_len) {
+                                        eng.upload_gl_pmi_table(bar0, bar1.as_ref(), arg0, bulk)
+                                    } else {
+                                        Err(chaos::ga102::rm_client::ExecError::MissingStaticInfo)
+                                    }
+                                } else {
+                                    Err(chaos::ga102::rm_client::ExecError::MissingStaticInfo)
+                                };
+                                match res {
+                                    Ok(()) => push_reply(
+                                        shm,
+                                        Message::new(MsgType::OutputToken, msg.seq, &arg0.to_le_bytes()),
+                                    ),
+                                    Err(_) => send_error(shm, msg.seq, 65),
+                                }
+                            }
                             inference::ipc::STEP_MODE_NC_MB_SPEC4 => {
                                 let l_cnt = (arg0 as usize).min(4);
                                 if l_cnt >= 2 && p.len() >= 12 + l_cnt * 4 {

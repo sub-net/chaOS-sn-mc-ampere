@@ -20,13 +20,13 @@ use chaos::ga102::runtime::{AmpereRuntime, GraphSlice};
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
 use inference::glimmer::{
-    DF_BLOCK_SIZE, DF_CONV_GROUPS, DF_KV_DIM, DF_NUM_DRAFTS, DF_NUM_LAYERS,
-    DF_Q_DIM, DF_Q_HEADS, DF_QKV_DIM, DF_RING_SLOT_BYTES, DF_SEL_RANK, DF_SWA_WINDOW, GATE_UP_DIM,
-    GL_MAX_ACTIVE_SLOTS, GL_MAX_BATCH, GL_Q2_DATA_BYTES, GL_Q2_SCALE_BYTES, GL_Q2_TILES,
-    GLOBAL_KV_ROW_BYTES, GLOBAL_TOK_KV_BYTES, GlKernelId, GlimmerHeader, HEAD_DIM, HIDDEN_SIZE,
-    INTERMEDIATE_SIZE, KERNEL_VERSION, KV_HEADS, KV_ROW_BYTES, KernelMeta, LAYER_KIND_GLOBAL,
-    LAYER_KIND_SWA, LM_HEAD_GRID, LOGIT_SOFTCAP, MbDvlLayout, NUM_GLOBAL_LAYERS, NUM_KERNELS,
-    NUM_LAYERS,
+    DF_BLOCK_SIZE, DF_CONV_GROUPS, DF_KV_DIM, DF_NUM_DRAFTS, DF_NUM_LAYERS, DF_PMI_SLOT_BYTES,
+    DF_PMI_SLOTS, DF_Q_DIM, DF_Q_HEADS, DF_QKV_DIM, DF_RING_SLOT_BYTES, DF_SEL_RANK, DF_SWA_WINDOW,
+    GATE_UP_DIM, GL_MAX_ACTIVE_SLOTS, GL_MAX_BATCH, GL_Q2_DATA_BYTES, GL_Q2_SCALE_BYTES,
+    GL_Q2_TILES, GLOBAL_KV_ROW_BYTES, GLOBAL_TOK_KV_BYTES, GlKernelId, GlimmerHeader, HEAD_DIM,
+    HIDDEN_SIZE, INTERMEDIATE_SIZE, KERNEL_VERSION, KV_HEADS, KV_ROW_BYTES, KernelMeta,
+    LAYER_KIND_GLOBAL, LAYER_KIND_SWA, LM_HEAD_GRID, LOGIT_SOFTCAP, LightSpecCostModel,
+    MbDvlLayout, NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS,
     OUTPUT_MULTIPLIER, PEN_SLOT_STRIDE, PGlBf16ToF32Norm, PGlDfCheckAccept, PGlDfConv2Apply,
     PGlDfConv2PostAddNorm, PGlDfConv2ProjPre, PGlDfHiddenProjBf16, PGlDfInitBlock, PGlDfPairScores,
     PGlDfQkRopeRing, PGlDfSelectWalk, PGlDfTop16Stage1, PGlDfTop16Stage2, PGlDfTreeAccept,
@@ -209,6 +209,8 @@ pub struct GlimmerEngine {
     g_pen_update: GraphSlice,
     // ReAnchor slot ownership tracking (zero SCALAR_RA_LEN on any slot switch / prefill / reset)
     last_df16_slot: Option<usize>,
+    // LightSpec (arxiv:2612.17465) closed-loop MB-DF16 DVL cost model (B=32 / B=48 / B=64)
+    lightspec: LightSpecCostModel,
     // PDL recording state
     pdl_active: bool,
     pdl_prev_slot: Option<usize>,
@@ -337,6 +339,7 @@ impl GlimmerEngine {
             g_vis_encode: GraphSlice::default(),
             g_pen_update: GraphSlice::default(),
             last_df16_slot: None,
+            lightspec: LightSpecCostModel::new(),
             pdl_active: false,
             pdl_prev_slot: None,
             pdl_next_latch: 1,
@@ -1421,11 +1424,14 @@ impl GlimmerEngine {
                 BodyKind::PrefillB128
                 | BodyKind::PrefillB256
                 | BodyKind::Prefill => {
+                    const OUT_BF16_FLAG: u32 = 0x4000_0000;
                     let pf_sk = match kind {
                         BodyKind::PrefillB128 => 3u32,
                         BodyKind::PrefillB256 => 2u32,
                         _ => 1u32,
                     };
+                    // Write `GATE_UP_OUT` as BF16 (bit 30) -> halves GDDR6X traffic (~4.05 GiB saved
+                    // per 512-tok prefill across 52 layers) with zero exponent overflow risk!
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
                         [(GATE_UP_DIM as u32).div_ceil(128), max_b.div_ceil(128), 1],
@@ -1441,11 +1447,11 @@ impl GlimmerEngine {
                             n_out: GATE_UP_DIM as u32,
                             k_in: HIDDEN_SIZE as u32,
                             w_s2: l.w_gu_s2,
-                            out_stride: (GATE_UP_DIM as u32) | X_F16_FLAG,
+                            out_stride: (GATE_UP_DIM as u32) | X_F16_FLAG | OUT_BF16_FLAG,
                         },
                         true,
                     )?;
-                    // Fused SwiGLU -> pre-scaled FP16 (19.5 MiB for B=512, fits inside 39 MiB FFN_ACT!)
+                    // Fused BF16 SwiGLU -> pre-scaled FP16 (write_nvfp4 = 6: read BF16, write FP16*0.25!)
                     self.push_k(
                         GlKernelId::SwigluQuantNvfp4,
                         [max_b, 4, 1],
@@ -1458,7 +1464,7 @@ impl GlimmerEngine {
                             gate_up_f32: sb + scratch::GATE_UP_OUT,
                             batch_ptr,
                             inter_size: INTERMEDIATE_SIZE as u32,
-                            write_nvfp4: 2,
+                            write_nvfp4: 6,
                         },
                         true,
                     )?;
@@ -2483,7 +2489,7 @@ impl GlimmerEngine {
                     anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
                     inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
                     seed_ptr: sb + scratch::SCALAR_SEED,
-                    ra_meta_ptr: 0,
+                    ra_meta_ptr: sb + scratch::DF_PMI_TABLE,
                     suffix_meta_ptr: sb + scratch::SCALAR_SUFFIX_LEN,
                     out_mult: 1.0,
                     softcap: 0.0,
@@ -4797,7 +4803,8 @@ impl GlimmerEngine {
         if use_tree {
             let slen = suffix_toks.len().min(15);
             let mut sbuf = [0u8; 64];
-            sbuf[0..4].copy_from_slice(&(slen as u32).to_le_bytes());
+            let hdr = (slen as u32) | (((sid & 3) as u32) << 16);
+            sbuf[0..4].copy_from_slice(&hdr.to_le_bytes());
             for (i, &tk) in suffix_toks[..slen].iter().enumerate() {
                 sbuf[4 + i * 4..8 + i * 4].copy_from_slice(&tk.to_le_bytes());
             }
@@ -4853,6 +4860,32 @@ impl GlimmerEngine {
             self.active_slots[sid].rng_seed.wrapping_add(max_acc as u64);
         self.inc_pen_tokens(bar0, bar1, sid, &out_toks[..accept as usize])?;
         Ok((accept, out_toks, dt))
+    }
+
+    /// Upload (or zero when `table_bytes.is_empty()`) the 32 KiB session-local DForkTree PMI
+    /// hash table (`arxiv:2611.12356`) for active slot `slot_id` (`0..4`).
+    pub fn upload_gl_pmi_table(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        table_bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        let sid = slot_id as usize;
+        if sid >= DF_PMI_SLOTS || sid >= self.num_active_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let dst_va =
+            self.scratch_va + scratch::DF_PMI_TABLE + (sid as u64) * (DF_PMI_SLOT_BYTES as u64);
+        if table_bytes.is_empty() {
+            self.rt
+                .memset_vram_dma(bar0, bar1, dst_va, DF_PMI_SLOT_BYTES as u64, 0)?;
+        } else if table_bytes.len() == DF_PMI_SLOT_BYTES {
+            self.rt.upload_vram_dma(bar0, bar1, dst_va, table_bytes)?;
+        } else {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        Ok(())
     }
 
     /// Multi-Batch DFlash-2 speculative decode (`1 <= L <= 4` concurrent slots in 1 RPC):
@@ -4921,7 +4954,7 @@ impl GlimmerEngine {
                 emas[li] = self.active_slots[sids[li]].df_acc_ema;
             }
             let dvl = if self.g_mb_verify16_b32.pb_bytes != 0 {
-                MbDvlLayout::choose(l_cnt, &emas)
+                self.lightspec.choose(l_cnt, &emas)
             } else {
                 MbDvlLayout::full_width(l_cnt)
             };
@@ -5002,12 +5035,16 @@ impl GlimmerEngine {
             ns += 1;
             chain[ns] = self.g_mb_df_commit_all;
             ns += 1;
-            total_dt += self.rt.submit_slices_and_wait(
+            let step_dt = self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
                 &chain[..ns],
                 4_000_000_000,
             )?;
+            total_dt += step_dt;
+            if l_cnt >= 3 {
+                self.lightspec.observe(dvl.total_b, step_dt);
+            }
 
             let dl_len = OUT_TO_ACCEPT_OFF + l_cnt * 4;
             let mut raw = [0u8; OUT_TO_ACCEPT_OFF + GL_MB_DF16_MAX_LANES * 4];

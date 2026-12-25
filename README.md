@@ -84,13 +84,13 @@ Startup environment variables apply automatically on boot and reattach:
 - Host prefix cache: `CHAOS_HOST_CACHE_MIB`, `CHAOS_PREFIX_PARK_IDLE_SECS`, `CHAOS_PREFIX_PARK_KEEP_VRAM`.
 - Generation limits and loop guard: `CHAOS_MAX_GEN_TOKENS` (default `65536`), `CHAOS_DEFAULT_MAX_TOKENS` (default `16384`), `CHAOS_MAX_THINKING_TOKENS` (default `16384`), `CHAOS_LOOP_GUARD`.
 
-## Kernel and Driver Verification (`v0.19.0`)
+## Kernel and Driver Verification (`v0.20.0`)
 
-- **`57 / 57` `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v16, `1,560,320 B`, zero stack, zero spills, zero `CALL.ABS`, zero `cmem[2]`, smem `<= 49,152 B`). Includes DForkTree off-spine tree calibration (`k_gl_df_tree_build`), coupled Gumbel-Max tree scoring, `float2` prefill epilogue, and DVL packing.
+- **`57 / 57` `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v17, `1,667,584 B`, zero stack, zero spills, zero `CALL.ABS`, zero `cmem[2]`, smem `<= 49,152 B`). Includes DForkTree session PMI and off-spine calibration (`k_gl_df_tree_build`), BF16 `GATE_UP_OUT` prefill (`k_gl_nvfp4_gemm_pf`, `k_gl_swiglu_quant_nvfp4`), coupled Gumbel-Max scoring, and DVL packing.
 - **NVFP4 GEMM parity (vs FP64 CPU):** W4A16 prefill (`BM=128, BN=128, BK=32`, 3-stage `cp.async`, `Split-K=3`/`2` on `w_o` and `w_down`) hits `rel_l2 = 5.99e-04` to `6.47e-04`. W4A16 `B=16` (`2`-stage `49,152 B` smem, 128-byte epilogue) hits `rel_l2 = 6.33e-04` to `6.47e-04`. `blockIdx.z`-tiled `Nvfp4GemmN64` FP32-acc on un-normed layer-49 `DF_TAPS` hits `rel_l2 < 1e-4`.
 - **Attention, tree drafter, and LM head parity:** `Q_TILE=8` shared-KV FA2 (`rel_l2 = 3.40e-03`) and Split-K FlashDecoding (`8`-split SWA `3.40e-03`, `32`-split Global MpFA QK4V8 WHT-16 `4.15e-08`). GA102 `B=16` Bayes-Optimal Adaptive Tree (with Host Suffix Grafting, Zero Entropy Spec, and `TreeKvCompact`) matches exactly. Basalt Q2 `B=16` LM head ranks `#1`.
 - **`chaos-drv-ga102` (`chaOS`):** `28/28` unit tests pass. They cover VBIOS PROM, `FWSEC-FRTS`, SEC2 booters, and R620/R580 GSP-RM. They also cover 5-level MMU V2, CE `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 `0xC797`, R620 clocks, `CONTINUATION_RECORD` (`0x47`), Speed-Select, and RUSD telemetry.
-- **Unikernel and `host-proxy`:** `46` host unit tests (`34` `host-proxy` + `12` `inference`) and all Python tool self-tests pass. QEMU PVH direct-boot finishes cold boot, `InfoResponse`, 5x `ping`, `status`, and clean `shutdown` in `<100 ms`.
+- **Unikernel and `host-proxy`:** `49` host unit tests (`36` `host-proxy` + `13` `inference`) and all Python tool self-tests pass. QEMU PVH direct-boot finishes cold boot, `InfoResponse`, 5x `ping`, `status`, and clean `shutdown` in `<100 ms`.
 
 ## Bring-Up Milestones
 
@@ -109,6 +109,7 @@ Startup environment variables apply automatically on boot and reattach:
 13. **Stage 12 (done, `v0.16.1`–`v0.17.0`):** ORAS VRAM-resident admission bypass and SLOWeave monotone `B0` prefill chunking (`v0.16.1`, `host-proxy` only). Added RheoSampling coupled Gumbel-Max tree scoring and DScale + CoRe-Draft `B=32` DVL verify packing for `L=3..4` (`v0.17.0`, `CHGLKERN` v14).
 14. **Stage 13 (done, `v0.18.0`–`v0.18.1`):** Fixed `SCALAR_MB_DF_BODY_B` for `L=3..4` DVL-32 drafting (`+29%` `concurrent4`, `+11%` `4way`). Added queue-aware Tier-3 VRAM prefix pinning and short post-decode eviction guard (`v0.18.1`, `-50%` `sim8` parks).
 15. **Stage 14 (done, `v0.19.0`):** Removed `HybridPfDec` after RTX 3090 measurement, cut `B0_MAX_FAST_PREEMPTS` (`16 -> 3`), and tuned ORAS (`3` bypasses, `60 s` wait). Added DForkTree off-spine tree calibration and `float2` prefill GEMM epilogue (`CHGLKERN` v16).
+16. **Stage 15 (done, `v0.20.0`):** Added delta-only DDR5 prefix parking and LightSpec closed-loop `B=32/48/64` DVL scheduling. Added session-local DForkTree bigram/trigram PMI tables and BF16 `GATE_UP_OUT` prefill scratch (`CHGLKERN` v17).
 
 ## License
 

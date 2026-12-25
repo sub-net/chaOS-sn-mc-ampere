@@ -21,7 +21,7 @@ import tempfile
 from pathlib import Path
 
 CHGLKERN_MAGIC = b"CHGLKERN"
-CHGLKERN_VERSION = 16
+CHGLKERN_VERSION = 17
 CHGLKERN_NUM_KERNELS = 57
 
 

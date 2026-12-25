@@ -1083,6 +1083,12 @@ impl Scheduler {
             }
         };
         self.client.log_prefix_miss_diag(&job.prompt_tokens, job.loop_depth, cached);
+        if self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
+            && self.spec_draft_len > 0
+            && slot_id < 4
+        {
+            self.client.upload_gl_pmi_table(slot_id, &job.prompt_tokens);
+        }
         let checkpoints = if job.vision.is_none() {
             self.client.plan_prefix_checkpoints(
                 start_idx,
