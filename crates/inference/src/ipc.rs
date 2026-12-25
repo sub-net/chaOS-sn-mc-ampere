@@ -39,7 +39,6 @@ pub const STEP_MODE_GL_DF16: u32 = 31;
 pub const STEP_MODE_GL_MB_DF16: u32 = 32;
 pub const STEP_MODE_NC_DF16: u32 = 33;
 pub const STEP_MODE_SET_POWER_LIMIT: u32 = 34;
-pub const STEP_MODE_GL_HYBRID_PF_DEC: u32 = 35;
 
 /// Per-request sampling parameters carried over host<->guest IPC on session/slot reset & restore.
 #[derive(Debug, Clone, Copy, PartialEq)]

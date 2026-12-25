@@ -57,18 +57,18 @@ The initrd POSIX `ustar` archive contains:
 - `booter_load.bin` and `booter_unload.bin` (GA102 SEC2 HS booters for load and clean WPR2 teardown on shutdown)
 - `ucodes.bin` (optional R620 external bindata)
 
-## Live RTX 3090 (`GA102`) Results (`v0.16.1`–`v0.17.0`)
+## Live RTX 3090 (`GA102`) Results (`v0.16.1`–`v0.18.1`)
 
 Verified end-to-end on an ASUS RTX 3090 (24 GiB, Proxmox VE VM `9101`, GSP `620.85.02`, Switchyard `[::1]:4400`, `375 W` TGP, `mclk+1800` / `gpc+195`):
 
 | Metric | Measured value |
 | --- | ---: |
-| Cold boot, QMDs, and hot reattach | `7.25 s` to `ShmLayout READY`, `6,938` `sm_86` QMDs, `0.06 s` proxy hot reattach |
+| Cold boot, QMDs, and hot reattach | `7.20 s` to `ShmLayout READY`, `6,938` `sm_86` QMDs, `0.06 s` proxy hot reattach |
 | Resident VRAM and multi-slot (`v0.16.0`) | `23,862 / 24,576 MiB` (`714 MiB` free), **`4` active batch slots + `4` VRAM prefix slots** + `32 GiB` Host DDR5 spill |
 | Prefill (`v0.16.0`, 4K / 16K idle, `B=384` 2-stream) | **`1,237.3` / `1,251.7 tok/s`** GPU idle (`4,014` / `15,587` tok), **`1,272.5 tok/s` p50** (`B=384` interleaved) |
-| Single-stream decode and quality (`v0.17.0`) | **`176.0 tok/s`** GPU thinking (`80` tok, `temp=0`), **`100.3 tok/s`** nothink, **`197.0 tok/s`** at `temp=1.0` (`df2_acc=6.58/16`), **`20/20`** text quality |
-| Pure `L=4` decode (`v0.17.0`, `temp=0`) | `concurrent4` **`144.15 tok/s`** GPU p50 (`+19%` vs `v0.16.0`), `4way` **`235.70 tok/s`** (`+18%`) |
-| 8-stream multi-turn sim (`v0.16.1`, 10 min, `87.8%` cached) | `85/85` ok, `0` errors, **`15.3 s`** TTFT p50 (`-57%` vs `35.5 s`), `94` parks (`-56%`), `15` DDR5 reloads (`-81%`) |
+| Single-stream decode and quality (`v0.18.1`) | **`175.7` / `185.9 tok/s`** GPU thinking (`80` / `200` tok, `temp=0`), **`100.9 tok/s`** nothink, **`20/20`** text quality |
+| Pure `L=4` decode (`v0.18.1`, `temp=0`) | `concurrent4` **`185.4 tok/s`** GPU p50 (`1.99 s` wall, `+29%` vs `v0.17.0`), `4way` **`261.2 tok/s`** (`3.26 s`, `+11%`) |
+| 8-stream multi-turn sim (`v0.16.1` / `v0.18.1`, 10 min) | `83/83` ok (`v0.16.1` `15.3 s` TTFT p50, `40 tok/s` wall), **`75` parks (`49/26`)** on `v0.18.1` (`-50%` vs `v0.18.0`), `0` errors |
 | Prefix cache hit (`v0.14.2`) | `6,191 / 6,192` repeat (**`24.9 ms` TTFT**), `5,034 / 5,050` (`99.7%`) thinking-stripped follow-up (**`108.9 ms` TTFT**) |
 | Live multi-stream (`v0.14.1`, `n=641`) | `335`–`423 tok/s` GPU decode (light, `96.6%` cached), `179`–`226 tok/s` GPU (6–7 streams), `7.8`–`10.5%` proxy CPU |
 | R620 clocks and controls | `mclk+1800 / gpc+195` (`375 W` VBIOS TGP cap, P0, `0x2080_E0AF`, RUSD telemetry) |
@@ -84,9 +84,9 @@ Startup environment variables apply automatically on boot and reattach:
 - Host prefix cache: `CHAOS_HOST_CACHE_MIB`, `CHAOS_PREFIX_PARK_IDLE_SECS`, `CHAOS_PREFIX_PARK_KEEP_VRAM`.
 - Generation limits and loop guard: `CHAOS_MAX_GEN_TOKENS` (default `65536`), `CHAOS_DEFAULT_MAX_TOKENS` (default `16384`), `CHAOS_MAX_THINKING_TOKENS` (default `16384`), `CHAOS_LOOP_GUARD`.
 
-## Kernel and Driver Verification (`v0.18.0`)
+## Kernel and Driver Verification (`v0.19.0`)
 
-- **`57 / 57` `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v15, `1,557,248 B`, zero stack, zero spills, zero `CALL.ABS`, zero `cmem[2]`, smem `<= 49,152 B`). Includes hybrid prefill and decode row-offset support (`k_gl_bf16_to_f32_norm`, `k_gl_qk_norm_rope_cache`, `k_gl_gqa_prefill`), coupled Gumbel-Max tree scoring, and DVL packing.
+- **`57 / 57` `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v16, `1,560,320 B`, zero stack, zero spills, zero `CALL.ABS`, zero `cmem[2]`, smem `<= 49,152 B`). Includes DForkTree off-spine tree calibration (`k_gl_df_tree_build`), coupled Gumbel-Max tree scoring, `float2` prefill epilogue, and DVL packing.
 - **NVFP4 GEMM parity (vs FP64 CPU):** W4A16 prefill (`BM=128, BN=128, BK=32`, 3-stage `cp.async`, `Split-K=3`/`2` on `w_o` and `w_down`) hits `rel_l2 = 5.99e-04` to `6.47e-04`. W4A16 `B=16` (`2`-stage `49,152 B` smem, 128-byte epilogue) hits `rel_l2 = 6.33e-04` to `6.47e-04`. `blockIdx.z`-tiled `Nvfp4GemmN64` FP32-acc on un-normed layer-49 `DF_TAPS` hits `rel_l2 < 1e-4`.
 - **Attention, tree drafter, and LM head parity:** `Q_TILE=8` shared-KV FA2 (`rel_l2 = 3.40e-03`) and Split-K FlashDecoding (`8`-split SWA `3.40e-03`, `32`-split Global MpFA QK4V8 WHT-16 `4.15e-08`). GA102 `B=16` Bayes-Optimal Adaptive Tree (with Host Suffix Grafting, Zero Entropy Spec, and `TreeKvCompact`) matches exactly. Basalt Q2 `B=16` LM head ranks `#1`.
 - **`chaos-drv-ga102` (`chaOS`):** `28/28` unit tests pass. They cover VBIOS PROM, `FWSEC-FRTS`, SEC2 booters, and R620/R580 GSP-RM. They also cover 5-level MMU V2, CE `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 `0xC797`, R620 clocks, `CONTINUATION_RECORD` (`0x47`), Speed-Select, and RUSD telemetry.
@@ -107,7 +107,8 @@ Startup environment variables apply automatically on boot and reattach:
 11. **Stage 10 (done, `v0.14.0`–`v0.14.2`):** `k_gl_nvfp4_gemm_mb64` (`CHGLKERN` v11) for `L=3..4` verify, `B=32` W4A16 verify for `L=2`, and 2-submit chained `step_gl_mb_df16`. Added low-CPU `wait_reply` backoff, pre-decode prefix checkpoint protection, `[prefix-miss]` diagnostics, and `B=384` interleaved prefill chunk cap.
 12. **Stage 11 (done, `v0.14.3`–`v0.16.0`):** Small and large pre-faulted park pool (`v0.14.3`), batched 5L draft body, fused attention, and 64-row Q2 LM-head (`v0.15.0`, `CHGLKERN` v12). Added single-submit batched commit and single-pass `conv2_proj_pre` (`v0.16.0`, `CHGLKERN` v13, `+8.0%`–`+9.3%` pure `L=4` decode).
 13. **Stage 12 (done, `v0.16.1`–`v0.17.0`):** ORAS VRAM-resident admission bypass and SLOWeave monotone `B0` prefill chunking (`v0.16.1`, `host-proxy` only). Added RheoSampling coupled Gumbel-Max tree scoring and DScale + CoRe-Draft `B=32` DVL verify packing for `L=3..4` (`v0.17.0`, `CHGLKERN` v14).
-14. **Stage 13 (done, `v0.18.0`–`v0.18.1`):** Fixed `SCALAR_MB_DF_BODY_B` for `L=3..4` DVL-32 drafting and tightened ORAS p90 cap (`ORAS_MAX_BYPASS=2`, `25 s` wait). Added Hybrid Prefill + Multi-Batch DFlash-2 (`v0.18.0`, `CHGLKERN` v15) and queue-aware VRAM prefix pinning (`v0.18.1`, `host-proxy` only).
+14. **Stage 13 (done, `v0.18.0`–`v0.18.1`):** Fixed `SCALAR_MB_DF_BODY_B` for `L=3..4` DVL-32 drafting (`+29%` `concurrent4`, `+11%` `4way`). Added queue-aware Tier-3 VRAM prefix pinning and short post-decode eviction guard (`v0.18.1`, `-50%` `sim8` parks).
+15. **Stage 14 (done, `v0.19.0`):** Removed `HybridPfDec` after RTX 3090 measurement, cut `B0_MAX_FAST_PREEMPTS` (`16 -> 3`), and tuned ORAS (`3` bypasses, `60 s` wait). Added DForkTree off-spine tree calibration and `float2` prefill GEMM epilogue (`CHGLKERN` v16).
 
 ## License
 
