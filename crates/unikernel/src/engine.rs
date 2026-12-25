@@ -448,6 +448,19 @@ impl ActiveEngine {
         self.0.step_gl_mb_df16(bar0, bar1, lane_slots, anchors)
     }
 
+    pub fn step_gl_hybrid_pf_dec(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pf_slot_id: u32,
+        pf_tok_count: u32,
+        lane_slots: &[u32],
+        anchors: &[u32],
+    ) -> Result<([u8; 4], [u32; 64], u64), ExecError> {
+        self.0
+            .step_gl_hybrid_pf_dec(bar0, bar1, pf_slot_id, pf_tok_count, lane_slots, anchors)
+    }
+
     pub fn step_nc_mb_spec4(
         &mut self,
         _bar0: &MmioRegion,

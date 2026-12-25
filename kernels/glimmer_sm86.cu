@@ -876,13 +876,15 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_gl_bf16_to_f32_norm(
 ) {
     const uint32_t r = blockIdx.x;
     if (r >= gl_ld_u32_coh(batch_ptr)) return;
+    const uint32_t row_off = ((apply_norm & 2u) != 0u) ? gl_ld_u32_coh(batch_ptr + 1u) : 0u;
+    const bool do_norm = ((apply_norm & 1u) != 0u);
 
     const uint32_t tid = threadIdx.x;
 
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint16_t* src = in_bf16 + (size_t)r * hidden_size;
-    float* dst = out_f32 + (size_t)r * hidden_size;
+    float* dst = out_f32 + (size_t)(r + row_off) * hidden_size;
 
     __shared__ float s_wsum[8];
     float sum_sq = 0.0f;
@@ -897,7 +899,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_gl_bf16_to_f32_norm(
         *reinterpret_cast<float4*>(dst + i) = v;
         sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
-    if (apply_norm) {
+    if (do_norm) {
         sum_sq = gl_warp_sum(sum_sq);
         if (lane == 0u) s_wsum[warp] = sum_sq;
         __syncthreads();
@@ -2205,13 +2207,16 @@ extern "C" __global__ void __launch_bounds__(128, 8) k_gl_qk_norm_rope_cache(
     gl_pdl_wait();
     const uint32_t r = blockIdx.y;
     if (r >= gl_ld_u32_coh(batch_ptr)) return;
+    const uint32_t row_off = ((is_swa & 4u) != 0u) ? gl_ld_u32_coh(batch_ptr + 1u) : 0u;
+    is_swa &= 1u;
 
     const bool is_tree = (tree_depth_ptr != nullptr);
     const uint32_t pos = gl_ld_u32_coh(pos_ptr) + (is_tree ? gl_ld_u32_coh(tree_depth_ptr + r) : r);
     const uint32_t slot = is_tree ? 0u : gl_ld_u32_coh(active_slot_ptr);
     const uint32_t h = blockIdx.x;
     const uint32_t d = threadIdx.x; // 0..127
-    const float* row_in = qkvg_in + (size_t)r * GL_QKVG_DIM;
+    const uint32_t io_r = r + row_off;
+    const float* row_in = qkvg_in + (size_t)io_r * GL_QKVG_DIM;
 
     __shared__ float s_vec[128];
     __shared__ float s_wsum[4];
@@ -2244,7 +2249,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) k_gl_qk_norm_rope_cache(
             // Global-NoPE: orthogonal WHT-16 matches K's NVFP4 WHT-16 (`(H q)·(H k) = q·k`)!
             q_out = gl_wht16_lane(qn);
         }
-        q_rot_out[(size_t)r * GL_Q_DIM + h * GL_HD + d] = q_out;
+        q_rot_out[(size_t)io_r * GL_Q_DIM + h * GL_HD + d] = q_out;
     } else {
         const uint32_t kvh = h - (uint32_t)GL_Q_HEADS; // 0..1
         const float kval = row_in[GL_Q_DIM + kvh * GL_HD + d];
@@ -2520,6 +2525,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_gqa_prefill(
     const uint32_t kvh = blockIdx.x;
     if (kvh >= 2u) return;
     const uint32_t B = gl_ld_u32_coh(batch_ptr);
+    const bool swa = (is_swa & 1u) != 0u;
     const uint32_t r0 = blockIdx.y * 8u;
     if (r0 >= B) return;
     const uint32_t r_end = (r0 + 8u < B) ? (r0 + 8u) : B;
@@ -2537,12 +2543,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_gqa_prefill(
     const uint32_t my_r = r0 + warp;
     const bool my_valid = (my_r < B);
     const uint32_t my_q_pos = pos0 + my_r;
-    const uint32_t my_start_t = (is_swa && my_q_pos >= swa_window) ? (my_q_pos - swa_window + 1u) : 0u;
+    const uint32_t my_start_t = (swa && my_q_pos >= swa_window) ? (my_q_pos - swa_window + 1u) : 0u;
     const uint32_t my_end_t = my_q_pos + 1u;
 
     const uint32_t first_q_pos = pos0 + r0;
     const uint32_t last_q_pos = pos0 + (r_end - 1u);
-    const uint32_t loop_start = (is_swa && first_q_pos >= swa_window) ? (first_q_pos - swa_window + 1u) : 0u;
+    const uint32_t loop_start = (swa && first_q_pos >= swa_window) ? (first_q_pos - swa_window + 1u) : 0u;
     const uint32_t loop_end = last_q_pos + 1u;
 
     const uint16_t* kv_base = reinterpret_cast<const uint16_t*>(
@@ -2562,7 +2568,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_gqa_prefill(
 
     // Each warp loads its own query token's 16 Q heads * attn_scale into XOR-swizzled sm.q[warp]
     if (my_valid) {
-        const float* q_row = q_rot + (size_t)my_r * GL_Q_DIM + (size_t)qh0 * GL_HD;
+        const uint32_t q_io_r = my_r + (((is_swa & 4u) != 0u) ? gl_ld_u32_coh(batch_ptr + 1u) : 0u);
+        const float* q_row = q_rot + (size_t)q_io_r * GL_Q_DIM + (size_t)qh0 * GL_HD;
         const uint32_t q_sub = lane >> 4;  // 0..1 (2 Q heads/iter)
         const uint32_t q_c16 = lane & 15u; // 0..15 (8 dims/lane)
 #pragma unroll
@@ -2606,7 +2613,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_gqa_prefill(
         const uint32_t tk = tb + k_tok;
         const bool vk = (tk < loop_end);
         if (vk) {
-            if (is_swa) {
+            if (swa) {
                 const uint32_t ck = gl_swa_pos(tk, swa_window);
                 const uint16_t* row_kv = kv_base + (size_t)ck * GL_KV_ROW_BF16;
                 sm.k[k_tok][k_sw] = *reinterpret_cast<const uint4*>(row_kv + kvh * GL_HD + k_sub * 8u);
@@ -2721,9 +2728,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_gqa_prefill(
 
     if (!my_valid) return;
 
+    const uint32_t io_r = my_r + (((is_swa & 4u) != 0u) ? gl_ld_u32_coh(batch_ptr + 1u) : 0u);
     const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-    const float* gate_row = qkvg_in + (size_t)my_r * GL_QKVG_DIM + (GL_Q_DIM + 2u * GL_KV_DIM);
+    const float* gate_row = qkvg_in + (size_t)io_r * GL_QKVG_DIM + (GL_Q_DIM + 2u * GL_KV_DIM);
     const uint32_t qh_a = qh0 + group;
     const uint32_t qh_b = qh0 + group + 8u;
 
@@ -2731,8 +2739,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_gqa_prefill(
     const bool emit_nvfp4 = (out_data != nullptr && out_scales != nullptr);
 
     if (emit_f16) {
-        __half* dst_a = reinterpret_cast<__half*>(out_data) + (size_t)my_r * GL_Q_DIM + (size_t)qh_a * GL_HD;
-        __half* dst_b = reinterpret_cast<__half*>(out_data) + (size_t)my_r * GL_Q_DIM + (size_t)qh_b * GL_HD;
+        __half* dst_a = reinterpret_cast<__half*>(out_data) + (size_t)io_r * GL_Q_DIM + (size_t)qh_a * GL_HD;
+        __half* dst_b = reinterpret_cast<__half*>(out_data) + (size_t)io_r * GL_Q_DIM + (size_t)qh_b * GL_HD;
         const float* gp_a = gate_row + (size_t)qh_a * GL_HD;
         const float* gp_b = gate_row + (size_t)qh_b * GL_HD;
         const float s0 = inv_l0 * 0.25f;
@@ -2750,9 +2758,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_gqa_prefill(
             );
         }
     } else if (emit_nvfp4) {
-        if (kvh == 0u && lane == 0u) out_s2[my_r] = 0.0625f;
-        uint8_t* dst_d_row = out_data + (size_t)my_r * (GL_Q_DIM >> 1);
-        uint8_t* dst_s_row = out_scales + (size_t)my_r * (GL_Q_DIM >> 4);
+        if (kvh == 0u && lane == 0u) out_s2[io_r] = 0.0625f;
+        uint8_t* dst_d_row = out_data + (size_t)io_r * (GL_Q_DIM >> 1);
+        uint8_t* dst_s_row = out_scales + (size_t)io_r * (GL_Q_DIM >> 4);
         auto emit_q_head = [&](uint32_t qh, const float* oa, const float* ob, float inv_l) {
             const float* gp = gate_row + (size_t)qh * GL_HD;
 #pragma unroll
@@ -2790,8 +2798,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_gqa_prefill(
         emit_q_head(qh_a, o0, o1, inv_l0);
         emit_q_head(qh_b, o2, o3, inv_l1);
     } else {
-        float* dst_a = attn_out + (size_t)my_r * GL_Q_DIM + (size_t)qh_a * GL_HD;
-        float* dst_b = attn_out + (size_t)my_r * GL_Q_DIM + (size_t)qh_b * GL_HD;
+        float* dst_a = attn_out + (size_t)io_r * GL_Q_DIM + (size_t)qh_a * GL_HD;
+        float* dst_b = attn_out + (size_t)io_r * GL_Q_DIM + (size_t)qh_b * GL_HD;
         const float* gp_a = gate_row + (size_t)qh_a * GL_HD;
         const float* gp_b = gate_row + (size_t)qh_b * GL_HD;
 #pragma unroll

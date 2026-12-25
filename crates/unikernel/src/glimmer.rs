@@ -133,6 +133,7 @@ enum BodyKind {
     Verify16Tree,
     MbVerify16B32,
     MbVerify16,
+    HybridPfDec,
     PrefillB128,
     PrefillB256,
     Prefill,
@@ -196,6 +197,7 @@ pub struct GlimmerEngine {
     g_df16_draft_only: GraphSlice,
     g_mb_verify16_b32: GraphSlice,
     g_mb_verify16: GraphSlice,
+    g_hybrid_pf_dec: GraphSlice,
     g_df16_tail_commit: GraphSlice,
     g_mb_lane_copy: [GraphSlice; 3],
     g_mb_lm_all: GraphSlice,
@@ -325,6 +327,7 @@ impl GlimmerEngine {
             g_df16_draft_only: GraphSlice::default(),
             g_mb_verify16_b32: GraphSlice::default(),
             g_mb_verify16: GraphSlice::default(),
+            g_hybrid_pf_dec: GraphSlice::default(),
             g_df16_tail_commit: GraphSlice::default(),
             g_mb_lane_copy: [GraphSlice::default(); 3],
             g_mb_lm_all: GraphSlice::default(),
@@ -784,7 +787,10 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::PrefillB128 | BodyKind::PrefillB256 | BodyKind::Prefill => {
+                BodyKind::HybridPfDec
+                | BodyKind::PrefillB128
+                | BodyKind::PrefillB256
+                | BodyKind::Prefill => {
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
                         [(QKVG_DIM as u32).div_ceil(128), max_b.div_ceil(128), 1],
@@ -1056,6 +1062,111 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
+                BodyKind::HybridPfDec => {
+                    // Hybrid Prefill + Multi-Batch DFlash-2 (v0.18.0):
+                    //   rows 0..D   = L=1..3 active decode slots (D <= 32, Q_TILE=8 DVL-packed)
+                    //   rows D..D+P = prefill chunk (D+P <= 384, 0 extra GEMM M-tiles across all 52L!)
+                    let dvl_b_ptr = sb + scratch::SCALAR_MB_DVL_HDR;
+                    let pf_hdr_ptr = sb + scratch::SCALAR_HYB_PF_HDR;
+                    let ver_splits: u32 = if is_swa != 0 { 16 } else { 30 };
+                    self.push_k(
+                        GlKernelId::MbQkNormRopeCache,
+                        [34, 32, 1],
+                        [128, 1, 1],
+                        &PGlMbQkNormRopeCache {
+                            q_rot_out: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            slot_ids_ptr: sb + scratch::SCALAR_MB_VER_SLOTS,
+                            slot_pos_ptr: sb + scratch::SCALAR_MB_VER_POS,
+                            batch_ptr: dvl_b_ptr,
+                            slot_kv_stride,
+                            is_swa,
+                            swa_window: SWA_WINDOW as u32,
+                            rope_inv_step: ROPE_INV_STEP_500K,
+                            eps: RMS_NORM_EPS,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::GqaVerSplitk,
+                        [KV_HEADS as u32, 4, ver_splits],
+                        [256, 1, 1],
+                        &PGlGqaVerSplitk {
+                            partial_out: sb + scratch::SPLITK_PARTIAL,
+                            q_rot: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            pos_ptr: sb + scratch::SCALAR_MB_DF_POS,
+                            batch_ptr: dvl_b_ptr,
+                            active_slot_ptr: sb + scratch::SCALAR_MB_DF_SLOT,
+                            slot_kv_stride,
+                            tree_kv_layer: 0,
+                            tree_anc_ptr: sb + scratch::SCALAR_MB_TILE_MAP,
+                            num_splits: ver_splits,
+                            is_swa: is_swa | 2,
+                            swa_window: SWA_WINDOW as u32,
+                            attn_scale: QK_ATTN_SCALE,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::GqaReduceGate,
+                        [Q_HEADS as u32, 32, 1],
+                        [128, 1, 1],
+                        &PGlGqaReduceGate {
+                            attn_out: sb + scratch::ACT_NVFP4_DATA,
+                            partial_in: sb + scratch::SPLITK_PARTIAL,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            batch_ptr: dvl_b_ptr,
+                            num_splits: ver_splits,
+                            _pad: 1,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::QkNormRopeCache,
+                        [34, max_b, 1],
+                        [128, 1, 1],
+                        &PGlQkNormRopeCache {
+                            q_rot_out: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            pos_ptr,
+                            batch_ptr: pf_hdr_ptr,
+                            active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                            slot_kv_stride,
+                            tree_depth_ptr: 0,
+                            is_swa: is_swa | 4,
+                            swa_window: SWA_WINDOW as u32,
+                            rope_inv_step: ROPE_INV_STEP_500K,
+                            eps: RMS_NORM_EPS,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::GqaPrefill,
+                        [KV_HEADS as u32, max_b.div_ceil(8), 1],
+                        [256, 1, 1],
+                        &PGlGqaPrefill {
+                            attn_out: sb + scratch::ATTN_OUT,
+                            q_rot: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            pos_ptr,
+                            batch_ptr: pf_hdr_ptr,
+                            active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                            slot_kv_stride,
+                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_scales: 0,
+                            out_s2: 0,
+                            is_swa: is_swa | 4,
+                            swa_window: SWA_WINDOW as u32,
+                            attn_scale: QK_ATTN_SCALE,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                }
                 BodyKind::MultiBatch => {
                     self.push_k(
                         GlKernelId::MbQkNormRopeCache,
@@ -1166,7 +1277,10 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::PrefillB128 | BodyKind::PrefillB256 | BodyKind::Prefill => {
+                BodyKind::HybridPfDec
+                | BodyKind::PrefillB128
+                | BodyKind::PrefillB256
+                | BodyKind::Prefill => {
                     // Pre-scaled FP16 (x*0.25f) fused directly inside GqaPrefill / GqaReduceGate epilogue!
                     // Split-K=3 for B<=128 (156 CTAs -> 1.70x faster w_o!) and Split-K=2 for B<=256.
                     let pf_sk = match kind {
@@ -1414,7 +1528,10 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::PrefillB128 | BodyKind::PrefillB256 | BodyKind::Prefill => {
+                BodyKind::HybridPfDec
+                | BodyKind::PrefillB128
+                | BodyKind::PrefillB256
+                | BodyKind::Prefill => {
                     let pf_sk = match kind {
                         BodyKind::PrefillB128 => 3u32,
                         BodyKind::PrefillB256 => 2u32,
@@ -2717,6 +2834,51 @@ impl GlimmerEngine {
         self.end_pdl_slice(start)
     }
 
+    /// Hybrid Prefill + Multi-Batch DFlash-2 52-layer body (`B = D + P <= 384`):
+    /// embeds `D <= 32` decode draft tokens into `RES[0..D]` and converts `P` staged prefill
+    /// embeddings into `RES[D..D+P]`, then runs all 52 layers of `Nvfp4GemmPf` across `D + P`
+    /// rows (zero extra GEMM M-tiles at `B <= 384`) with split decode/prefill attention.
+    fn record_hybrid_pf_dec_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let max_b: u32 = 384;
+        let b_ptr = sb + scratch::SCALAR_BATCH;
+        let pos_ptr = sb + scratch::SCALAR_POS;
+        let start = self.begin_pdl_slice();
+        self.push_k(
+            GlKernelId::EmbedLookupNvfp4,
+            [32, 1, 1],
+            [256, 1, 1],
+            &PGlEmbedLookupNvfp4 {
+                out_f32: sb + scratch::RES,
+                tok_ids: sb + scratch::SCALAR_MB_DRAFT_IDS,
+                w_data: wb + hdr.embed_data_off,
+                w_scales: wb + hdr.embed_scale_off,
+                batch_ptr: sb + scratch::SCALAR_MB_DVL_HDR,
+                w_s2: hdr.embed_s2,
+                apply_norm: 1,
+                hidden_size: HIDDEN_SIZE as u32,
+                vocab_size: VOCAB_SIZE as u32,
+            },
+            true,
+        )?;
+        self.push_k(
+            GlKernelId::Bf16ToF32Norm,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PGlBf16ToF32Norm {
+                out_f32: sb + scratch::RES,
+                in_bf16: sb + scratch::EMBED_BF16,
+                batch_ptr: sb + scratch::SCALAR_HYB_PF_HDR,
+                apply_norm: 3, // bit 0: RMSNorm, bit 1: add `batch_ptr[1]` (D) row offset to out_f32
+                hidden_size: HIDDEN_SIZE as u32,
+            },
+            true,
+        )?;
+        self.record_target_layers(hdr, BodyKind::HybridPfDec, max_b, b_ptr, pos_ptr, true)?;
+        self.end_pdl_slice(start)
+    }
+
     /// Standalone post-verify tail graph: LM-head sampling + DfCheckAccept + DFlash-2 ring commit on `NORM_OUT[0..16]` & `DF_TAPS[0..16]`.
     fn record_df16_tail_commit_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
         let start = self.begin_pdl_slice();
@@ -2875,7 +3037,7 @@ impl GlimmerEngine {
         let sb = self.scratch_va;
         let dfh = &hdr.dflash2;
         let max_b = (n_lanes * DF_BLOCK_SIZE) as u32;
-        let batch_ptr = sb + scratch::SCALAR_BATCH;
+        let batch_ptr = sb + scratch::SCALAR_MB_DF_BODY_B;
         let x_buf = sb + scratch::RES;
         let xn_buf = sb + scratch::NORM_OUT;
         let use_mb64 = n_lanes > 2;
@@ -3928,6 +4090,7 @@ impl GlimmerEngine {
                 for li in 0..GL_MB_DF16_MAX_LANES {
                     self.g_mb_df_sel[li] = self.record_mb_df_sel_graph(hdr, li)?;
                 }
+                self.g_hybrid_pf_dec = self.record_hybrid_pf_dec_graph(hdr)?;
             }
         }
 
@@ -4923,6 +5086,7 @@ impl GlimmerEngine {
             let total_b = dvl.total_b;
             let total_b_bytes = total_b.to_le_bytes();
             let dvl_hdr_bytes = dvl.encode_bytes();
+            let df_body_b_bytes = ((if l_cnt <= 2 { 32 } else { l_cnt * DF_BLOCK_SIZE }) as u32).to_le_bytes();
             let df_q2_cnt = ((l_cnt * DF_NUM_DRAFTS) as u32).to_le_bytes();
 
             let mut df_meta = [0u8; 48]; // ANCHOR[4] + POS[4] + SLOT[4]
@@ -4960,6 +5124,7 @@ impl GlimmerEngine {
                 &[
                     (self.scratch_va + scratch::SCALAR_BATCH, &total_b_bytes),
                     (self.scratch_va + scratch::SCALAR_MB_DVL_HDR, &dvl_hdr_bytes),
+                    (self.scratch_va + scratch::SCALAR_MB_DF_BODY_B, &df_body_b_bytes),
                     (self.scratch_va + scratch::SCALAR_MB_DF_Q2_CNT, &df_q2_cnt),
                     (self.scratch_va + scratch::SCALAR_MB_DF_ANCHOR, &df_meta),
                     (self.scratch_va + scratch::SCALAR_SLOT_INV_TEMP, &invt_buf[..l_cnt * 4]),
@@ -5187,6 +5352,185 @@ impl GlimmerEngine {
             }
         }
 
+        Ok((accepts, out_all, total_dt))
+    }
+
+    /// Hybrid Prefill + Multi-Batch DFlash-2 speculative decode (`v0.18.0`, 1 single GPU submit!):
+    /// piggybacks `1 <= L <= 3` active DFlash-2 decode slots (`D <= 32` rows at `0..D`) onto a
+    /// staged bulk prefill chunk (`P` rows at `D..D+P`, `D + P <= 384`, `skip_df_commit = true`)
+    /// so active decoders advance ~5–7 tokens per slot during prefill with zero extra GEMM M-tiles.
+    pub fn step_gl_hybrid_pf_dec(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pf_slot_id: u32,
+        pf_tok_count: u32,
+        lane_slots: &[u32],
+        anchors: &[u32],
+    ) -> Result<([u8; 4], [u32; 64], u64), ExecError> {
+        let l_cnt = lane_slots.len();
+        let pf_sid = pf_slot_id as usize;
+        if !self.df_enabled
+            || self.g_hybrid_pf_dec.pb_bytes == 0
+            || pf_sid >= self.num_active_slots
+            || pf_tok_count == 0
+            || l_cnt == 0
+            || l_cnt > 3
+            || anchors.len() < l_cnt
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pf_pos = self.active_slots[pf_sid].pos;
+        if pf_pos + pf_tok_count > self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let mut sids = [0usize; 4];
+        let mut positions = [0u32; 4];
+        let mut emas = [0.0f32; 4];
+        for li in 0..l_cnt {
+            let sid = lane_slots[li] as usize;
+            if sid >= self.num_active_slots || sid == pf_sid || !self.active_slots[sid].df_synced {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            let pos = self.active_slots[sid].pos;
+            if pos + (DF_BLOCK_SIZE as u32) > self.max_seq_len {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            sids[li] = sid;
+            positions[li] = pos;
+            emas[li] = self.active_slots[sid].df_acc_ema;
+        }
+        let dvl = MbDvlLayout::choose_hybrid(l_cnt, &emas);
+        let dec_b = dvl.total_b;
+        let combined_b = dec_b + pf_tok_count;
+        if combined_b > 384 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.clear_reanchor(bar0, bar1)?;
+
+        const OUT_TO_ACCEPT_OFF: usize =
+            (scratch::SCALAR_MB_COMMIT_B - scratch::SCALAR_MB_OUT_TOK) as usize;
+        let pf_pos_bytes = pf_pos.to_le_bytes();
+        let combined_b_bytes = combined_b.to_le_bytes();
+        let pf_sid_bytes = (pf_sid as u32).to_le_bytes();
+        let dvl_hdr_bytes = dvl.encode_bytes();
+        let df_body_b_bytes =
+            ((if l_cnt <= 2 { 32 } else { l_cnt * DF_BLOCK_SIZE }) as u32).to_le_bytes();
+        let df_q2_cnt = ((l_cnt * DF_NUM_DRAFTS) as u32).to_le_bytes();
+        let mut hyb_pf_hdr = [0u8; 8];
+        hyb_pf_hdr[0..4].copy_from_slice(&pf_tok_count.to_le_bytes());
+        hyb_pf_hdr[4..8].copy_from_slice(&dec_b.to_le_bytes());
+
+        let mut df_meta = [0u8; 48];
+        let mut invt_buf = [0u8; 16];
+        let mut seed_buf = [0u8; 32];
+        let mut cfg_buf = [0u8; 128];
+        let mut mb_meta = [0u8; 512];
+        for li in 0..GL_MB_DF16_MAX_LANES {
+            let src_li = if li < l_cnt { li } else { 0 };
+            let sid = sids[src_li];
+            let sid_u = sid as u32;
+            let base_pos = positions[src_li];
+            df_meta[li * 4..li * 4 + 4].copy_from_slice(&anchors[src_li].to_le_bytes());
+            df_meta[16 + li * 4..16 + li * 4 + 4].copy_from_slice(&base_pos.to_le_bytes());
+            df_meta[32 + li * 4..32 + li * 4 + 4].copy_from_slice(&sid_u.to_le_bytes());
+            if li < l_cnt {
+                let s = self.active_slots[sid];
+                invt_buf[li * 4..li * 4 + 4].copy_from_slice(&s.inv_temp.to_le_bytes());
+                seed_buf[li * 8..li * 8 + 8].copy_from_slice(&s.rng_seed.to_le_bytes());
+                let c = s.encode_samp_cfg(self.pen_counts_va, sid);
+                cfg_buf[li * 32..li * 32 + 32].copy_from_slice(&c);
+                let row_base = dvl.lane_base[li] as usize;
+                let k_i = dvl.lane_k[li] as usize;
+                for k in 0..k_i {
+                    let idx = row_base + k;
+                    mb_meta[idx * 4..idx * 4 + 4].copy_from_slice(&sid_u.to_le_bytes());
+                    mb_meta[256 + idx * 4..256 + idx * 4 + 4]
+                        .copy_from_slice(&(base_pos + k as u32).to_le_bytes());
+                }
+            }
+        }
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALAR_POS, &pf_pos_bytes),
+                (self.scratch_va + scratch::SCALAR_BATCH, &combined_b_bytes),
+                (self.scratch_va + scratch::SCALAR_ACTIVE_SLOT, &pf_sid_bytes),
+                (self.scratch_va + scratch::SCALAR_MB_DVL_HDR, &dvl_hdr_bytes),
+                (self.scratch_va + scratch::SCALAR_MB_DF_BODY_B, &df_body_b_bytes),
+                (self.scratch_va + scratch::SCALAR_HYB_PF_HDR, &hyb_pf_hdr),
+                (self.scratch_va + scratch::SCALAR_MB_DF_Q2_CNT, &df_q2_cnt),
+                (self.scratch_va + scratch::SCALAR_MB_DF_ANCHOR, &df_meta),
+                (self.scratch_va + scratch::SCALAR_SLOT_INV_TEMP, &invt_buf[..l_cnt * 4]),
+                (self.scratch_va + scratch::SCALAR_SLOT_SEED, &seed_buf[..l_cnt * 8]),
+                (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &cfg_buf[..l_cnt * 32]),
+                (self.scratch_va + scratch::SCALAR_MB_VER_SLOTS, &mb_meta),
+            ],
+        )?;
+
+        let df_body_slice = if l_cnt <= 2 {
+            self.g_mb_df_body_b32
+        } else {
+            self.g_mb_df_body_b64
+        };
+        let mut chain = [GraphSlice::default(); 8];
+        let mut ns = 0usize;
+        chain[ns] = df_body_slice;
+        ns += 1;
+        chain[ns] = self.g_mb_df_q2_all;
+        ns += 1;
+        for li in 0..l_cnt {
+            chain[ns] = self.g_mb_df_sel[li];
+            ns += 1;
+        }
+        chain[ns] = self.g_hybrid_pf_dec;
+        ns += 1;
+        chain[ns] = self.g_mb_lm_all;
+        ns += 1;
+        chain[ns] = self.g_mb_df_commit_all;
+        ns += 1;
+        let total_dt = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &chain[..ns], 4_000_000_000)?;
+
+        let dl_len = OUT_TO_ACCEPT_OFF + l_cnt * 4;
+        let mut raw = [0u8; OUT_TO_ACCEPT_OFF + GL_MB_DF16_MAX_LANES * 4];
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_MB_OUT_TOK,
+            &mut raw[..dl_len],
+        )?;
+        self.active_slots[pf_sid].pos = pf_pos + pf_tok_count;
+        let mut accepts = [0u8; 4];
+        let mut out_all = [0u32; 64];
+        for li in 0..l_cnt {
+            let row_base = dvl.lane_base[li] as usize;
+            let k_i = dvl.lane_k[li];
+            let aoff = OUT_TO_ACCEPT_OFF + li * 4;
+            let acc = u32::from_le_bytes(raw[aoff..aoff + 4].try_into().unwrap())
+                .clamp(1, k_i.max(1));
+            let out_base = li * DF_BLOCK_SIZE;
+            for k in 0..(acc as usize) {
+                let off = (row_base + k) * 4;
+                out_all[out_base + k] =
+                    u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            }
+            accepts[li] = acc as u8;
+            let sid = sids[li];
+            let pos = positions[li];
+            self.active_slots[sid].pos = pos + acc;
+            self.active_slots[sid].df_acc_ema =
+                update_df_acc_ema(self.active_slots[sid].df_acc_ema, acc, k_i);
+            self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(16);
+            self.inc_pen_tokens(
+                bar0,
+                bar1,
+                sid,
+                &out_all[out_base..out_base + (acc as usize)],
+            )?;
+        }
         Ok((accepts, out_all, total_dt))
     }
 

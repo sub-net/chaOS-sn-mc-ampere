@@ -311,7 +311,11 @@ const B0_MAX_FAST_CHAIN: u32 = 4;
 /// Maximum consecutive fast-hit preemptions before serving one chunk of the FIFO head.
 const B0_MAX_FAST_PREEMPTS: u32 = 16;
 /// Maximum consecutive ORAS VRAM-resident / fast-hit admission bypasses before admitting FIFO head.
-const ORAS_MAX_BYPASS: u32 = 8;
+/// Capped at 2 (plus a 25 s FIFO head wait-age cap) to preserve halved TTFT p50 and -80% DDR5
+/// reloads without inflating TTFT p90 tail latency for non-hot sessions.
+const ORAS_MAX_BYPASS: u32 = 2;
+/// Maximum seconds the FIFO head may wait in `self.waiting` before ORAS bypasses are disabled.
+const ORAS_MAX_FIFO_WAIT_SECS: u64 = 25;
 /// SLOWeave (`arxiv:2609.07883`) multiplicative safety margin (`delta = 8%`) for deadline chunking.
 const SLOWEAVE_SAFETY_MARGIN: f64 = 1.08;
 
@@ -883,8 +887,10 @@ impl Scheduler {
                     in_vram: peek.in_vram,
                 });
             }
+            let fifo_aged_out = head.created_at.elapsed().as_secs() >= ORAS_MAX_FIFO_WAIT_SECS;
+            let eff_bypasses = if fifo_aged_out { ORAS_MAX_BYPASS } else { self.oras_bypasses };
             let Some((chosen_qidx, bypassed)) =
-                select_waiting_admission_index(&cands, self.oras_bypasses)
+                select_waiting_admission_index(&cands, eff_bypasses)
             else {
                 break;
             };
@@ -1454,7 +1460,36 @@ impl Scheduler {
         let pf_cap = self.client.pf_cap();
         let mut remove_it = false;
         let mut finished_fast_tail = false;
+        let mut ran_hybrid = false;
         let mut measured_gpu_ns: Option<u64> = None;
+
+        // Collect up to 3 eligible active Glimmer DFlash-2 decode slots for Hybrid Prefill + Decode
+        // co-batching (`v0.18.0`, `P + D <= 384`, zero extra GEMM M-tiles across all 52 layers!).
+        let mut hyb_dec_idxs: Vec<usize> = Vec::new();
+        let mut hyb_dec_lanes: Vec<(u32, u32, u32, u32)> = Vec::new();
+        if has_active_decoders
+            && self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
+            && self.spec_draft_len > 0
+            && pf_cap >= 96
+        {
+            for (idx, a) in self.active.iter().enumerate() {
+                if idx == pidx || a.slot_id >= 4 || a.job.vision.is_some() {
+                    continue;
+                }
+                let SlotPhase::Decode { last_tok } = a.phase else { continue };
+                let rem = a.job.max_tokens.saturating_sub(a.comp_tokens) as usize;
+                let seq_headroom = a.slot_max_seq.saturating_sub(a.committed_tokens.len() + 1);
+                if rem >= 2 && seq_headroom >= 16 {
+                    hyb_dec_idxs.push(idx);
+                    hyb_dec_lanes.push((a.slot_id, a.prev2, a.prev1, last_tok));
+                    if hyb_dec_idxs.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut hyb_applied: Option<(Vec<(Vec<u32>, u32, u32)>, u64, usize)> = None;
+
         {
             let aj = &mut self.active[pidx];
             let (next_idx, cached_tokens, restore_ns, next_cp) = match &aj.phase {
@@ -1490,52 +1525,112 @@ impl Scheduler {
                 } else {
                     tc_chunk
                 };
-                let end = next_idx + tc_avail.min(tc_chunk);
-                let skip_df = !want_hidraft
-                    && target_end.saturating_sub(end) > inference::qwen4::format::DF2_WINDOW as usize;
-                match self.client.step_slot_pf_large(
-                    &self.model,
-                    aj.slot_id,
-                    &aj.job.prompt_tokens[next_idx..end],
-                    aj.job.eos_id,
-                    aj.prev2,
-                    aj.prev1,
-                    skip_df,
-                ) {
-                    Ok((dt_ns, np2, np1)) => {
-                        measured_gpu_ns = Some(dt_ns);
-                        self.b0_cost_model.observe(end - next_idx, next_idx, dt_ns);
-                        aj.prev2 = np2;
-                        aj.prev1 = np1;
-                        aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
-                        let SlotPhase::Prefill {
-                            next_idx: p_next_idx,
-                            prefill_gpu_ns,
-                            cp_idx,
-                            ..
-                        } = &mut aj.phase
-                        else {
-                            unreachable!()
-                        };
-                        *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
-                        *p_next_idx = end;
-                        if next_cp == Some(end) {
-                            let is_sys = aj.job.split_points.first().copied() == Some(end);
-                            let _ = self.client.save_prefix_checkpoint_from_slot(
-                                aj.slot_id,
-                                &aj.committed_tokens,
-                                aj.job.loop_depth,
-                                aj.prev2,
-                                aj.prev1,
-                                is_sys,
-                                false,
-                            );
-                            *cp_idx += 1;
+                let hyb_chunk = tc_chunk.min(384).saturating_sub(32).max(96);
+                let hyb_end = next_idx + tc_avail.min(hyb_chunk);
+                let hyb_skip_df = !want_hidraft
+                    && target_end.saturating_sub(hyb_end)
+                        > inference::qwen4::format::DF2_WINDOW as usize;
+                let use_hybrid = !hyb_dec_lanes.is_empty() && hyb_skip_df;
+                if use_hybrid {
+                    match self.client.step_slot_pf_hybrid_df16(
+                        &self.model,
+                        aj.slot_id,
+                        &aj.job.prompt_tokens[next_idx..hyb_end],
+                        aj.job.eos_id,
+                        aj.prev2,
+                        aj.prev1,
+                        &hyb_dec_lanes,
+                    ) {
+                        Ok((lane_results, dt_ns, np2, np1)) => {
+                            ran_hybrid = true;
+                            measured_gpu_ns = Some(dt_ns);
+                            let pf_toks = hyb_end - next_idx;
+                            self.b0_cost_model.observe(pf_toks, next_idx, dt_ns);
+                            aj.prev2 = np2;
+                            aj.prev1 = np1;
+                            aj.committed_tokens
+                                .extend_from_slice(&aj.job.prompt_tokens[next_idx..hyb_end]);
+                            let SlotPhase::Prefill {
+                                next_idx: p_next_idx,
+                                prefill_gpu_ns,
+                                cp_idx,
+                                ..
+                            } = &mut aj.phase
+                            else {
+                                unreachable!()
+                            };
+                            *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
+                            *p_next_idx = hyb_end;
+                            if next_cp == Some(hyb_end) {
+                                let is_sys = aj.job.split_points.first().copied() == Some(hyb_end);
+                                let _ = self.client.save_prefix_checkpoint_from_slot(
+                                    aj.slot_id,
+                                    &aj.committed_tokens,
+                                    aj.job.loop_depth,
+                                    aj.prev2,
+                                    aj.prev1,
+                                    is_sys,
+                                    false,
+                                );
+                                *cp_idx += 1;
+                            }
+                            hyb_applied = Some((lane_results, dt_ns, pf_toks));
+                        }
+                        Err(e) => {
+                            let _ = aj.job.tx.send(JobEvent::Error(e));
+                            remove_it = true;
                         }
                     }
-                    Err(e) => {
-                        let _ = aj.job.tx.send(JobEvent::Error(e));
-                        remove_it = true;
+                } else {
+                    let end = next_idx + tc_avail.min(tc_chunk);
+                    let skip_df = !want_hidraft
+                        && target_end.saturating_sub(end)
+                            > inference::qwen4::format::DF2_WINDOW as usize;
+                    match self.client.step_slot_pf_large(
+                        &self.model,
+                        aj.slot_id,
+                        &aj.job.prompt_tokens[next_idx..end],
+                        aj.job.eos_id,
+                        aj.prev2,
+                        aj.prev1,
+                        skip_df,
+                    ) {
+                        Ok((dt_ns, np2, np1)) => {
+                            measured_gpu_ns = Some(dt_ns);
+                            self.b0_cost_model.observe(end - next_idx, next_idx, dt_ns);
+                            aj.prev2 = np2;
+                            aj.prev1 = np1;
+                            aj.committed_tokens
+                                .extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
+                            let SlotPhase::Prefill {
+                                next_idx: p_next_idx,
+                                prefill_gpu_ns,
+                                cp_idx,
+                                ..
+                            } = &mut aj.phase
+                            else {
+                                unreachable!()
+                            };
+                            *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
+                            *p_next_idx = end;
+                            if next_cp == Some(end) {
+                                let is_sys = aj.job.split_points.first().copied() == Some(end);
+                                let _ = self.client.save_prefix_checkpoint_from_slot(
+                                    aj.slot_id,
+                                    &aj.committed_tokens,
+                                    aj.job.loop_depth,
+                                    aj.prev2,
+                                    aj.prev1,
+                                    is_sys,
+                                    false,
+                                );
+                                *cp_idx += 1;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = aj.job.tx.send(JobEvent::Error(e));
+                            remove_it = true;
+                        }
                     }
                 }
             } else {
@@ -1599,7 +1694,26 @@ impl Scheduler {
                 }
             }
         }
-        if remove_it {
+        if let Some((lane_results, dt_ns, pf_toks)) = hyb_applied {
+            let dec_rows = (hyb_dec_lanes.len() as u64) * 8;
+            let per_lane_ns = (dt_ns * dec_rows)
+                / ((pf_toks as u64) + dec_rows).max(1)
+                / (hyb_dec_lanes.len() as u64).max(1);
+            let mut outcomes = vec![None; self.active.len()];
+            for (bi, &didx) in hyb_dec_idxs.iter().enumerate() {
+                let (ref toks, dp2, dp1) = lane_results[bi];
+                let anchor_tok = hyb_dec_lanes[bi].3;
+                outcomes[didx] = self.active[didx].apply_spec_tokens(
+                    anchor_tok,
+                    toks,
+                    dp2,
+                    dp1,
+                    per_lane_ns,
+                    self.host_draft_enabled,
+                );
+            }
+            self.finish_and_retain(&outcomes);
+        } else if remove_it {
             let slot = self.active.remove(pidx).slot_id as usize;
             self.free_slots[slot] = true;
         }
@@ -1620,7 +1734,9 @@ impl Scheduler {
                 self.b0_decode_cooldown = 0;
             } else {
                 self.b0_fast_chain = 0;
-                self.b0_decode_cooldown = b0_cooldown_for_ns(dt_ns);
+                // Hybrid chunks already advance every active decoder by a full DFlash-2 step,
+                // so yield 1 decode round instead of 2..=3 to boost both prefill and decode wall speed.
+                self.b0_decode_cooldown = if ran_hybrid { 1 } else { b0_cooldown_for_ns(dt_ns) };
             }
         } else {
             self.b0_fast_chain = 0;

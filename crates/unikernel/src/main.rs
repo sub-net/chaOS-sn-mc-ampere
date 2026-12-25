@@ -1874,6 +1874,58 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 59);
                                 }
                             }
+                            inference::ipc::STEP_MODE_GL_HYBRID_PF_DEC => {
+                                // payload: [0..4] pf_tok_count (arg0), [4..8] mode, [8..12] pf_slot_id,
+                                //          [12..16] l_cnt, [16..20] packed dec slots, [20..20+4*l_cnt] anchors
+                                if p.len() >= 20 {
+                                    let pf_slot_id = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                                    let l_cnt = (u32::from_le_bytes(p[12..16].try_into().unwrap()) as usize).min(3);
+                                    if l_cnt >= 1 && p.len() >= 20 + l_cnt * 4 {
+                                        let packed = u32::from_le_bytes(p[16..20].try_into().unwrap());
+                                        let mut lane_slots = [0u32; 3];
+                                        let mut anchors = [0u32; 3];
+                                        for li in 0..l_cnt {
+                                            lane_slots[li] = (packed >> (li * 8)) & 0xFF;
+                                            let off = 20 + li * 4;
+                                            anchors[li] = u32::from_le_bytes(p[off..off + 4].try_into().unwrap());
+                                        }
+                                        match eng.step_gl_hybrid_pf_dec(
+                                            bar0,
+                                            bar1.as_ref(),
+                                            pf_slot_id,
+                                            arg0,
+                                            &lane_slots[..l_cnt],
+                                            &anchors[..l_cnt],
+                                        ) {
+                                            Ok((accepts, toks, gpu_ns)) => {
+                                                if let Some(bulk) = shm_bulk_slice_mut(shm, 256) {
+                                                    for i in 0..64 {
+                                                        bulk[i * 4..i * 4 + 4]
+                                                            .copy_from_slice(&toks[i].to_le_bytes());
+                                                    }
+                                                    let mut out = [0u8; 12];
+                                                    out[0..4].copy_from_slice(&accepts);
+                                                    out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                                    push_reply(
+                                                        shm,
+                                                        Message::new(MsgType::OutputToken, msg.seq, &out),
+                                                    );
+                                                } else {
+                                                    send_error(shm, msg.seq, 65);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                kprintln!("[gl]   GlHybridPfDec({},{}) failed: {:?}", arg0, l_cnt, err);
+                                                send_error(shm, msg.seq, 66);
+                                            }
+                                        }
+                                    } else {
+                                        send_error(shm, msg.seq, 67);
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 68);
+                                }
+                            }
                             inference::ipc::STEP_MODE_NC_MB_SPEC4 => {
                                 let l_cnt = (arg0 as usize).min(4);
                                 if l_cnt >= 2 && p.len() >= 12 + l_cnt * 4 {

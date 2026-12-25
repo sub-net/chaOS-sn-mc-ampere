@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 14;
+pub const KERNEL_VERSION: u32 = 15;
 pub const NUM_KERNELS: usize = 57;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -455,6 +455,11 @@ pub mod scratch {
     //   [3] l_cnt (2..=4), [4..8] lane_base[0..4], [8..12] lane_k[0..4] (8|16|0).
     pub const SCALAR_MB_DVL_HDR: u64 = SCALARS + 6688;   // u32[12] (48 B, 6688..6736)
     pub const SCALAR_MB_TILE_MAP: u64 = SCALARS + 6692;  // u32[2]  (tile_lanes, tile_offs)
+    // Dedicated DFlash-2 draft-body row count (32 for L<=2, 48|64 for L=3..4) so DVL-32 verify
+    // never truncates lanes 2..3 inside the 5-layer draft body (`v0.18.0`, CHGLKERN v15).
+    pub const SCALAR_MB_DF_BODY_B: u64 = SCALARS + 6736; // u32     (32|48|64)
+    // Hybrid Prefill + Multi-Batch DFlash-2 header (`v0.18.0`): [0]=pf_tok_count (P), [1]=dec_rows (D).
+    pub const SCALAR_HYB_PF_HDR: u64 = SCALARS + 6740;   // u32[2]  (8 B, 6740..6748)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -1241,6 +1246,39 @@ impl MbDvlLayout {
         Self::full_width(4)
     }
 
+    /// Select a `<= 32`-row `Q_TILE=8` DVL layout for Hybrid Prefill + Multi-Batch DFlash-2
+    /// (`L = 1..=3` active decoders piggybacked onto rows `0..D` of a `B <= 384` prefill step):
+    /// - `L = 1`: `16` (`D = 16`).
+    /// - `L = 2`: `8 + 8 = 16` if both `< DVL8_EMA_THRESH`, else `16 + 16 = 32`.
+    /// - `L = 3`: `8 + 8 + 8 = 24` if all `< DVL8_EMA_THRESH`, else `16 + 8 + 8 = 32` (highest EMA gets 16).
+    pub fn choose_hybrid(l_cnt: usize, acc_emas: &[f32; 4]) -> Self {
+        let l = l_cnt.clamp(1, 3);
+        if l == 1 {
+            return Self::from_lane_k(1, [16, 0, 0, 0]);
+        }
+        if l == 2 {
+            if acc_emas[0] < Self::DVL8_EMA_THRESH && acc_emas[1] < Self::DVL8_EMA_THRESH {
+                return Self::from_lane_k(2, [8, 8, 0, 0]);
+            }
+            return Self::from_lane_k(2, [16, 16, 0, 0]);
+        }
+        if acc_emas[0] < Self::DVL8_EMA_THRESH
+            && acc_emas[1] < Self::DVL8_EMA_THRESH
+            && acc_emas[2] < Self::DVL8_EMA_THRESH
+        {
+            return Self::from_lane_k(3, [8, 8, 8, 0]);
+        }
+        let mut hi = 0usize;
+        for i in 1..3 {
+            if acc_emas[i] > acc_emas[hi] {
+                hi = i;
+            }
+        }
+        let mut lane_k = [8u32, 8, 8, 0];
+        lane_k[hi] = 16;
+        Self::from_lane_k(3, lane_k)
+    }
+
     fn from_lane_k(l: usize, lane_k: [u32; 4]) -> Self {
         let mut lane_base = [0u32; 4];
         let mut tile_lanes = 0u32;
@@ -1629,6 +1667,7 @@ mod tests {
         assert!(size_of::<PGlPenUpdate>() <= 128);
         assert!(scratch::SCALAR_MB_DF_Q2_CNT_HI + 4 <= scratch::EMBED_BF16);
         assert!(scratch::SCALAR_MB_DVL_HDR + 48 <= scratch::EMBED_BF16);
+        assert!(scratch::SCALAR_HYB_PF_HDR + 8 <= scratch::EMBED_BF16);
         assert!(scratch::DF_X + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_XN);
         assert!(scratch::DF_XN + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_CONV_COEFF);
         assert!(scratch::DF_CONV_COEFF + (32 * DF_CONV_PROJ_DIM * 4) as u64 <= scratch::DF_CONV_OUT);
@@ -1676,5 +1715,22 @@ mod tests {
         assert_eq!(l4_full.lane_k, [16, 16, 16, 16]);
         assert_eq!(l4_full.tile_lanes, 0x3322_1100);
         assert_eq!(l4_full.tile_offs, 0x1010_1010);
+
+        let h1 = MbDvlLayout::choose_hybrid(1, &[5.0, 0.0, 0.0, 0.0]);
+        assert_eq!(h1.total_b, 16);
+        assert_eq!(h1.tile_lanes, 0x0000_0000);
+        assert_eq!(h1.tile_offs, 0x0000_0010);
+
+        let h3_low = MbDvlLayout::choose_hybrid(3, &[5.0, 6.0, 4.5, 0.0]);
+        assert_eq!(h3_low.total_b, 24);
+        assert_eq!(h3_low.lane_k, [8, 8, 8, 0]);
+        assert_eq!(h3_low.tile_lanes, 0x0000_0210);
+        assert_eq!(h3_low.tile_offs, 0x0000_0000);
+
+        let h3_hi = MbDvlLayout::choose_hybrid(3, &[5.0, 6.0, 10.0, 0.0]);
+        assert_eq!(h3_hi.total_b, 32);
+        assert_eq!(h3_hi.lane_k, [8, 8, 16, 0]);
+        assert_eq!(h3_hi.tile_lanes, 0x0000_2210);
+        assert_eq!(h3_hi.tile_offs, 0x0000_1000);
     }
 }
