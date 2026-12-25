@@ -310,28 +310,136 @@ const B0_FAST_TAIL_NS: u64 = 45_000_000;
 const B0_MAX_FAST_CHAIN: u32 = 4;
 /// Maximum consecutive fast-hit preemptions before serving one chunk of the FIFO head.
 const B0_MAX_FAST_PREEMPTS: u32 = 16;
+/// Maximum consecutive ORAS VRAM-resident / fast-hit admission bypasses before admitting FIFO head.
+const ORAS_MAX_BYPASS: u32 = 8;
+/// SLOWeave (`arxiv:2609.07883`) multiplicative safety margin (`delta = 8%`) for deadline chunking.
+const SLOWEAVE_SAFETY_MARGIN: f64 = 1.08;
 
-/// Context-aware `pf_large` chunk budget (GA102 `BM=128` aligned): runs `B=384` under 65k when
-/// within `B0_TARGET_NS`, steps down to `B=256` on overrun or at `>=65k`, and only drops to
-/// `B=128` (never `96`) when a deep-context (`>=65k`) chunk exceeds `B0_TARGET_NS`.
-#[inline]
-fn b0_tc_chunk_cap(
-    pf_cap: usize,
-    next_idx: usize,
-    has_active_decoders: bool,
-    last_over_budget: bool,
-) -> usize {
-    if !has_active_decoders {
-        return pf_cap;
+/// Online monotone prefill iteration-cost model (`SLOWeave`, `arxiv:2609.07883`, Algorithm 1).
+/// Tracks short-context (`0` tok) and deep-context (`65,536` tok) per-token GPU latency EMAs
+/// from real `step_slot_pf_large` timings and selects the largest `BM=128`-aligned chunk
+/// (`128..=384`) predicted to finish within `budget_ns` (including safety margin `delta`),
+/// replacing 1-bit overrun ping-pong with smooth context- and load-aware chunking.
+#[derive(Clone, Copy, Debug)]
+struct B0PrefillCostModel {
+    overhead_ns: f64,
+    short_ns_per_tok: f64,
+    deep_ns_per_tok: f64,
+    observations: u64,
+}
+
+impl B0PrefillCostModel {
+    fn new() -> Self {
+        Self {
+            overhead_ns: 15_000_000.0,
+            // Calibrated to GA102 RTX 3090 (~1,315 tok/s short ctx, ~850 tok/s at 65k ctx).
+            short_ns_per_tok: 760_000.0,
+            deep_ns_per_tok: 1_180_000.0,
+            observations: 0,
+        }
     }
-    let ctx_cap = if next_idx < 65_536 {
-        if last_over_budget { 256 } else { 384 }
-    } else if last_over_budget {
-        128
-    } else {
-        256
-    };
-    pf_cap.min(ctx_cap)
+
+    #[inline]
+    fn ns_per_tok_at(&self, ctx_len: usize) -> f64 {
+        let frac = (ctx_len as f64) / 65_536.0;
+        let slope = (self.deep_ns_per_tok - self.short_ns_per_tok).max(0.0);
+        self.short_ns_per_tok + slope * frac
+    }
+
+    #[inline]
+    fn predict_ns(&self, chunk_toks: usize, ctx_len: usize) -> f64 {
+        self.overhead_ns + (chunk_toks as f64) * self.ns_per_tok_at(ctx_len)
+    }
+
+    fn observe(&mut self, chunk_toks: usize, ctx_len: usize, dt_ns: u64) {
+        if chunk_toks < 64 || dt_ns == 0 {
+            return;
+        }
+        let eff_ns = ((dt_ns as f64) - self.overhead_ns).max(1.0);
+        let obs_per_tok = (eff_ns / (chunk_toks as f64)).clamp(150_000.0, 6_000_000.0);
+        let alpha = if self.observations < 4 { 0.40 } else { 0.25 };
+        if ctx_len < 32_768 {
+            self.short_ns_per_tok = (1.0 - alpha) * self.short_ns_per_tok + alpha * obs_per_tok;
+            if self.deep_ns_per_tok < self.short_ns_per_tok {
+                self.deep_ns_per_tok = self.short_ns_per_tok;
+            }
+        } else {
+            // Normalize observation at `ctx_len` back to the 65,536-token anchor point.
+            let frac = ((ctx_len as f64) / 65_536.0).clamp(0.5, 2.0);
+            let implied_deep =
+                self.short_ns_per_tok + ((obs_per_tok - self.short_ns_per_tok) / frac);
+            let clamped = implied_deep.clamp(self.short_ns_per_tok, 6_000_000.0);
+            self.deep_ns_per_tok = (1.0 - alpha) * self.deep_ns_per_tok + alpha * clamped;
+        }
+        self.observations += 1;
+    }
+
+    /// Select the largest `BM=128`-aligned chunk in `{128, 256, 384}` (capped by `pf_cap`) whose
+    /// predicted latency with safety margin fits within `budget_ns` while decoders are active.
+    fn pick_chunk_cap(
+        &self,
+        pf_cap: usize,
+        next_idx: usize,
+        has_active_decoders: bool,
+        budget_ns: u64,
+    ) -> usize {
+        if !has_active_decoders {
+            return pf_cap;
+        }
+        let max_interleaved = pf_cap.min(384);
+        let limit = budget_ns as f64;
+        for &cand in &[384usize, 256, 128] {
+            if cand <= max_interleaved
+                && self.predict_ns(cand, next_idx) * SLOWEAVE_SAFETY_MARGIN <= limit
+            {
+                return cand;
+            }
+        }
+        max_interleaved.min(128)
+    }
+}
+
+/// Candidate entry for ORAS (`arxiv:2612.31797`) VRAM-resident waiting-queue admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaitingAdmissionCandidate {
+    queue_idx: usize,
+    rem_tokens: usize,
+    matched_len: usize,
+    in_vram: bool,
+}
+
+/// Choose which eligible waiting job to admit next (ORAS VRAM-resident bypass + fast-hit bypass):
+/// 1. Respect hard starvation bound `ORAS_MAX_BYPASS`: admit FIFO head once reached.
+/// 2. Prefer waiting jobs whose best prefix match is still hot in VRAM (`in_vram == true`) so
+///    resident VRAM KV is consumed before eviction to DDR5 (smallest uncached tail first, then
+///    deepest match, then FIFO order).
+/// 3. Otherwise, when FIFO head is a long uncached miss (`rem > B0_FAST_HIT_REM_TOK`), let a
+///    short or DDR5-cached fast hit (`rem <= B0_FAST_HIT_REM_TOK`) bypass it.
+fn select_waiting_admission_index(
+    candidates: &[WaitingAdmissionCandidate],
+    bypasses: u32,
+) -> Option<(usize, bool)> {
+    let &fifo = candidates.first()?;
+    if bypasses >= ORAS_MAX_BYPASS {
+        return Some((fifo.queue_idx, false));
+    }
+    if let Some(&best_vram) = candidates
+        .iter()
+        .filter(|c| c.in_vram && c.matched_len > 0)
+        .min_by_key(|c| (c.rem_tokens, std::cmp::Reverse(c.matched_len), c.queue_idx))
+    {
+        return Some((best_vram.queue_idx, best_vram.queue_idx != fifo.queue_idx));
+    }
+    if fifo.rem_tokens > B0_FAST_HIT_REM_TOK
+        && let Some(&best_fast) = candidates
+            .iter()
+            .filter(|c| c.rem_tokens <= B0_FAST_HIT_REM_TOK)
+            .min_by_key(|c| (c.rem_tokens, c.queue_idx))
+        && best_fast.queue_idx != fifo.queue_idx
+    {
+        return Some((best_fast.queue_idx, true));
+    }
+    Some((fifo.queue_idx, false))
 }
 
 /// Number of `Case B` decode rounds to run after a `B0` prefill step that took `dt_ns` while
@@ -538,8 +646,9 @@ struct Scheduler {
     rr_prefer_t1: bool,
     b0_decode_cooldown: u32,
     b0_fast_chain: u32,
-    last_b0_over_budget: bool,
+    b0_cost_model: B0PrefillCostModel,
     b0_fast_preempts: u32,
+    oras_bypasses: u32,
 }
 
 impl Scheduler {
@@ -604,8 +713,9 @@ impl Scheduler {
             rr_prefer_t1: false,
             b0_decode_cooldown: 0,
             b0_fast_chain: 0,
-            last_b0_over_budget: false,
+            b0_cost_model: B0PrefillCostModel::new(),
             b0_fast_preempts: 0,
+            oras_bypasses: 0,
         }
     }
 
@@ -700,7 +810,6 @@ impl Scheduler {
             if !has_active_decoders {
                 self.b0_decode_cooldown = 0;
                 self.b0_fast_chain = 0;
-                self.last_b0_over_budget = false;
             }
             if (self.b0_decode_cooldown == 0 || !has_active_decoders)
                 && let Some((pidx, preempted)) = self.pick_b0_prefill_slot()
@@ -722,34 +831,79 @@ impl Scheduler {
     }
 
     /// Admit waiting jobs into free GPU active slots (prefer slot 0 for 128K + DFlash2).
-    /// Preserves FIFO order when the head job requires slot 0.
+    /// Uses ORAS (`arxiv:2612.31797`) VRAM-resident prefix bypass (bounded by `ORAS_MAX_BYPASS`)
+    /// so waiting requests whose prefix KV is still hot in VRAM run before eviction to DDR5, while
+    /// preserving exclusive slot-0 drain when the FIFO head is a multimodal vision request.
     fn admit_waiting(&mut self) {
-        while let Some(job) = self.waiting.pop_front() {
-            if job.cancelled.load(Ordering::Relaxed) {
-                continue;
+        loop {
+            while self
+                .waiting
+                .front()
+                .is_some_and(|j| j.cancelled.load(Ordering::Relaxed))
+            {
+                self.waiting.pop_front();
             }
-            let is_vision = job.vision.is_some();
-            // Auxiliary slots now run slot-agnostic `pf_large` Tensor Core chunked prefill
-            // interleaved between active Case B decode rounds, so only vision jobs (mRoPE) or
-            // prompts exceeding `extra_slot_max_seq` require exclusive slot 0 admission.
-            let need_long = job.prompt_tokens.len() + (job.max_tokens as usize) > self.extra_slot_max_seq;
-            let want_tc_solo = is_vision;
-            if want_tc_solo && (!self.active.is_empty() || !self.free_slots[0]) {
-                self.waiting.push_front(job);
+            let Some(head) = self.waiting.front() else {
+                break;
+            };
+            // Preserve exclusive slot-0 drain when a multimodal vision job sits at FIFO head.
+            if head.vision.is_some() && (!self.active.is_empty() || !self.free_slots[0]) {
                 break;
             }
-            let chosen_slot = if self.free_slots[0] {
-                Some(0u32)
-            } else if !need_long {
-                (1..self.max_slots).find(|&s| self.free_slots[s]).map(|s| s as u32)
+            let has_free_slot0 = self.free_slots[0];
+            let free_aux_slot = (1..self.max_slots).find(|&s| self.free_slots[s]).map(|s| s as u32);
+            if !has_free_slot0 && free_aux_slot.is_none() {
+                break;
+            }
+
+            let mut cands = Vec::with_capacity(self.waiting.len());
+            for (qidx, j) in self.waiting.iter().enumerate() {
+                if j.cancelled.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let is_vision = j.vision.is_some();
+                if is_vision && (!self.active.is_empty() || !has_free_slot0) {
+                    continue;
+                }
+                let need_long = j.prompt_tokens.len() + (j.max_tokens as usize) > self.extra_slot_max_seq;
+                if need_long && !has_free_slot0 {
+                    continue;
+                }
+                let slot_max_seq = if has_free_slot0 { self.slot0_max_seq } else { self.extra_slot_max_seq };
+                let peek = if is_vision {
+                    crate::model_store::PrefixMatchPeek { matched_len: 0, in_vram: false }
+                } else {
+                    self.client.peek_prefix_match_tier(&j.prompt_tokens, j.loop_depth, slot_max_seq)
+                };
+                let rem_tokens = j.prompt_tokens.len().saturating_sub(peek.matched_len);
+                cands.push(WaitingAdmissionCandidate {
+                    queue_idx: qidx,
+                    rem_tokens,
+                    matched_len: peek.matched_len,
+                    in_vram: peek.in_vram,
+                });
+            }
+            let Some((chosen_qidx, bypassed)) =
+                select_waiting_admission_index(&cands, self.oras_bypasses)
+            else {
+                break;
+            };
+            let Some(job) = self.waiting.remove(chosen_qidx) else {
+                break;
+            };
+            if bypassed {
+                self.oras_bypasses = self.oras_bypasses.saturating_add(1);
             } else {
-                None
+                self.oras_bypasses = 0;
+            }
+
+            let is_vision = job.vision.is_some();
+            let chosen_slot = if has_free_slot0 {
+                0u32
+            } else {
+                free_aux_slot.expect("checked free_aux_slot above")
             };
-            let Some(slot_id) = chosen_slot else {
-                self.waiting.push_front(job);
-                break;
-            };
-            let slot_max_seq = if slot_id == 0 { self.slot0_max_seq } else { self.extra_slot_max_seq };
+            let slot_max_seq = if chosen_slot == 0 { self.slot0_max_seq } else { self.extra_slot_max_seq };
             if job.prompt_tokens.len() >= slot_max_seq {
                 let _ = job.tx.send(JobEvent::Error(format!(
                     "400:prompt length {} exceeds slot capacity {}",
@@ -758,16 +912,16 @@ impl Scheduler {
                 )));
                 continue;
             }
-            self.free_slots[slot_id as usize] = false;
+            self.free_slots[chosen_slot as usize] = false;
 
             // Only multimodal vision jobs (mRoPE + ViT) run synchronous `admit_solo`.
             // All text jobs enter `admit_concurrent` so long cold prefills run full-speed
             // `pf_cap` chunks when solo and yield between chunks (~390 ms) to admit arriving
             // short or cached requests into free slots 1..N without 90s+ TTFT blackouts.
-            if want_tc_solo && self.active.is_empty() && slot_id == 0 {
+            if is_vision && self.active.is_empty() && chosen_slot == 0 {
                 self.admit_solo(job, slot_max_seq);
             } else {
-                self.admit_concurrent(job, slot_id, slot_max_seq);
+                self.admit_concurrent(job, chosen_slot, slot_max_seq);
             }
         }
     }
@@ -1325,11 +1479,11 @@ impl Scheduler {
                 let want_hidraft = self.use_dflash2
                     && self.client.hidraft_enabled()
                     && plen >= inference::qwen4::format::DF2_WINDOW as usize;
-                let tc_chunk = b0_tc_chunk_cap(
+                let tc_chunk = self.b0_cost_model.pick_chunk_cap(
                     pf_cap,
                     next_idx,
                     has_active_decoders,
-                    self.last_b0_over_budget,
+                    B0_TARGET_NS,
                 );
                 let tc_chunk = if want_hidraft {
                     tc_chunk.min(inference::qwen4::format::DF2_WINDOW as usize)
@@ -1350,6 +1504,7 @@ impl Scheduler {
                 ) {
                     Ok((dt_ns, np2, np1)) => {
                         measured_gpu_ns = Some(dt_ns);
+                        self.b0_cost_model.observe(end - next_idx, next_idx, dt_ns);
                         aj.prev2 = np2;
                         aj.prev1 = np1;
                         aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
@@ -1450,7 +1605,6 @@ impl Scheduler {
         }
         if has_active_decoders {
             let dt_ns = measured_gpu_ns.unwrap_or(0);
-            self.last_b0_over_budget = dt_ns > B0_TARGET_NS;
             let another_fast_tail = self.active.iter().any(|a| match &a.phase {
                 SlotPhase::Prefill { next_idx, .. } => {
                     a.job.prompt_tokens.len().saturating_sub(*next_idx) <= B0_FAST_TAIL_REM_TOK
@@ -1469,7 +1623,6 @@ impl Scheduler {
                 self.b0_decode_cooldown = b0_cooldown_for_ns(dt_ns);
             }
         } else {
-            self.last_b0_over_budget = false;
             self.b0_fast_chain = 0;
             self.b0_decode_cooldown = 0;
         }
@@ -1761,13 +1914,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn context_aware_chunk_scales_down_with_cached_kv_and_overrun() {
-        assert_eq!(b0_tc_chunk_cap(512, 65_536, false, true), 512);
-        assert_eq!(b0_tc_chunk_cap(512, 0, true, false), 384);
-        assert_eq!(b0_tc_chunk_cap(512, 16_384, true, false), 384);
-        assert_eq!(b0_tc_chunk_cap(512, 32_768, true, true), 256);
-        assert_eq!(b0_tc_chunk_cap(512, 65_536, true, false), 256);
-        assert_eq!(b0_tc_chunk_cap(512, 65_536, true, true), 128);
+    fn sloweave_monotone_cost_model_adapts_chunk_without_oscillation() {
+        let mut m = B0PrefillCostModel::new();
+        assert_eq!(m.pick_chunk_cap(512, 65_536, false, B0_TARGET_NS), 512);
+        assert_eq!(m.pick_chunk_cap(512, 0, true, B0_TARGET_NS), 384);
+        assert_eq!(m.pick_chunk_cap(512, 16_384, true, B0_TARGET_NS), 384);
+        // Deep context prior predicts B=384 > budget -> smoothly picks B=256 before overrunning.
+        assert_eq!(m.pick_chunk_cap(512, 65_536, true, B0_TARGET_NS), 256);
+
+        // If GPU slows down (e.g. heavy power cap / smaller card), EMA steps down cleanly and stays down.
+        for _ in 0..8 {
+            m.observe(384, 8_192, 520_000_000);
+        }
+        assert_eq!(m.pick_chunk_cap(512, 8_192, true, B0_TARGET_NS), 256);
+
+        // Extreme deep-context slowdown steps down to B=128 (never B=96).
+        for _ in 0..8 {
+            m.observe(256, 65_536, 560_000_000);
+        }
+        assert_eq!(m.pick_chunk_cap(512, 65_536, true, B0_TARGET_NS), 128);
+    }
+
+    #[test]
+    fn oras_admission_prioritizes_vram_resident_prefix_and_caps_starvation() {
+        let cands = [
+            WaitingAdmissionCandidate { queue_idx: 0, rem_tokens: 32_000, matched_len: 0, in_vram: false },
+            WaitingAdmissionCandidate { queue_idx: 1, rem_tokens: 4_000, matched_len: 20_000, in_vram: false },
+            WaitingAdmissionCandidate { queue_idx: 2, rem_tokens: 5_000, matched_len: 28_000, in_vram: true },
+            WaitingAdmissionCandidate { queue_idx: 3, rem_tokens: 2_500, matched_len: 16_000, in_vram: true },
+        ];
+        // VRAM-resident with smallest remaining tail beats DDR5 hit and cold FIFO head.
+        assert_eq!(select_waiting_admission_index(&cands, 0), Some((3, true)));
+        // Hard starvation cap forces FIFO head once ORAS_MAX_BYPASS is reached.
+        assert_eq!(select_waiting_admission_index(&cands, ORAS_MAX_BYPASS), Some((0, false)));
+
+        // Without VRAM hits, a fast DDR5/short hit bypasses a long cold miss.
+        let ddr5_only = [cands[0], cands[1]];
+        assert_eq!(select_waiting_admission_index(&ddr5_only, 0), Some((1, true)));
+
+        // When FIFO head is already VRAM-resident and shortest, no bypass is counted.
+        let fifo_hot = [cands[3], cands[2], cands[0]];
+        assert_eq!(select_waiting_admission_index(&fifo_hot, 0), Some((3, false)));
     }
 
     #[test]

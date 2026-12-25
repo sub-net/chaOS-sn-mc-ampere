@@ -917,6 +917,16 @@ pub struct ShmClient {
 // SAFETY: Synchronized externally (owned by the GPU scheduler thread in `serve`).
 unsafe impl Send for ShmClient {}
 
+/// Read-only snapshot of the best prefix cache match for a waiting request (ORAS admission,
+/// `arxiv:2612.31797`). Does not mutate slots or trigger DDR5 reloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixMatchPeek {
+    /// Longest strict prefix match across VRAM and host DDR5 caches.
+    pub matched_len: usize,
+    /// True when the best match is already hot in VRAM (no DDR5 promotion required).
+    pub in_vram: bool,
+}
+
 impl ShmClient {
     pub fn new(base_ptr: *mut u8, len: usize) -> Result<Self, String> {
         if len < BULK_OFFSET + BULK_CHUNK_MAX {
@@ -3038,6 +3048,35 @@ impl ShmClient {
             (self.host_prefix_bytes as f64) / (1024.0 * 1024.0),
         );
         Some((target_idx as u32, tok_len, p2, p1, total_wall_ns))
+    }
+
+    /// Read-only peek of the best strict prefix match across hot VRAM slots and host DDR5 RAM
+    /// without mutating LRU state or promoting from DDR5 (used by ORAS admission scheduling).
+    pub fn peek_prefix_match_tier(
+        &self,
+        tokens: &[u32],
+        loop_depth: u32,
+        max_len: usize,
+    ) -> PrefixMatchPeek {
+        let vram_len = self.find_prefix_match(tokens, loop_depth, max_len).map_or(0, |b| b.1);
+        let min_host_len = if vram_len > 0 {
+            vram_len.saturating_add(HOST_PROMOTE_MIN_GAIN_TOKENS)
+        } else {
+            0
+        };
+        if let Some((_, host_len)) = find_best_host_prefix_match(
+            &self.host_prefix_cache,
+            tokens,
+            loop_depth,
+            max_len,
+            min_host_len,
+        ) {
+            PrefixMatchPeek { matched_len: host_len, in_vram: false }
+        } else if vram_len > 0 {
+            PrefixMatchPeek { matched_len: vram_len, in_vram: true }
+        } else {
+            PrefixMatchPeek { matched_len: 0, in_vram: false }
+        }
     }
 
     /// Find the longest strict prefix match across hot GDDR7 slots and parked host DDR5 RAM.
