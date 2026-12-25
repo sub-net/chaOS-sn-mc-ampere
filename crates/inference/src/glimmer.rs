@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 13;
+pub const KERNEL_VERSION: u32 = 14;
 pub const NUM_KERNELS: usize = 57;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -450,6 +450,11 @@ pub mod scratch {
     pub const SCALAR_MB_COMMIT_SRC_ROW: u64 = SCALARS + 5920;  // u32[64] (5920..6176: packed DF_TAPS source row indices)
     pub const SCALAR_MB_COMMIT_SLOT_ROW: u64 = SCALARS + 6176; // u32[64] (6176..6432: per-packed-row active slot ID)
     pub const SCALAR_MB_COMMIT_POS_ROW: u64 = SCALARS + 6432;  // u32[64] (6432..6688: per-packed-row KV position)
+    // DScale + CoRe-Draft dynamic verify-length (DVL) packed tile map (`CHGLKERN` v14, 6688..6736):
+    //   [0] total_b (32|48|64), [1] tile_lanes (nibble t->lane), [2] tile_offs (nibble t->off/8),
+    //   [3] l_cnt (2..=4), [4..8] lane_base[0..4], [8..12] lane_k[0..4] (8|16|0).
+    pub const SCALAR_MB_DVL_HDR: u64 = SCALARS + 6688;   // u32[12] (48 B, 6688..6736)
+    pub const SCALAR_MB_TILE_MAP: u64 = SCALARS + 6692;  // u32[2]  (tile_lanes, tile_offs)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -1170,8 +1175,131 @@ pub struct PGlDfSelectWalk {
     pub out_mult: f32,
     pub softcap: f32,
     pub num_slots: u32,
-    pub _pad: u32,
+    pub lane_idx: u32,     // lane index (0..3) when `dvl_hdr_ptr != 0`
     pub samp_cfg_ptr: u64,
+    pub dvl_hdr_ptr: u64,  // optional SCALAR_MB_DVL_HDR (0 = standard single-lane walk)
+}
+
+/// DScale (`arxiv:2609.37532`) + CoRe-Draft (`arxiv:2612.06332`) dynamic verify-length layout
+/// for multi-batch DFlash-2 (`L = 2..=4`), aligned to `Q_TILE = 8` rows so `L = 3..4` lanes with
+/// moderate acceptance pack into `B = 32` (`g_mb_verify16_b32`, half the verify rows & Q2 sweeps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MbDvlLayout {
+    pub total_b: u32,
+    pub tile_lanes: u32,
+    pub tile_offs: u32,
+    pub l_cnt: u32,
+    pub lane_base: [u32; 4],
+    pub lane_k: [u32; 4],
+}
+
+impl MbDvlLayout {
+    /// Ceiling-reactive acceptance EMA threshold below which an 8-token DVL slice avoids wasted
+    /// verify rows while keeping high-acceptance bursts at full 16 tokens (`arxiv:2608.30427`).
+    pub const DVL8_EMA_THRESH: f32 = 7.2;
+
+    /// Build a standard full-width `16` tokens/lane layout (`total_b = l_cnt * 16`).
+    pub fn full_width(l_cnt: usize) -> Self {
+        let l = l_cnt.clamp(1, 4);
+        let mut lane_k = [0u32; 4];
+        for k in lane_k.iter_mut().take(l) {
+            *k = DF_BLOCK_SIZE as u32;
+        }
+        Self::from_lane_k(l, lane_k)
+    }
+
+    /// Select an `8`-row-tile-aligned DVL layout from per-lane acceptance EMAs:
+    /// - `L = 2`: `16 + 16 = 32` (always fits `B = 32`).
+    /// - `L = 3`: if the two lowest-EMA lanes are `< DVL8_EMA_THRESH`, pack `16 + 8 + 8 = 32`
+    ///   (giving the highest-EMA lane full 16); else `16 + 16 + 16 = 48`.
+    /// - `L = 4`: if all 4 lanes are `< DVL8_EMA_THRESH`, pack `8 + 8 + 8 + 8 = 32`; else `64`.
+    pub fn choose(l_cnt: usize, acc_emas: &[f32; 4]) -> Self {
+        let l = l_cnt.clamp(1, 4);
+        if l <= 2 {
+            return Self::full_width(l);
+        }
+        if l == 3 {
+            let mut hi = 0usize;
+            for i in 1..3 {
+                if acc_emas[i] > acc_emas[hi] {
+                    hi = i;
+                }
+            }
+            let others_low = (0..3)
+                .filter(|&i| i != hi)
+                .all(|i| acc_emas[i] < Self::DVL8_EMA_THRESH);
+            if others_low {
+                let mut lane_k = [8u32, 8, 8, 0];
+                lane_k[hi] = 16;
+                return Self::from_lane_k(3, lane_k);
+            }
+            return Self::full_width(3);
+        }
+        if acc_emas.iter().all(|&e| e < Self::DVL8_EMA_THRESH) {
+            return Self::from_lane_k(4, [8, 8, 8, 8]);
+        }
+        Self::full_width(4)
+    }
+
+    fn from_lane_k(l: usize, lane_k: [u32; 4]) -> Self {
+        let mut lane_base = [0u32; 4];
+        let mut tile_lanes = 0u32;
+        let mut tile_offs = 0u32;
+        let mut cur_row = 0u32;
+        let mut cur_tile = 0u32;
+        for li in 0..l {
+            lane_base[li] = cur_row;
+            let k = lane_k[li];
+            let n_tiles = k / 8;
+            for t in 0..n_tiles {
+                tile_lanes |= (li as u32) << (cur_tile * 4);
+                tile_offs |= t << (cur_tile * 4);
+                cur_tile += 1;
+            }
+            cur_row += k;
+        }
+        Self {
+            total_b: cur_row,
+            tile_lanes,
+            tile_offs,
+            l_cnt: l as u32,
+            lane_base,
+            lane_k,
+        }
+    }
+
+    pub fn encode_bytes(&self) -> [u8; 48] {
+        let mut b = [0u8; 48];
+        let words: [u32; 12] = [
+            self.total_b,
+            self.tile_lanes,
+            self.tile_offs,
+            self.l_cnt,
+            self.lane_base[0],
+            self.lane_base[1],
+            self.lane_base[2],
+            self.lane_base[3],
+            self.lane_k[0],
+            self.lane_k[1],
+            self.lane_k[2],
+            self.lane_k[3],
+        ];
+        for (i, w) in words.iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        b
+    }
+}
+
+/// Ceiling-reactive acceptance EMA update: hitting the 8-token DVL cap immediately boosts the
+/// EMA above `DVL8_EMA_THRESH` so the next step expands to full 16 tokens with zero stranded gain.
+#[inline]
+pub fn update_df_acc_ema(ema: f32, acc: u32, k_i: u32) -> f32 {
+    if k_i < (DF_BLOCK_SIZE as u32) && acc >= k_i {
+        12.0
+    } else {
+        0.70 * ema + 0.30 * (acc as f32)
+    }
 }
 
 #[repr(C)]
@@ -1500,6 +1628,7 @@ mod tests {
         assert!(size_of::<PGlTreeKvCompact>() <= 128);
         assert!(size_of::<PGlPenUpdate>() <= 128);
         assert!(scratch::SCALAR_MB_DF_Q2_CNT_HI + 4 <= scratch::EMBED_BF16);
+        assert!(scratch::SCALAR_MB_DVL_HDR + 48 <= scratch::EMBED_BF16);
         assert!(scratch::DF_X + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_XN);
         assert!(scratch::DF_XN + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_CONV_COEFF);
         assert!(scratch::DF_CONV_COEFF + (32 * DF_CONV_PROJ_DIM * 4) as u64 <= scratch::DF_CONV_OUT);
@@ -1516,5 +1645,36 @@ mod tests {
         assert!(scratch::DF_RA_TAPS + (6 * 5 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_RA_CTX);
         assert!(scratch::DF_RA_CTX + (6 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_RA_KV);
         assert!(scratch::DF_RA_KV + (DF_NUM_LAYERS * 6 * DF_KV_ROW_BYTES) as u64 <= scratch::ARENA_BYTES);
+    }
+
+    #[test]
+    fn mb_dvl_layout_packs_low_accept_l3_l4_into_b32_and_expands_on_ceiling() {
+        let l2 = MbDvlLayout::choose(2, &[4.0, 4.0, 0.0, 0.0]);
+        assert_eq!(l2.total_b, 32);
+        assert_eq!(l2.lane_k, [16, 16, 0, 0]);
+        assert_eq!(l2.tile_lanes, 0x0000_1100);
+        assert_eq!(l2.tile_offs, 0x0000_1010);
+
+        let l3 = MbDvlLayout::choose(3, &[5.0, 10.5, 5.5, 0.0]);
+        assert_eq!(l3.total_b, 32);
+        assert_eq!(l3.lane_k, [8, 16, 8, 0]);
+        assert_eq!(l3.lane_base, [0, 8, 24, 0]);
+        assert_eq!(l3.tile_lanes, 0x0000_2110);
+        assert_eq!(l3.tile_offs, 0x0000_0100);
+
+        let l4_pack = MbDvlLayout::choose(4, &[5.2, 6.1, 4.7, 6.8]);
+        assert_eq!(l4_pack.total_b, 32);
+        assert_eq!(l4_pack.lane_k, [8, 8, 8, 8]);
+        assert_eq!(l4_pack.lane_base, [0, 8, 16, 24]);
+        assert_eq!(l4_pack.tile_lanes, 0x0000_3210);
+        assert_eq!(l4_pack.tile_offs, 0x0000_0000);
+
+        let boosted = update_df_acc_ema(5.2, 8, 8);
+        assert!(boosted > MbDvlLayout::DVL8_EMA_THRESH);
+        let l4_full = MbDvlLayout::choose(4, &[boosted, 6.1, 4.7, 6.8]);
+        assert_eq!(l4_full.total_b, 64);
+        assert_eq!(l4_full.lane_k, [16, 16, 16, 16]);
+        assert_eq!(l4_full.tile_lanes, 0x3322_1100);
+        assert_eq!(l4_full.tile_offs, 0x1010_1010);
     }
 }

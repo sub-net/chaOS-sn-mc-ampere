@@ -84,13 +84,13 @@ Startup environment variables apply automatically on boot and reattach:
 - Host prefix cache: `CHAOS_HOST_CACHE_MIB`, `CHAOS_PREFIX_PARK_IDLE_SECS`, `CHAOS_PREFIX_PARK_KEEP_VRAM`.
 - Generation limits and loop guard: `CHAOS_MAX_GEN_TOKENS` (default `65536`), `CHAOS_DEFAULT_MAX_TOKENS` (default `16384`), `CHAOS_MAX_THINKING_TOKENS` (default `16384`), `CHAOS_LOOP_GUARD`.
 
-## Kernel and Driver Verification (`v0.16.0`)
+## Kernel and Driver Verification (`v0.17.0`)
 
-- **`57 / 57` `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v13, `1,544,704 B`, zero stack, zero spills, zero `CALL.ABS`, zero `cmem[2]`, smem `<= 49,152 B`). Adds `k_gl_pen_update`, `k_gl_nvfp4_gemm_mb64` (`111` regs, `15,744 B` smem), `k_gl_mb_df_accept_pack` (`40` regs), and single-pass `k_gl_df_conv2_proj_pre` (`64` regs).
+- **`57 / 57` `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v14, `1,556,224 B`, zero stack, zero spills, zero `CALL.ABS`, zero `cmem[2]`, smem `<= 49,152 B`). Includes coupled Gumbel-Max tree scoring (`k_gl_df_tree_build`) and tile-mapped DVL packing (`k_gl_gqa_ver_splitk`, `k_gl_lm_head_screen1_q2`, `k_gl_lm_head_rescore_nvfp4`, `k_gl_mb_df_accept_pack`).
 - **NVFP4 GEMM parity (vs FP64 CPU):** W4A16 prefill (`BM=128, BN=128, BK=32`, 3-stage `cp.async`, `Split-K=3`/`2` on `w_o` and `w_down`) hits `rel_l2 = 5.99e-04` to `6.47e-04`. W4A16 `B=16` (`2`-stage `49,152 B` smem, 128-byte epilogue) hits `rel_l2 = 6.33e-04` to `6.47e-04`. `blockIdx.z`-tiled `Nvfp4GemmN64` FP32-acc on un-normed layer-49 `DF_TAPS` hits `rel_l2 < 1e-4`.
 - **Attention, tree drafter, and LM head parity:** `Q_TILE=8` shared-KV FA2 (`rel_l2 = 3.40e-03`) and Split-K FlashDecoding (`8`-split SWA `3.40e-03`, `32`-split Global MpFA QK4V8 WHT-16 `4.15e-08`). GA102 `B=16` Bayes-Optimal Adaptive Tree (with Host Suffix Grafting, Zero Entropy Spec, and `TreeKvCompact`) matches exactly. Basalt Q2 `B=16` LM head ranks `#1`.
 - **`chaos-drv-ga102` (`chaOS`):** `28/28` unit tests pass. They cover VBIOS PROM, `FWSEC-FRTS`, SEC2 booters, and R620/R580 GSP-RM. They also cover 5-level MMU V2, CE `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 `0xC797`, R620 clocks, `CONTINUATION_RECORD` (`0x47`), Speed-Select, and RUSD telemetry.
-- **Unikernel and `host-proxy`:** `42` host unit tests (`31` `host-proxy` + `11` `inference`) and all Python tool self-tests pass. QEMU PVH direct-boot finishes cold boot, `InfoResponse`, 5x `ping`, `status`, and clean `shutdown` in `<100 ms`.
+- **Unikernel and `host-proxy`:** `44` host unit tests (`32` `host-proxy` + `12` `inference`) and all Python tool self-tests pass. QEMU PVH direct-boot finishes cold boot, `InfoResponse`, 5x `ping`, `status`, and clean `shutdown` in `<100 ms`.
 
 ## Bring-Up Milestones
 
@@ -106,6 +106,7 @@ Startup environment variables apply automatically on boot and reattach:
 10. **Stage 9 (done, `v0.12.0`–`v0.13.0`):** Paired-32/paired-30 single-submit MB-DF16 LM-head and draft phases, plus zero-copy multi-lane DFlash-2 commit. Added 4th VRAM prefix slot on 24 GiB cards, clean DDR5 prefix mirrors, non-blocking THP-gated pre-faulted park pool, and Tier-2 shared system-prefix pinning.
 11. **Stage 10 (done, `v0.14.0`–`v0.14.2`):** `k_gl_nvfp4_gemm_mb64` (`CHGLKERN` v11) for `L=3..4` verify, `B=32` W4A16 verify for `L=2`, and 2-submit chained `step_gl_mb_df16`. Added low-CPU `wait_reply` backoff, pre-decode prefix checkpoint protection, `[prefix-miss]` diagnostics, and `B=384` interleaved prefill chunk cap.
 12. **Stage 11 (done, `v0.14.3`–`v0.16.0`):** Small and large pre-faulted park pool (`v0.14.3`), batched 5L draft body, fused attention, and 64-row Q2 LM-head (`v0.15.0`, `CHGLKERN` v12). Added single-submit batched commit and single-pass `conv2_proj_pre` (`v0.16.0`, `CHGLKERN` v13, `+8.0%`–`+9.3%` pure `L=4` decode).
+13. **Stage 12 (done, `v0.16.1`–`v0.17.0`):** ORAS VRAM-resident admission bypass and SLOWeave monotone `B0` prefill chunking (`v0.16.1`, `host-proxy` only). Added RheoSampling coupled Gumbel-Max tree scoring and DScale + CoRe-Draft `B=32` DVL verify packing for `L=3..4` (`v0.17.0`, `CHGLKERN` v14).
 
 ## License
 
