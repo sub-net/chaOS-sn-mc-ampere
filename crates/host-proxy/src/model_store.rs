@@ -893,6 +893,7 @@ pub struct ShmClient {
     host_prefix_cache: Vec<ParkedPrefixEntry>,
     host_prefix_bytes: usize,
     host_prefix_max_bytes: usize,
+    queued_vram_rank: [u16; 32],
     park_buf_pool: Vec<Vec<u8>>,
     park_prefetch_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     park_high_water_bytes: usize,
@@ -960,6 +961,7 @@ impl ShmClient {
             host_prefix_cache: Vec::new(),
             host_prefix_bytes: 0,
             host_prefix_max_bytes: host_cache_mib.saturating_mul(1024 * 1024),
+            queued_vram_rank: [0; 32],
             park_buf_pool: Vec::new(),
             park_prefetch_rx: None,
             park_high_water_bytes: 128 * 1024 * 1024,
@@ -1801,10 +1803,19 @@ impl ShmClient {
             find_vram_linear_ancestor(&self.prefix_slots, tokens, loop_depth, is_post_decode)
         {
             (anc_idx, true)
+        } else if let Some(anc_idx) =
+            find_short_vram_ancestor_for_post_decode(&self.prefix_slots, tokens, loop_depth, is_post_decode)
+        {
+            // All VRAM prefix slots are occupied and a clean ancestor is already resident in VRAM
+            // within `< 512` tokens: skip evicting another session's multi-10K KV prefix to DDR5
+            // just to store a short post-decode tail (which is also invalidated if `<think>` is stripped).
+            self.touch_prefix_slot(anc_idx, false);
+            return Ok(0);
         } else {
-            // Pick first empty slot, or evict via two-tier quick demotion + depth-weighted score
-            // (arxiv:2609.28870): probation entries (hits == 0) evict before active reused sessions.
-            let idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
+            // Pick first empty slot, or evict via queue-pinned Tier-3 + quick demotion + depth score
+            // (MARS/PARK arxiv:2604.26963, 2611.34584; quick demotion arxiv:2609.28870).
+            let idx =
+                pick_prefix_eviction_slot(&self.prefix_slots, Instant::now(), &self.queued_vram_rank);
             // Never self-evict a reusable ancestor checkpoint (e.g. a shared system-prompt split
             // boundary just saved in this same request) just to extend it by a tiny trailing user
             // turn (< 256 tokens) that follow-up turns cannot reuse.
@@ -2807,8 +2818,11 @@ impl ShmClient {
             if idle_secs < self.park_idle_secs {
                 continue;
             }
-            // Keep reused shared system/tool prefixes hot in VRAM (arxiv:2612.00909).
-            if is_pinned_system_prefix(ent.is_system_prefix, ent.hits, idle_secs as f64) {
+            // Keep reused shared system/tool prefixes hot in VRAM (arxiv:2612.00909),
+            // and never proactively park a VRAM slot actively needed by a waiting request.
+            if is_pinned_system_prefix(ent.is_system_prefix, ent.hits, idle_secs as f64)
+                || self.queued_vram_rank.get(idx).copied().unwrap_or(0) > 0
+            {
                 continue;
             }
             let key = (u8::from(ent.hits > 0), ent.last_used);
@@ -2834,7 +2848,8 @@ impl ShmClient {
         let entry = self.host_prefix_cache.swap_remove(host_idx);
         self.host_prefix_bytes = self.host_prefix_bytes.saturating_sub(entry.data.len());
 
-        let target_idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
+        let target_idx =
+            pick_prefix_eviction_slot(&self.prefix_slots, Instant::now(), &self.queued_vram_rank);
         if self.prefix_slots[target_idx].is_some() {
             let _ = self.park_vram_prefix_slot(target_idx, false);
         }
@@ -3052,6 +3067,38 @@ impl ShmClient {
 
     /// Read-only peek of the best strict prefix match across hot VRAM slots and host DDR5 RAM
     /// without mutating LRU state or promoting from DDR5 (used by ORAS admission scheduling).
+    /// Record which VRAM prefix slots are the active restore target of requests waiting in the
+    /// scheduler queue (`MARS`/`PARK`, arxiv:2604.26963, 2611.34584). Rank `1` = needed by the
+    /// queue head (highest priority to keep hot), `2` = second waiting job, etc.; `0` = unreferenced.
+    pub fn set_queued_vram_pins<'a, I>(&mut self, waiting: I)
+    where
+        I: IntoIterator<Item = (&'a [u32], u32, usize)>,
+    {
+        self.queued_vram_rank.fill(0);
+        for (q_idx, (tokens, loop_depth, max_len)) in waiting.into_iter().enumerate() {
+            let rank = (q_idx + 1).min(u16::MAX as usize) as u16;
+            if let Some((slot_idx, vram_len, _, _)) =
+                self.find_prefix_match(tokens, loop_depth, max_len)
+            {
+                let sidx = slot_idx as usize;
+                if sidx < self.queued_vram_rank.len() {
+                    let min_host_len = vram_len.saturating_add(HOST_PROMOTE_MIN_GAIN_TOKENS);
+                    let ddr5_beats = find_best_host_prefix_match(
+                        &self.host_prefix_cache,
+                        tokens,
+                        loop_depth,
+                        max_len,
+                        min_host_len,
+                    )
+                    .is_some();
+                    if !ddr5_beats && self.queued_vram_rank[sidx] == 0 {
+                        self.queued_vram_rank[sidx] = rank;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn peek_prefix_match_tier(
         &self,
         tokens: &[u32],
@@ -3772,13 +3819,56 @@ fn is_pinned_system_prefix(is_system_prefix: bool, hits: u64, idle_secs: f64) ->
 ///      `>= 4 h` for shared system prefixes).
 ///    - Tier 1 (active session): reused single-session prefixes (`hits > 0 && idle < 30 min`).
 ///    - Tier 2 (pinned shared system prefix): reused system+tools boundary checkpoints
+/// Minimum extra tokens a post-decode completion must add over a resident VRAM ancestor before
+/// it is allowed to evict another session's VRAM prefix slot to host DDR5.
+const POST_DECODE_MIN_EVICT_GAIN_TOKENS: usize = 512;
+
+/// When `is_post_decode` is true and every VRAM prefix slot is occupied, check whether an
+/// existing VRAM slot already holds a clean prefix ancestor within `< 512` tokens.
+/// Skipping the redundant save prevents short turns (`<= 192` tok) from evicting another
+/// waiting agent's multi-10K VRAM prefix to DDR5 (200 ms park + 200 ms reload).
+fn find_short_vram_ancestor_for_post_decode(
+    slots: &[Option<PrefixEntry>],
+    tokens: &[u32],
+    loop_depth: u32,
+    is_post_decode: bool,
+) -> Option<usize> {
+    if !is_post_decode || slots.iter().any(|s| s.is_none()) {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, slot) in slots.iter().enumerate() {
+        let Some(ent) = slot else {
+            continue;
+        };
+        let clen = ent.tokens.len();
+        if ent.loop_depth == loop_depth
+            && tokens.len() >= clen
+            && tokens.len() - clen < POST_DECODE_MIN_EVICT_GAIN_TOKENS
+            && tokens.starts_with(&ent.tokens)
+            && best.is_none_or(|(_, blen)| clen > blen)
+        {
+            best = Some((idx, clen));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
 ///      (`is_system_prefix && hits >= 1 && idle < 4 h`), never evicted ahead of Tier 0/1.
-/// 3. Within a tier, eviction minimizes compute-aware reuse value:
+///      Tier 3 (`queued_rank[idx] > 0`, MARS/PARK arxiv:2604.26963, 2611.34584): VRAM prefix
+///      actively needed by a request waiting in the scheduler queue — never evicted ahead of
+///      Tier 0/1/2; when all slots are Tier 3, evict the furthest-back queued rank first.
+/// 3. Within a tier (0..=2), eviction minimizes compute-aware reuse value:
 ///    `score = (1 + hits) * tokens * (1 + tokens / 16384.0) / idle_secs`,
 ///    weighting deeper prefixes super-linearly to reflect attention prefill cost.
-fn pick_prefix_eviction_slot(slots: &[Option<PrefixEntry>], now: Instant) -> usize {
+fn pick_prefix_eviction_slot(
+    slots: &[Option<PrefixEntry>],
+    now: Instant,
+    queued_rank: &[u16],
+) -> usize {
     let mut target_idx = 0usize;
     let mut best_tier = u8::MAX;
+    let mut best_q_rank = 0u16;
     let mut best_score = f64::INFINITY;
     let mut best_lru = u64::MAX;
     for (idx, slot) in slots.iter().enumerate() {
@@ -3786,7 +3876,10 @@ fn pick_prefix_eviction_slot(slots: &[Option<PrefixEntry>], now: Instant) -> usi
             return idx;
         };
         let idle_secs = now.saturating_duration_since(ent.last_touch).as_secs_f64().max(1.0);
-        let tier = if is_pinned_system_prefix(ent.is_system_prefix, ent.hits, idle_secs) {
+        let q_rank = queued_rank.get(idx).copied().unwrap_or(0);
+        let tier = if q_rank > 0 {
+            3u8
+        } else if is_pinned_system_prefix(ent.is_system_prefix, ent.hits, idle_secs) {
             2u8
         } else if ent.hits > 0 && idle_secs < PREFIX_PROTECTED_STALE_SECS {
             1u8
@@ -3798,9 +3891,17 @@ fn pick_prefix_eviction_slot(slots: &[Option<PrefixEntry>], now: Instant) -> usi
         let score = ((1u64.saturating_add(ent.hits)) as f64) * depth_cost / idle_secs;
         let is_better = tier < best_tier
             || (tier == best_tier
-                && (score < best_score || (score == best_score && ent.last_used < best_lru)));
+                && if tier == 3 {
+                    q_rank > best_q_rank
+                        || (q_rank == best_q_rank
+                            && (score < best_score
+                                || (score == best_score && ent.last_used < best_lru)))
+                } else {
+                    score < best_score || (score == best_score && ent.last_used < best_lru)
+                });
         if is_better {
             best_tier = tier;
+            best_q_rank = q_rank;
             best_score = score;
             best_lru = ent.last_used;
             target_idx = idx;
@@ -4158,13 +4259,13 @@ mod prefix_eviction_tests {
         let deep_session = mk_entry(34_490, 2, 20, 10, now);
         let slots = vec![sys, deep_session];
         // Reused shared system prompt (Tier 2) must survive a much longer single-session tail (Tier 1).
-        assert_eq!(pick_prefix_eviction_slot(&slots, now), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[]), 1);
 
         // One-off un-reused system prompt (hits=0) stays in Tier 0 probation and evicts first.
         let mut one_off_sys = mk_entry(2_007, 0, 25, 1, now);
         one_off_sys.as_mut().unwrap().is_system_prefix = true;
         let slots2 = vec![one_off_sys, mk_entry(8_000, 1, 10, 30, now)];
-        assert_eq!(pick_prefix_eviction_slot(&slots2, now), 0);
+        assert_eq!(pick_prefix_eviction_slot(&slots2, now, &[]), 0);
     }
 
     #[test]
@@ -4176,7 +4277,7 @@ mod prefix_eviction_tests {
             // Brand-new single-turn one-hit prompt (hits=0, 8k tokens, idle=1s).
             mk_entry(8_000, 0, 11, 1, now),
         ];
-        assert_eq!(pick_prefix_eviction_slot(&slots, now), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[]), 1);
     }
 
     #[test]
@@ -4188,7 +4289,7 @@ mod prefix_eviction_tests {
             // Active session with fewer hits but touched 20s ago.
             mk_entry(8_000, 2, 20, 20, now),
         ];
-        assert_eq!(pick_prefix_eviction_slot(&slots, now), 0);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[]), 0);
     }
 
     #[test]
@@ -4198,7 +4299,76 @@ mod prefix_eviction_tests {
             mk_entry(32_768, 2, 10, 15, now),
             mk_entry(4_096, 2, 11, 15, now),
         ];
-        assert_eq!(pick_prefix_eviction_slot(&slots, now), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[]), 1);
+    }
+
+    #[test]
+    fn queued_vram_pins_protect_waiting_requests_and_evict_furthest_rank() {
+        let now = Instant::now();
+        // Slot 0: fresh probation (hits=0) but pinned by queue head (rank=1).
+        // Slot 1: reused session (hits=5, 32k tokens) NOT referenced by any queued request.
+        let slots = vec![
+            mk_entry(50_000, 0, 10, 5, now),
+            mk_entry(32_000, 5, 20, 5, now),
+        ];
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[1, 0]), 1);
+
+        // When all 4 VRAM slots are pinned by waiting jobs, evict the furthest-back rank (rank=4).
+        let slots4 = vec![
+            mk_entry(50_000, 0, 10, 5, now),
+            mk_entry(50_000, 2, 11, 5, now),
+            mk_entry(50_000, 1, 12, 5, now),
+            mk_entry(50_000, 3, 13, 5, now),
+        ];
+        assert_eq!(pick_prefix_eviction_slot(&slots4, now, &[2, 4, 1, 3]), 1);
+    }
+
+    #[test]
+    fn short_post_decode_skips_vram_eviction_when_ancestor_is_hot() {
+        let now = Instant::now();
+        let pre: Vec<u32> = (0..2_000).collect();
+        let mut short_post = pre.clone();
+        short_post.extend(10_000..10_192); // +192 tokens (< 512)
+        let mut long_post = pre.clone();
+        long_post.extend(10_000..10_600); // +600 tokens (>= 512)
+
+        let mk_tok = |toks: Vec<u32>| {
+            Some(PrefixEntry {
+                tokens: toks,
+                loop_depth: 1,
+                prev2: 0,
+                prev1: 0,
+                last_used: 1,
+                hits: 0,
+                last_touch: now,
+                is_system_prefix: false,
+                is_post_decode: false,
+                hidraft_pages: Vec::new(),
+            })
+        };
+
+        // Occupied VRAM with clean pre-decode ancestor -> short post-decode skips eviction.
+        let full = vec![mk_tok(pre.clone()), mk_tok((5_000..7_000).collect())];
+        assert_eq!(
+            find_short_vram_ancestor_for_post_decode(&full, &short_post, 1, true),
+            Some(0)
+        );
+        // Long post-decode (>= 512 new tokens) is still allowed to save.
+        assert_eq!(
+            find_short_vram_ancestor_for_post_decode(&full, &long_post, 1, true),
+            None
+        );
+        // Pre-decode checkpoints are never skipped by this guard.
+        assert_eq!(
+            find_short_vram_ancestor_for_post_decode(&full, &short_post, 1, false),
+            None
+        );
+        // If an empty VRAM slot exists, short post-decode still saves cleanly (zero eviction).
+        let with_free = vec![mk_tok(pre), None];
+        assert_eq!(
+            find_short_vram_ancestor_for_post_decode(&with_free, &short_post, 1, true),
+            None
+        );
     }
 
     #[test]
@@ -4251,7 +4421,7 @@ mod prefix_eviction_tests {
                     continue;
                 }
                 let victim = if use_smart {
-                    pick_prefix_eviction_slot(&slots, now)
+                    pick_prefix_eviction_slot(&slots, now, &[])
                 } else {
                     slots
                         .iter()

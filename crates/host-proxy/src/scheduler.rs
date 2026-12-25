@@ -764,6 +764,7 @@ impl Scheduler {
                     match job_rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(m) => self.handle_msg(m),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            self.sync_queued_vram_pins();
                             if self.client.maybe_park_one_idle_prefix() {
                                 self.sync_host_cache_metrics();
                             }
@@ -838,6 +839,16 @@ impl Scheduler {
     /// Uses ORAS (`arxiv:2612.31797`) VRAM-resident prefix bypass (bounded by `ORAS_MAX_BYPASS`)
     /// so waiting requests whose prefix KV is still hot in VRAM run before eviction to DDR5, while
     /// preserving exclusive slot-0 drain when the FIFO head is a multimodal vision request.
+    fn sync_queued_vram_pins(&mut self) {
+        let max_len = self.slot0_max_seq;
+        let waiting_iter = self
+            .waiting
+            .iter()
+            .filter(|j| !j.cancelled.load(Ordering::Relaxed) && j.vision.is_none())
+            .map(|j| (j.prompt_tokens.as_slice(), j.loop_depth, max_len));
+        self.client.set_queued_vram_pins(waiting_iter);
+    }
+
     fn admit_waiting(&mut self) {
         loop {
             while self
@@ -902,6 +913,7 @@ impl Scheduler {
             } else {
                 self.oras_bypasses = 0;
             }
+            self.sync_queued_vram_pins();
 
             let is_vision = job.vision.is_some();
             let chosen_slot = if has_free_slot0 {
@@ -1458,6 +1470,7 @@ impl Scheduler {
     fn step_b0_prefill(&mut self, pidx: usize) {
         let has_active_decoders = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }));
         let pf_cap = self.client.pf_cap();
+        self.sync_queued_vram_pins();
         let mut remove_it = false;
         let mut finished_fast_tail = false;
         let mut ran_hybrid = false;
@@ -1946,6 +1959,7 @@ impl Scheduler {
     }
 
     fn finish_and_retain(&mut self, outcomes: &[Option<FinishOutcome>]) {
+        self.sync_queued_vram_pins();
         let mut i = 0usize;
         self.active.retain(|aj| {
             let outcome = outcomes[i];

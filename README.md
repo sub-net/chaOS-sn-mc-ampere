@@ -90,7 +90,7 @@ Startup environment variables apply automatically on boot and reattach:
 - **NVFP4 GEMM parity (vs FP64 CPU):** W4A16 prefill (`BM=128, BN=128, BK=32`, 3-stage `cp.async`, `Split-K=3`/`2` on `w_o` and `w_down`) hits `rel_l2 = 5.99e-04` to `6.47e-04`. W4A16 `B=16` (`2`-stage `49,152 B` smem, 128-byte epilogue) hits `rel_l2 = 6.33e-04` to `6.47e-04`. `blockIdx.z`-tiled `Nvfp4GemmN64` FP32-acc on un-normed layer-49 `DF_TAPS` hits `rel_l2 < 1e-4`.
 - **Attention, tree drafter, and LM head parity:** `Q_TILE=8` shared-KV FA2 (`rel_l2 = 3.40e-03`) and Split-K FlashDecoding (`8`-split SWA `3.40e-03`, `32`-split Global MpFA QK4V8 WHT-16 `4.15e-08`). GA102 `B=16` Bayes-Optimal Adaptive Tree (with Host Suffix Grafting, Zero Entropy Spec, and `TreeKvCompact`) matches exactly. Basalt Q2 `B=16` LM head ranks `#1`.
 - **`chaos-drv-ga102` (`chaOS`):** `28/28` unit tests pass. They cover VBIOS PROM, `FWSEC-FRTS`, SEC2 booters, and R620/R580 GSP-RM. They also cover 5-level MMU V2, CE `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 `0xC797`, R620 clocks, `CONTINUATION_RECORD` (`0x47`), Speed-Select, and RUSD telemetry.
-- **Unikernel and `host-proxy`:** `44` host unit tests (`32` `host-proxy` + `12` `inference`) and all Python tool self-tests pass. QEMU PVH direct-boot finishes cold boot, `InfoResponse`, 5x `ping`, `status`, and clean `shutdown` in `<100 ms`.
+- **Unikernel and `host-proxy`:** `46` host unit tests (`34` `host-proxy` + `12` `inference`) and all Python tool self-tests pass. QEMU PVH direct-boot finishes cold boot, `InfoResponse`, 5x `ping`, `status`, and clean `shutdown` in `<100 ms`.
 
 ## Bring-Up Milestones
 
@@ -107,7 +107,7 @@ Startup environment variables apply automatically on boot and reattach:
 11. **Stage 10 (done, `v0.14.0`–`v0.14.2`):** `k_gl_nvfp4_gemm_mb64` (`CHGLKERN` v11) for `L=3..4` verify, `B=32` W4A16 verify for `L=2`, and 2-submit chained `step_gl_mb_df16`. Added low-CPU `wait_reply` backoff, pre-decode prefix checkpoint protection, `[prefix-miss]` diagnostics, and `B=384` interleaved prefill chunk cap.
 12. **Stage 11 (done, `v0.14.3`–`v0.16.0`):** Small and large pre-faulted park pool (`v0.14.3`), batched 5L draft body, fused attention, and 64-row Q2 LM-head (`v0.15.0`, `CHGLKERN` v12). Added single-submit batched commit and single-pass `conv2_proj_pre` (`v0.16.0`, `CHGLKERN` v13, `+8.0%`–`+9.3%` pure `L=4` decode).
 13. **Stage 12 (done, `v0.16.1`–`v0.17.0`):** ORAS VRAM-resident admission bypass and SLOWeave monotone `B0` prefill chunking (`v0.16.1`, `host-proxy` only). Added RheoSampling coupled Gumbel-Max tree scoring and DScale + CoRe-Draft `B=32` DVL verify packing for `L=3..4` (`v0.17.0`, `CHGLKERN` v14).
-14. **Stage 13 (done, `v0.18.0`):** Fixed `SCALAR_MB_DF_BODY_B` for `L=3..4` DVL-32 5L draft body and tightened ORAS p90 tail cap (`ORAS_MAX_BYPASS=2`, `25 s` FIFO wait cap). Added Hybrid Prefill + Multi-Batch DFlash-2 co-batching (`CHGLKERN` v15, `D + P <= 384`, `1` GPU submit).
+14. **Stage 13 (done, `v0.18.0`–`v0.18.1`):** Fixed `SCALAR_MB_DF_BODY_B` for `L=3..4` DVL-32 drafting and tightened ORAS p90 cap (`ORAS_MAX_BYPASS=2`, `25 s` wait). Added Hybrid Prefill + Multi-Batch DFlash-2 (`v0.18.0`, `CHGLKERN` v15) and queue-aware VRAM prefix pinning (`v0.18.1`, `host-proxy` only).
 
 ## License
 
