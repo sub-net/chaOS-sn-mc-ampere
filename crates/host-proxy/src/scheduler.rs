@@ -65,6 +65,8 @@ pub struct ChatJob {
     pub vision: Option<PendingVision>,
     pub split_points: Vec<usize>,
     pub tool_templates: Vec<Vec<u32>>,
+    pub drafter: SuffixDrafter,
+    pub initial_pmi_table: Option<Vec<u8>>,
     pub max_tokens: u32,
     pub sampling: SamplingParams,
     pub seed: u64,
@@ -116,6 +118,7 @@ struct ActiveJob {
     nc_spec_ema: f32,
     solo_pos_acc: [f32; 7],
     solo_pos_obs: [u32; 7],
+    pmi_next_refresh: u32,
     committed_tokens: Vec<u32>,
     drafter: SuffixDrafter,
 }
@@ -229,12 +232,13 @@ impl ActiveJob {
     }
 }
 
-fn make_job_drafter(
+pub(crate) fn make_job_drafter(
     prompt_tokens: &[u32],
     tool_templates: Vec<Vec<u32>>,
     max_tokens: u32,
     digit0: Option<u32>,
     enabled: bool,
+    is_glimmer: bool,
 ) -> SuffixDrafter {
     let cap = if enabled {
         prompt_tokens.len().saturating_add(max_tokens as usize).clamp(2048, 32_768)
@@ -242,7 +246,10 @@ fn make_job_drafter(
         64
     };
     let mut drafter = SuffixDrafter::new(3, 64, cap, digit0);
-    drafter.set_consensus(8);
+    // On Glimmer, host suffix tokens are grafted non-preemptively after 8 best-first DFlash-2
+    // nodes (`k_gl_df_tree_build`, `slen >= 4`), so `cons_single = 5` boosts code/quote grafts
+    // without wasting verify rounds like preemptive host drafting (`cons_single = 8`).
+    drafter.set_consensus(if is_glimmer { 5 } else { 8 });
     if enabled {
         drafter.append(prompt_tokens);
         if !tool_templates.is_empty() {
@@ -250,6 +257,63 @@ fn make_job_drafter(
         }
     }
     drafter
+}
+
+/// First in-decode PMI refresh threshold for short prompts that started with an empty table.
+const PMI_SHORT_REFRESH_TOK: u32 = 128;
+/// Subsequent periodic in-decode PMI refresh cadence (generated tokens).
+const PMI_REFRESH_INTERVAL_TOK: u32 = 512;
+
+/// Return the next refresh threshold when `comp_tokens` crosses `next_refresh`, else `None`.
+#[inline]
+fn should_refresh_pmi(comp_tokens: u32, next_refresh: u32) -> Option<u32> {
+    if comp_tokens >= next_refresh {
+        Some(comp_tokens.saturating_add(PMI_REFRESH_INTERVAL_TOK))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum B0PrefillStepPlan {
+    PfLarge { end: usize },
+    SlotPrefill { end: usize, is_last: bool },
+}
+
+/// Plan the next `B0` prefill chunk. On Glimmer, when no checkpoint precedes `plen` and the
+/// remaining tail fits within `tc_chunk.min(256)`, fuse prefill + final-token sampling into ONE
+/// `step_slot_prefill` pass (`g_prefill_b128_sample`/`g_prefill_b256_sample`) instead of
+/// `pf_large(rem-1)` + cooldown + `decode1` (or two 64-tok passes for `rem = 65..=96`).
+fn plan_b0_prefill_step(
+    is_glimmer: bool,
+    next_idx: usize,
+    plen: usize,
+    next_cp: Option<usize>,
+    pf_cap: usize,
+    tc_chunk: usize,
+) -> B0PrefillStepPlan {
+    let target_end = next_cp.unwrap_or(plen);
+    let rem = plen.saturating_sub(next_idx);
+    if is_glimmer && next_cp.is_none() && rem <= tc_chunk.min(256) {
+        return B0PrefillStepPlan::SlotPrefill {
+            end: plen,
+            is_last: true,
+        };
+    }
+    let tc_target = next_cp.unwrap_or_else(|| plen.saturating_sub(1));
+    let tc_avail = tc_target.saturating_sub(next_idx);
+    if pf_cap >= 96 && tc_avail >= 96 {
+        B0PrefillStepPlan::PfLarge {
+            end: next_idx + tc_avail.min(tc_chunk),
+        }
+    } else {
+        let fallback_cap = if is_glimmer { 128 } else { 64 };
+        let end = (next_idx + fallback_cap).min(target_end);
+        B0PrefillStepPlan::SlotPrefill {
+            end,
+            is_last: end == plen,
+        }
+    }
 }
 
 /// Emit `PrefillDone` + the first sampled token and report whether the job should enter
@@ -411,13 +475,15 @@ struct WaitingAdmissionCandidate {
     rem_tokens: usize,
     matched_len: usize,
     in_vram: bool,
+    is_pinned_system: bool,
 }
 
 /// Choose which eligible waiting job to admit next (ORAS VRAM-resident bypass + fast-hit bypass):
 /// 1. Respect hard starvation bound `ORAS_MAX_BYPASS`: admit FIFO head once reached.
-/// 2. Prefer waiting jobs whose best prefix match is still hot in VRAM (`in_vram == true`) so
-///    resident VRAM KV is consumed before eviction to DDR5 (smallest uncached tail first, then
-///    deepest match, then FIFO order).
+/// 2. Prefer waiting jobs whose best prefix match is an evictable (non-pinned-system) fast hit
+///    still hot in VRAM (`in_vram && !is_pinned_system && rem_tokens <= B0_FAST_HIT_REM_TOK`) so
+///    resident VRAM KV is consumed before eviction without letting cold prompts matching only a
+///    Tier-2 pinned shared system prompt hijack ORAS ahead of DDR5 warm hits.
 /// 3. Otherwise, when FIFO head is a long uncached miss (`rem > B0_FAST_HIT_REM_TOK`), let a
 ///    short or DDR5-cached fast hit (`rem <= B0_FAST_HIT_REM_TOK`) bypass it.
 fn select_waiting_admission_index(
@@ -430,7 +496,12 @@ fn select_waiting_admission_index(
     }
     if let Some(&best_vram) = candidates
         .iter()
-        .filter(|c| c.in_vram && c.matched_len > 0)
+        .filter(|c| {
+            c.in_vram
+                && !c.is_pinned_system
+                && c.matched_len > 0
+                && c.rem_tokens <= B0_FAST_HIT_REM_TOK
+        })
         .min_by_key(|c| (c.rem_tokens, std::cmp::Reverse(c.matched_len), c.queue_idx))
     {
         return Some((best_vram.queue_idx, best_vram.queue_idx != fifo.queue_idx));
@@ -448,20 +519,39 @@ fn select_waiting_admission_index(
 }
 
 /// Number of `Case B` decode rounds to run after a `B0` prefill step that took `dt_ns` while
-/// decoders are streaming: `< 210 ms` keeps 1:1 alternation; heavier steps yield 2..=3 rounds.
+/// decoders are streaming: `< 210 ms` keeps 1:1 alternation; heavier steps yield 2..=3 rounds,
+/// except when a lone `L=1` decoder is blocking `>= 2` prefillers (cap at 1 round so prefillers
+/// ramp continuous batching from `L=1` -> `L=3..4` faster while keeping ~20 tok/s stream).
 #[inline]
-fn b0_cooldown_for_ns(dt_ns: u64) -> u32 {
-    ((dt_ns / B0_COOLDOWN_UNIT_NS) as u32).clamp(1, 3)
+fn b0_cooldown_for_load(dt_ns: u64, n_decoders: usize, n_prefillers: usize) -> u32 {
+    let base = ((dt_ns / B0_COOLDOWN_UNIT_NS) as u32).clamp(1, 3);
+    if n_decoders == 1 && n_prefillers >= 2 {
+        1
+    } else {
+        base
+    }
 }
 
 /// Choose the next prefilling slot index from `(index, remaining_tokens)` pairs.
-/// Prefers short prefix hits (`remaining <= B0_FAST_HIT_REM_TOK`) to finish and join `Case B`
-/// decode quickly, with a hard `B0_MAX_FAST_PREEMPTS` cap so long cold misses never starve.
+/// Allows ultra-short fast tails (`<= B0_FAST_TAIL_REM_TOK`, bounded by `B0_MAX_FAST_CHAIN = 4`)
+/// to join `Case B` decode immediately, and otherwise prefers short prefix hits
+/// (`remaining <= B0_FAST_HIT_REM_TOK`) with a hard `B0_MAX_FAST_PREEMPTS` cap so long cold misses
+/// never starve.
 fn select_b0_prefill_candidate(
     candidates: &[(usize, usize)],
     fast_preempts: u32,
+    fast_chain: u32,
 ) -> Option<(usize, bool)> {
     let &(fifo_idx, _) = candidates.first()?;
+    if fast_chain < B0_MAX_FAST_CHAIN
+        && let Some(&(tail_idx, _)) = candidates
+            .iter()
+            .filter(|&&(_, rem)| rem <= B0_FAST_TAIL_REM_TOK)
+            .min_by_key(|&&(idx, rem)| (rem, idx))
+        && tail_idx != fifo_idx
+    {
+        return Some((tail_idx, true));
+    }
     if fast_preempts < B0_MAX_FAST_PREEMPTS
         && let Some(&(best_idx, _)) = candidates
             .iter()
@@ -661,8 +751,10 @@ impl Scheduler {
         model: Arc<MappedModel>,
         client: ShmClient,
         digit0: Option<u32>,
+        host_draft_enabled: bool,
         metrics: Arc<ProxyMetrics>,
     ) -> Self {
+        let _ = digit0;
         let max_slots = client.active_slot_count().clamp(1, MAX_BATCH_SLOTS);
         let slot0_max_seq = client.max_seq_len() as usize;
         let extra_slot_max_seq = slot0_max_seq.min(client.aux_slot_max_seq());
@@ -685,9 +777,6 @@ impl Scheduler {
         let spec_draft_len = model.spec_draft_len();
         let has_ple = model.has_ple();
         let adaptive_df2 = use_dflash2;
-        let host_draft_enabled = std::env::var("CHAOS_HOST_DRAFT")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
         let mut free_slots = [false; MAX_BATCH_SLOTS];
         for s in free_slots.iter_mut().take(max_slots) {
             *s = true;
@@ -887,7 +976,11 @@ impl Scheduler {
                 }
                 let slot_max_seq = if has_free_slot0 { self.slot0_max_seq } else { self.extra_slot_max_seq };
                 let peek = if is_vision {
-                    crate::model_store::PrefixMatchPeek { matched_len: 0, in_vram: false }
+                    crate::model_store::PrefixMatchPeek {
+                        matched_len: 0,
+                        in_vram: false,
+                        is_pinned_system: false,
+                    }
                 } else {
                     self.client.peek_prefix_match_tier(&j.prompt_tokens, j.loop_depth, slot_max_seq)
                 };
@@ -897,6 +990,7 @@ impl Scheduler {
                     rem_tokens,
                     matched_len: peek.matched_len,
                     in_vram: peek.in_vram,
+                    is_pinned_system: peek.is_pinned_system,
                 });
             }
             let Some((chosen_qidx, bypassed)) =
@@ -1022,12 +1116,21 @@ impl Scheduler {
                     return;
                 }
                 let committed = job.prompt_tokens.clone();
-                let drafter = make_job_drafter(
-                    &job.prompt_tokens,
-                    std::mem::take(&mut job.tool_templates),
-                    job.max_tokens,
-                    self.digit0,
-                    self.host_draft_enabled,
+                let mut pmi_empty = true;
+                if self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
+                    && self.spec_draft_len > 0
+                {
+                    if let Some(tbl) = job.initial_pmi_table.take() {
+                        pmi_empty = tbl.is_empty();
+                        self.client.upload_gl_pmi_table_bytes(0, &tbl);
+                    } else {
+                        self.client.upload_gl_pmi_table(0, &job.prompt_tokens, &job.tool_templates);
+                        pmi_empty = job.prompt_tokens.len() < 64 && job.tool_templates.is_empty();
+                    }
+                }
+                let drafter = std::mem::replace(
+                    &mut job.drafter,
+                    SuffixDrafter::new(3, 64, 64, self.digit0),
                 );
                 self.active.push(ActiveJob {
                     slot_id: 0,
@@ -1043,6 +1146,11 @@ impl Scheduler {
                     nc_spec_ema: 3.0,
                     solo_pos_acc: [0.5; 7],
                     solo_pos_obs: [0; 7],
+                    pmi_next_refresh: if pmi_empty {
+                        PMI_SHORT_REFRESH_TOK
+                    } else {
+                        PMI_REFRESH_INTERVAL_TOK
+                    },
                     committed_tokens: committed,
                     drafter,
                 });
@@ -1080,11 +1188,20 @@ impl Scheduler {
             }
         };
         self.client.log_prefix_miss_diag(&job.prompt_tokens, job.loop_depth, cached);
+        let mut job = job;
+        let mut pmi_empty = true;
         if self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
             && self.spec_draft_len > 0
             && slot_id < 4
         {
-            self.client.upload_gl_pmi_table(slot_id, &job.prompt_tokens);
+            if let Some(tbl) = job.initial_pmi_table.take() {
+                pmi_empty = tbl.is_empty();
+                self.client.upload_gl_pmi_table_bytes(slot_id, &tbl);
+            } else {
+                self.client
+                    .upload_gl_pmi_table(slot_id, &job.prompt_tokens, &job.tool_templates);
+                pmi_empty = job.prompt_tokens.len() < 64 && job.tool_templates.is_empty();
+            }
         }
         let checkpoints = if job.vision.is_none() {
             self.client.plan_prefix_checkpoints(
@@ -1096,14 +1213,10 @@ impl Scheduler {
         } else {
             Vec::new()
         };
-        let mut job = job;
         let committed = job.prompt_tokens[..start_idx].to_vec();
-        let drafter = make_job_drafter(
-            &job.prompt_tokens,
-            std::mem::take(&mut job.tool_templates),
-            job.max_tokens,
-            self.digit0,
-            self.host_draft_enabled,
+        let drafter = std::mem::replace(
+            &mut job.drafter,
+            SuffixDrafter::new(3, 64, 64, self.digit0),
         );
         self.active.push(ActiveJob {
             slot_id,
@@ -1126,6 +1239,11 @@ impl Scheduler {
             nc_spec_ema: 3.0,
             solo_pos_acc: [0.5; 7],
             solo_pos_obs: [0; 7],
+            pmi_next_refresh: if pmi_empty {
+                PMI_SHORT_REFRESH_TOK
+            } else {
+                PMI_REFRESH_INTERVAL_TOK
+            },
             committed_tokens: committed,
             drafter,
         });
@@ -1205,9 +1323,15 @@ impl Scheduler {
                     )
                 } else if is_gl && rem >= 2 && seq_headroom >= 16 {
                     // Single-RPC, single-GPU-submit fused GA102 B=16 Bayes-Optimal Adaptive Tree + Host Suffix
-                    // on any active slot `0..4`.
+                    // on any active slot `0..4`. Skip bulk suffix upload when `host_k < 4` because
+                    // `k_gl_df_tree_build` only grafts suffix proposals with `slen >= 4`.
+                    let suffix_slice = if host_k >= 4 {
+                        &host_buf[..host_k.min(15)]
+                    } else {
+                        &[]
+                    };
                     self.client
-                        .step_gl_df16_slot(aj.slot_id, last_tok, &host_buf[..host_k.min(15)])
+                        .step_gl_df16_slot(aj.slot_id, last_tok, suffix_slice)
                         .map(|(toks, dt_ns)| {
                             let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                             let mut cur = last_tok;
@@ -1458,6 +1582,28 @@ impl Scheduler {
 
         if outcome.is_some() {
             self.finish_and_retain(&[outcome]);
+        } else {
+            self.maybe_refresh_gl_pmi(0);
+        }
+    }
+
+    fn maybe_refresh_gl_pmi(&mut self, active_idx: usize) {
+        if self.model.engine_kind() != inference::ipc::EngineKind::Glimmer
+            || self.spec_draft_len == 0
+        {
+            return;
+        }
+        let Some(aj) = self.active.get_mut(active_idx) else {
+            return;
+        };
+        if aj.slot_id >= 4 {
+            return;
+        }
+        if let Some(next) = should_refresh_pmi(aj.comp_tokens, aj.pmi_next_refresh) {
+            aj.pmi_next_refresh = next;
+            let sid = aj.slot_id;
+            self.client
+                .upload_gl_pmi_table(sid, &aj.committed_tokens, &aj.job.tool_templates);
         }
     }
 
@@ -1469,11 +1615,12 @@ impl Scheduler {
                 candidates.push((idx, rem));
             }
         }
-        select_b0_prefill_candidate(&candidates, self.b0_fast_preempts)
+        select_b0_prefill_candidate(&candidates, self.b0_fast_preempts, self.b0_fast_chain)
     }
 
     fn step_b0_prefill(&mut self, pidx: usize) {
         let has_active_decoders = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }));
+        let is_glimmer = self.model.engine_kind() == inference::ipc::EngineKind::Glimmer;
         let pf_cap = self.client.pf_cap();
         self.sync_queued_vram_pins();
         let mut remove_it = false;
@@ -1495,114 +1642,51 @@ impl Scheduler {
             };
             let plen = aj.job.prompt_tokens.len();
             let target_end = next_cp.unwrap_or(plen);
-            let tc_target = next_cp.unwrap_or_else(|| plen.saturating_sub(1));
-            let tc_avail = tc_target.saturating_sub(next_idx);
-            // Interleaved Tensor Core `pf_large` chunked prefill on ANY active slot!
-            // Context-aware chunk cap scales down with cached KV length `next_idx` while decoders
-            // are streaming to bound inter-token latency, or full `pf_cap` with no decoders.
-            if pf_cap >= 96 && tc_avail >= 96 {
-                let want_hidraft = self.use_dflash2
-                    && self.client.hidraft_enabled()
-                    && plen >= inference::qwen4::format::DF2_WINDOW as usize;
-                let tc_chunk = self.b0_cost_model.pick_chunk_cap(
-                    pf_cap,
-                    next_idx,
-                    has_active_decoders,
-                    B0_TARGET_NS,
-                );
-                let tc_chunk = if want_hidraft {
-                    tc_chunk.min(inference::qwen4::format::DF2_WINDOW as usize)
-                } else {
-                    tc_chunk
-                };
-                let end = next_idx + tc_avail.min(tc_chunk);
-                let skip_df = !want_hidraft
-                    && target_end.saturating_sub(end)
-                        > inference::qwen4::format::DF2_WINDOW as usize;
-                match self.client.step_slot_pf_large(
-                    &self.model,
-                    aj.slot_id,
-                    &aj.job.prompt_tokens[next_idx..end],
-                    aj.job.eos_id,
-                    aj.prev2,
-                    aj.prev1,
-                    skip_df,
-                ) {
-                    Ok((dt_ns, np2, np1)) => {
-                        measured_gpu_ns = Some(dt_ns);
-                        self.b0_cost_model.observe(end - next_idx, next_idx, dt_ns);
-                        aj.prev2 = np2;
-                        aj.prev1 = np1;
-                        aj.committed_tokens
-                            .extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
-                        let SlotPhase::Prefill {
-                            next_idx: p_next_idx,
-                            prefill_gpu_ns,
-                            cp_idx,
-                            ..
-                        } = &mut aj.phase
-                        else {
-                            unreachable!()
-                        };
-                        *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
-                        *p_next_idx = end;
-                        if next_cp == Some(end) {
-                            let is_sys = aj.job.split_points.first().copied() == Some(end);
-                            let _ = self.client.save_prefix_checkpoint_from_slot(
-                                aj.slot_id,
-                                &aj.committed_tokens,
-                                aj.job.loop_depth,
-                                aj.prev2,
-                                aj.prev1,
-                                is_sys,
-                                false,
-                            );
-                            *cp_idx += 1;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = aj.job.tx.send(JobEvent::Error(e));
-                        remove_it = true;
-                    }
-                }
+            let want_hidraft = self.use_dflash2
+                && self.client.hidraft_enabled()
+                && plen >= inference::qwen4::format::DF2_WINDOW as usize;
+            let tc_chunk = self.b0_cost_model.pick_chunk_cap(
+                pf_cap,
+                next_idx,
+                has_active_decoders,
+                B0_TARGET_NS,
+            );
+            let tc_chunk = if want_hidraft {
+                tc_chunk.min(inference::qwen4::format::DF2_WINDOW as usize)
             } else {
-                let end = (next_idx + 64).min(target_end);
-                let is_last = end == plen;
-                match self.client.step_slot_prefill(
-                    &self.model, aj.slot_id, &aj.job.prompt_tokens[next_idx..end],
-                    aj.job.eos_id, aj.prev2, aj.prev1, is_last,
-                ) {
-                    Ok((sampled, dt_ns, np2, np1)) => {
-                        measured_gpu_ns = Some(dt_ns);
-                        aj.prev2 = np2;
-                        aj.prev1 = np1;
-                        aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
-                        let total_gpu_ns = match &mut aj.phase {
-                            SlotPhase::Prefill { prefill_gpu_ns, .. } => {
-                                *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
-                                *prefill_gpu_ns
-                            }
-                            SlotPhase::Decode { .. } => unreachable!(),
-                        };
-                        if is_last {
-                            finished_fast_tail = end.saturating_sub(next_idx) <= B0_FAST_TAIL_REM_TOK;
-                            if emit_prefill_first_token(
-                                &aj.job, aj.slot_max_seq, sampled, total_gpu_ns, cached_tokens, restore_ns,
-                            ) {
-                                aj.comp_tokens = 1;
-                                aj.phase = SlotPhase::Decode { last_tok: sampled };
-                            } else {
-                                remove_it = true;
-                            }
-                        } else {
+                tc_chunk
+            };
+            match plan_b0_prefill_step(is_glimmer, next_idx, plen, next_cp, pf_cap, tc_chunk) {
+                B0PrefillStepPlan::PfLarge { end } => {
+                    let skip_df = !want_hidraft
+                        && target_end.saturating_sub(end)
+                            > inference::qwen4::format::DF2_WINDOW as usize;
+                    match self.client.step_slot_pf_large(
+                        &self.model,
+                        aj.slot_id,
+                        &aj.job.prompt_tokens[next_idx..end],
+                        aj.job.eos_id,
+                        aj.prev2,
+                        aj.prev1,
+                        skip_df,
+                    ) {
+                        Ok((dt_ns, np2, np1)) => {
+                            measured_gpu_ns = Some(dt_ns);
+                            self.b0_cost_model.observe(end - next_idx, next_idx, dt_ns);
+                            aj.prev2 = np2;
+                            aj.prev1 = np1;
+                            aj.committed_tokens
+                                .extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
                             let SlotPhase::Prefill {
                                 next_idx: p_next_idx,
+                                prefill_gpu_ns,
                                 cp_idx,
                                 ..
                             } = &mut aj.phase
                             else {
                                 unreachable!()
                             };
+                            *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
                             *p_next_idx = end;
                             if next_cp == Some(end) {
                                 let is_sys = aj.job.split_points.first().copied() == Some(end);
@@ -1618,10 +1702,83 @@ impl Scheduler {
                                 *cp_idx += 1;
                             }
                         }
+                        Err(e) => {
+                            let _ = aj.job.tx.send(JobEvent::Error(e));
+                            remove_it = true;
+                        }
                     }
-                    Err(e) => {
-                        let _ = aj.job.tx.send(JobEvent::Error(e));
-                        remove_it = true;
+                }
+                B0PrefillStepPlan::SlotPrefill { end, is_last } => {
+                    match self.client.step_slot_prefill(
+                        &self.model,
+                        aj.slot_id,
+                        &aj.job.prompt_tokens[next_idx..end],
+                        aj.job.eos_id,
+                        aj.prev2,
+                        aj.prev1,
+                        is_last,
+                    ) {
+                        Ok((sampled, dt_ns, np2, np1)) => {
+                            measured_gpu_ns = Some(dt_ns);
+                            let step_toks = end.saturating_sub(next_idx);
+                            if step_toks >= 64 {
+                                self.b0_cost_model.observe(step_toks, next_idx, dt_ns);
+                            }
+                            aj.prev2 = np2;
+                            aj.prev1 = np1;
+                            aj.committed_tokens
+                                .extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
+                            let total_gpu_ns = match &mut aj.phase {
+                                SlotPhase::Prefill { prefill_gpu_ns, .. } => {
+                                    *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
+                                    *prefill_gpu_ns
+                                }
+                                SlotPhase::Decode { .. } => unreachable!(),
+                            };
+                            if is_last {
+                                finished_fast_tail = step_toks <= B0_FAST_TAIL_REM_TOK;
+                                if emit_prefill_first_token(
+                                    &aj.job,
+                                    aj.slot_max_seq,
+                                    sampled,
+                                    total_gpu_ns,
+                                    cached_tokens,
+                                    restore_ns,
+                                ) {
+                                    aj.comp_tokens = 1;
+                                    aj.phase = SlotPhase::Decode { last_tok: sampled };
+                                } else {
+                                    remove_it = true;
+                                }
+                            } else {
+                                let SlotPhase::Prefill {
+                                    next_idx: p_next_idx,
+                                    cp_idx,
+                                    ..
+                                } = &mut aj.phase
+                                else {
+                                    unreachable!()
+                                };
+                                *p_next_idx = end;
+                                if next_cp == Some(end) {
+                                    let is_sys = aj.job.split_points.first().copied() == Some(end);
+                                    let _ = self.client.save_prefix_checkpoint_from_slot(
+                                        aj.slot_id,
+                                        &aj.committed_tokens,
+                                        aj.job.loop_depth,
+                                        aj.prev2,
+                                        aj.prev1,
+                                        is_sys,
+                                        false,
+                                    );
+                                    *cp_idx += 1;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = aj.job.tx.send(JobEvent::Error(e));
+                            remove_it = true;
+                        }
                     }
                 }
             }
@@ -1630,6 +1787,12 @@ impl Scheduler {
             let slot = self.active.remove(pidx).slot_id as usize;
             self.free_slots[slot] = true;
         }
+        let n_decoders = self
+            .active
+            .iter()
+            .filter(|a| matches!(a.phase, SlotPhase::Decode { .. }))
+            .count();
+        let n_prefillers = self.active.len().saturating_sub(n_decoders);
         if has_active_decoders {
             let dt_ns = measured_gpu_ns.unwrap_or(0);
             let another_fast_tail = self.active.iter().any(|a| match &a.phase {
@@ -1646,8 +1809,12 @@ impl Scheduler {
                 self.b0_fast_chain += 1;
                 self.b0_decode_cooldown = 0;
             } else {
-                self.b0_fast_chain = 0;
-                self.b0_decode_cooldown = b0_cooldown_for_ns(dt_ns);
+                self.b0_fast_chain = if finished_fast_tail {
+                    self.b0_fast_chain.saturating_add(1).min(B0_MAX_FAST_CHAIN)
+                } else {
+                    0
+                };
+                self.b0_decode_cooldown = b0_cooldown_for_load(dt_ns, n_decoders, n_prefillers);
             }
         } else {
             self.b0_fast_chain = 0;
@@ -1772,8 +1939,13 @@ impl Scheduler {
                     } else {
                         (0, DraftSource::None)
                     };
+                    let suffix_slice = if host_k >= 4 {
+                        &host_buf[..host_k.min(15)]
+                    } else {
+                        &[]
+                    };
                     if let Ok((toks, dt_ns)) =
-                        self.client.step_gl_df16_slot(sid, last_tok, &host_buf[..host_k.min(15)])
+                        self.client.step_gl_df16_slot(sid, last_tok, suffix_slice)
                     {
                         let mut outcomes = vec![None; self.active.len()];
                         let (mut np2, mut np1) = (self.active[idx].prev2, self.active[idx].prev1);
@@ -1786,7 +1958,11 @@ impl Scheduler {
                         outcomes[idx] = self.active[idx].apply_spec_tokens(
                             last_tok, &toks, np2, np1, dt_ns, self.host_draft_enabled,
                         );
+                        let finished = outcomes[idx].is_some();
                         self.finish_and_retain(&outcomes);
+                        if !finished {
+                            self.maybe_refresh_gl_pmi(idx);
+                        }
                         return;
                     }
                 }
@@ -1802,6 +1978,11 @@ impl Scheduler {
                     );
                 }
                 self.finish_and_retain(&outcomes);
+                for ai in 0..self.active.len() {
+                    if matches!(self.active[ai].phase, SlotPhase::Decode { .. }) {
+                        self.maybe_refresh_gl_pmi(ai);
+                    }
+                }
                 return;
             }
         }
@@ -1918,12 +2099,13 @@ pub fn spawn_gpu_scheduler(
     model: Arc<MappedModel>,
     client: ShmClient,
     digit0: Option<u32>,
+    host_draft_enabled: bool,
     metrics: Arc<ProxyMetrics>,
 ) -> mpsc::Sender<SchedulerMsg> {
     let (job_tx, job_rx) = mpsc::channel::<SchedulerMsg>();
     metrics.scheduler_alive.store(true, Ordering::Release);
     let alive_metrics = Arc::clone(&metrics);
-    let scheduler = Scheduler::new(model, client, digit0, metrics);
+    let scheduler = Scheduler::new(model, client, digit0, host_draft_enabled, metrics);
     std::thread::spawn(move || {
         struct AliveGuard(Arc<ProxyMetrics>);
         impl Drop for AliveGuard {
@@ -1966,10 +2148,34 @@ mod tests {
     #[test]
     fn oras_admission_prioritizes_vram_resident_prefix_and_caps_starvation() {
         let cands = [
-            WaitingAdmissionCandidate { queue_idx: 0, rem_tokens: 32_000, matched_len: 0, in_vram: false },
-            WaitingAdmissionCandidate { queue_idx: 1, rem_tokens: 4_000, matched_len: 20_000, in_vram: false },
-            WaitingAdmissionCandidate { queue_idx: 2, rem_tokens: 5_000, matched_len: 28_000, in_vram: true },
-            WaitingAdmissionCandidate { queue_idx: 3, rem_tokens: 2_500, matched_len: 16_000, in_vram: true },
+            WaitingAdmissionCandidate {
+                queue_idx: 0,
+                rem_tokens: 32_000,
+                matched_len: 0,
+                in_vram: false,
+                is_pinned_system: false,
+            },
+            WaitingAdmissionCandidate {
+                queue_idx: 1,
+                rem_tokens: 4_000,
+                matched_len: 20_000,
+                in_vram: false,
+                is_pinned_system: false,
+            },
+            WaitingAdmissionCandidate {
+                queue_idx: 2,
+                rem_tokens: 5_000,
+                matched_len: 28_000,
+                in_vram: true,
+                is_pinned_system: false,
+            },
+            WaitingAdmissionCandidate {
+                queue_idx: 3,
+                rem_tokens: 2_500,
+                matched_len: 16_000,
+                in_vram: true,
+                is_pinned_system: false,
+            },
         ];
         // VRAM-resident with smallest remaining tail beats DDR5 hit and cold FIFO head.
         assert_eq!(select_waiting_admission_index(&cands, 0), Some((3, true)));
@@ -1983,29 +2189,112 @@ mod tests {
         // When FIFO head is already VRAM-resident and shortest, no bypass is counted.
         let fifo_hot = [cands[3], cands[2], cands[0]];
         assert_eq!(select_waiting_admission_index(&fifo_hot, 0), Some((3, false)));
+
+        // A cold 20K prompt matching only a Tier-2 pinned 2K system prompt in VRAM must NOT
+        // hijack ORAS ahead of a 1K-tail DDR5 warm hit!
+        let pinned_sys_vs_ddr5 = [
+            WaitingAdmissionCandidate {
+                queue_idx: 0,
+                rem_tokens: 18_000,
+                matched_len: 2_000,
+                in_vram: true,
+                is_pinned_system: true,
+            },
+            WaitingAdmissionCandidate {
+                queue_idx: 1,
+                rem_tokens: 1_000,
+                matched_len: 24_000,
+                in_vram: false,
+                is_pinned_system: false,
+            },
+            WaitingAdmissionCandidate {
+                queue_idx: 2,
+                rem_tokens: 16_000,
+                matched_len: 2_000,
+                in_vram: true,
+                is_pinned_system: true,
+            },
+        ];
+        assert_eq!(select_waiting_admission_index(&pinned_sys_vs_ddr5, 0), Some((1, true)));
     }
 
     #[test]
-    fn cooldown_preserves_1_to_1_under_budget_and_yields_on_heavy_hits() {
-        assert_eq!(b0_cooldown_for_ns(50_000_000), 1);
-        assert_eq!(b0_cooldown_for_ns(209_000_000), 1);
-        assert_eq!(b0_cooldown_for_ns(220_000_000), 2);
-        assert_eq!(b0_cooldown_for_ns(330_000_000), 3);
-        assert_eq!(b0_cooldown_for_ns(500_000_000), 3);
+    fn cooldown_preserves_1_to_1_under_budget_and_scales_by_prefill_load() {
+        assert_eq!(b0_cooldown_for_load(50_000_000, 2, 1), 1);
+        assert_eq!(b0_cooldown_for_load(209_000_000, 2, 1), 1);
+        assert_eq!(b0_cooldown_for_load(220_000_000, 2, 1), 2);
+        assert_eq!(b0_cooldown_for_load(330_000_000, 2, 1), 3);
+        assert_eq!(b0_cooldown_for_load(500_000_000, 3, 1), 3);
+        // When a single L=1 decoder blocks >=2 prefillers, cap cooldown at 1 to ramp batching.
+        assert_eq!(b0_cooldown_for_load(330_000_000, 1, 2), 1);
+        assert_eq!(b0_cooldown_for_load(500_000_000, 1, 3), 1);
+        // With 1 decoder and only 1 prefiller, preserve normal 3-round cooldown.
+        assert_eq!(b0_cooldown_for_load(330_000_000, 1, 1), 3);
     }
 
     #[test]
-    fn hit_first_preempts_long_miss_and_caps_starvation() {
+    fn hit_first_preempts_long_miss_and_allows_bounded_fast_tail_join() {
         let slots = [(0, 40_000), (1, 2_815), (2, 180)];
-        assert_eq!(select_b0_prefill_candidate(&slots, 0), Some((2, true)));
+        assert_eq!(select_b0_prefill_candidate(&slots, 0, 0), Some((2, true)));
         assert_eq!(
-            select_b0_prefill_candidate(&slots, B0_MAX_FAST_PREEMPTS),
+            select_b0_prefill_candidate(&slots, B0_MAX_FAST_PREEMPTS, 0),
+            Some((0, false))
+        );
+        // Ultra-short fast tail (<= 64 tok) joins decode even at preempt cap, bounded by chain cap.
+        let with_tail = [(0, 40_000), (1, 2_815), (2, 32)];
+        assert_eq!(
+            select_b0_prefill_candidate(&with_tail, B0_MAX_FAST_PREEMPTS, 0),
+            Some((2, true))
+        );
+        assert_eq!(
+            select_b0_prefill_candidate(&with_tail, B0_MAX_FAST_PREEMPTS, B0_MAX_FAST_CHAIN),
             Some((0, false))
         );
         let short_prompt = [(0, 40_000), (1, 2_815)];
-        assert_eq!(select_b0_prefill_candidate(&short_prompt, 0), Some((1, true)));
+        assert_eq!(select_b0_prefill_candidate(&short_prompt, 0, 0), Some((1, true)));
         let long_only = [(0, 40_000), (1, 12_000)];
-        assert_eq!(select_b0_prefill_candidate(&long_only, 0), Some((0, false)));
+        assert_eq!(select_b0_prefill_candidate(&long_only, 0, 0), Some((0, false)));
+    }
+
+    #[test]
+    fn glimmer_b0_prefill_step_fuses_tail_and_preserves_checkpoints_and_non_glimmer() {
+        // Glimmer final tail 80 tok and 180 tok fuse prefill + sample in one SlotPrefill pass.
+        assert_eq!(
+            plan_b0_prefill_step(true, 4_000, 4_080, None, 512, 384),
+            B0PrefillStepPlan::SlotPrefill { end: 4_080, is_last: true }
+        );
+        assert_eq!(
+            plan_b0_prefill_step(true, 4_000, 4_180, None, 512, 384),
+            B0PrefillStepPlan::SlotPrefill { end: 4_180, is_last: true }
+        );
+        // When SLOWeave caps tc_chunk=128, a 180-tok tail respects the cap via PfLarge(128).
+        assert_eq!(
+            plan_b0_prefill_step(true, 65_000, 65_180, None, 512, 128),
+            B0PrefillStepPlan::PfLarge { end: 65_128 }
+        );
+        // Pending checkpoint at +80 tok uses single 128-cap SlotPrefill without skipping checkpoint.
+        assert_eq!(
+            plan_b0_prefill_step(true, 4_000, 5_000, Some(4_080), 512, 384),
+            B0PrefillStepPlan::SlotPrefill { end: 4_080, is_last: false }
+        );
+        // Non-Glimmer keeps legacy 64-tok fallback and never fuses 180-tok tails into SlotPrefill.
+        assert_eq!(
+            plan_b0_prefill_step(false, 4_000, 4_080, None, 512, 384),
+            B0PrefillStepPlan::SlotPrefill { end: 4_064, is_last: false }
+        );
+        assert_eq!(
+            plan_b0_prefill_step(false, 4_000, 4_180, None, 512, 384),
+            B0PrefillStepPlan::PfLarge { end: 4_179 }
+        );
+    }
+
+    #[test]
+    fn pmi_refresh_triggers_at_128_for_short_and_every_512_thereafter() {
+        assert_eq!(should_refresh_pmi(64, PMI_SHORT_REFRESH_TOK), None);
+        let next = should_refresh_pmi(128, PMI_SHORT_REFRESH_TOK).expect("refresh at 128");
+        assert_eq!(next, 640);
+        assert_eq!(should_refresh_pmi(639, next), None);
+        assert_eq!(should_refresh_pmi(640, next), Some(1152));
     }
 
     #[test]

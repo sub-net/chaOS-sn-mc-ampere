@@ -765,32 +765,50 @@ const PREFIX_INPLACE_MIN_TOKENS: usize = 2048;
 /// Maximum linear token extension for superseding a single-use session ancestor in VRAM or DDR5.
 const PREFIX_SUPERSEDE_MAX_DELTA: usize = 8192;
 /// Minimum uncached prefill delta over an existing prefix hit before saving an intermediate
-/// `prompt_len - 1` checkpoint during prefill (short turns save once on completion).
-const PREFIX_INTERMEDIATE_MIN_DELTA: usize = 2048;
-/// Maximum pre-faulted park buffers kept warm in DDR5 (1 small <=32 MiB + 1 large >=64 MiB).
-const PARK_BUF_POOL_MAX: usize = 2;
-/// Small pre-faulted spare park buffer size (covers 16-24 MiB short parks without RSS bloat).
+/// `prompt_len - 1` checkpoint during prefill (`512` aligns with `POST_DECODE_MIN_EVICT_GAIN_TOKENS`
+/// so thinking-stripped multi-turn agents overwrite their in-VRAM ancestor in-place instead of
+/// falling back two turns).
+const PREFIX_INTERMEDIATE_MIN_DELTA: usize = 512;
+/// Maximum chained immutable global-KV slabs per zero-copy segmented Glimmer prefix before
+/// compacting into a single fresh slab on the next park.
+const MAX_GLOBAL_SLABS: usize = 8;
+/// Maximum pre-faulted park buffers kept warm in DDR5:
+/// 1 small (<= 32 MiB) + 1 medium/swa_df (32..=128 MiB) + 1 large (> 128 MiB).
+const PARK_BUF_POOL_MAX: usize = 3;
+/// Small pre-faulted spare park buffer size (covers delta global slabs / short parks without RSS bloat).
 const PARK_SMALL_SPARE_BYTES: usize = 24 * 1024 * 1024;
 /// Upper capacity threshold classifying a pooled park buffer as a small spare.
 const PARK_SMALL_MAX_CAP: usize = 32 * 1024 * 1024;
+/// Medium pre-faulted spare park buffer size (covers Glimmer's fixed 98.6 MiB SWA + DF2 head/tail).
+const PARK_MEDIUM_SPARE_BYTES: usize = 104 * 1024 * 1024;
+/// Upper capacity threshold classifying a pooled park buffer as a medium spare.
+const PARK_MEDIUM_MAX_CAP: usize = 128 * 1024 * 1024;
 
-/// Backing payload for a parked DDR5 prefix checkpoint (`v0.21.0`: zero-copy delta sharing).
-/// `Delta` holds only `SWA + 13 x Global[base_pos..saved_pos) + DF2` (~108–123 MiB) and shares the
-/// immutable `[0..base_pos)` Global KV rows from a `Flat` ancestor via `Arc<Vec<u8>>` — zero
-/// 268 MiB DDR5 memcpy on park and zero reconstruction copy on reload!
+/// One immutable append-only global-KV slice covering token rows `[start_pos .. end_pos)` across
+/// all `num_global_layers` packed contiguously (`num_global_layers * layer_bytes`).
+#[derive(Clone)]
+struct GlobalSlab {
+    data: Arc<Vec<u8>>,
+    end_pos: usize,
+    layer_bytes: usize,
+}
+
+/// Backing payload for a parked DDR5 prefix checkpoint (`v0.22.0`: decoupled multi-segment zero-copy).
+/// For Glimmer, `Segmented` owns only the rolling `[SWA | DF2]` buffer (~98.6 MiB, recycled
+/// immediately when superseded) and shares immutable `[start_pos..end_pos)` global-KV slabs via
+/// `Arc<Vec<u8>>` up to `MAX_GLOBAL_SLABS = 8` — zero host flat-copy on park or reload and zero
+/// dead SWA+DF2 retention across chained turns.
 enum ParkedPrefixData {
     Flat(Arc<Vec<u8>>),
-    Delta {
-        base: Arc<Vec<u8>>,
-        base_pos: usize,
+    Segmented {
+        /// Packed `[SWA (swa_bytes) | DF2 (df_bytes)]`.
+        swa_df: Vec<u8>,
         swa_bytes: usize,
-        num_global_layers: usize,
-        old_glb_layer: usize,
-        new_glb_layer: usize,
         df_bytes: usize,
+        num_global_layers: usize,
+        global_row_bytes: usize,
+        global_slabs: Vec<GlobalSlab>,
         logical_len: usize,
-        /// Packed `[SWA | 13 x delta_glb (new_glb_layer - old_glb_layer each) | DF2]`.
-        delta_buf: Vec<u8>,
     },
 }
 
@@ -804,31 +822,17 @@ impl ParkedPrefixData {
     fn logical_len(&self) -> usize {
         match self {
             Self::Flat(v) => v.len(),
-            Self::Delta { logical_len, .. } => *logical_len,
+            Self::Segmented { logical_len, .. } => *logical_len,
         }
     }
 
-    /// Underlying flat base `(arc, pos, swa_bytes, old_glb_layer, df_bytes)` usable for chaining
-    /// depth-1 delta parks without copying immutable Global KV rows.
-    fn delta_base(&self, entry_pos: usize, swa_bytes: usize, num_global_layers: usize, global_row_bytes: usize, df_bytes: usize) -> Option<(Arc<Vec<u8>>, usize)> {
+    /// Standalone resident byte footprint of this entry (used to reject single entries > `max_bytes`).
+    #[inline]
+    fn standalone_resident_bytes(&self) -> usize {
         match self {
-            Self::Flat(arc) => {
-                let glb = entry_pos.checked_mul(global_row_bytes)?;
-                let exp = swa_bytes
-                    .checked_add(num_global_layers.checked_mul(glb)?)?
-                    .checked_add(df_bytes)?;
-                if arc.len() == exp {
-                    Some((Arc::clone(arc), entry_pos))
-                } else {
-                    None
-                }
-            }
-            Self::Delta { base, base_pos, swa_bytes: s, num_global_layers: ng, df_bytes: df, .. } => {
-                if *s == swa_bytes && *ng == num_global_layers && *df == df_bytes {
-                    Some((Arc::clone(base), *base_pos))
-                } else {
-                    None
-                }
+            Self::Flat(v) => v.len(),
+            Self::Segmented { swa_df, global_slabs, .. } => {
+                swa_df.len() + global_slabs.iter().map(|s| s.data.len()).sum::<usize>()
             }
         }
     }
@@ -838,18 +842,15 @@ impl ParkedPrefixData {
     fn copy_range_into(&self, offset: usize, dst: &mut [u8]) {
         match self {
             Self::Flat(v) => dst.copy_from_slice(&v[offset..offset + dst.len()]),
-            Self::Delta {
-                base,
+            Self::Segmented {
+                swa_df,
                 swa_bytes,
-                num_global_layers,
-                old_glb_layer,
-                new_glb_layer,
                 df_bytes,
-                delta_buf,
+                num_global_layers,
+                global_slabs,
                 ..
             } => {
                 let end = offset + dst.len();
-                let delta_glb_layer = *new_glb_layer - *old_glb_layer;
                 let mut cursor = 0usize;
                 let mut copy_seg = |src: &[u8]| {
                     let slen = src.len();
@@ -863,16 +864,15 @@ impl ParkedPrefixData {
                     }
                     cursor += slen;
                 };
-                copy_seg(&delta_buf[0..*swa_bytes]);
+                copy_seg(&swa_df[0..*swa_bytes]);
                 for g in 0..*num_global_layers {
-                    let b_lo = *swa_bytes + g * *old_glb_layer;
-                    copy_seg(&base[b_lo..b_lo + *old_glb_layer]);
-                    let d_lo = *swa_bytes + g * delta_glb_layer;
-                    copy_seg(&delta_buf[d_lo..d_lo + delta_glb_layer]);
+                    for slab in global_slabs {
+                        let lo = g * slab.layer_bytes;
+                        copy_seg(&slab.data[lo..lo + slab.layer_bytes]);
+                    }
                 }
                 if *df_bytes > 0 {
-                    let df_lo = *swa_bytes + *num_global_layers * delta_glb_layer;
-                    copy_seg(&delta_buf[df_lo..df_lo + *df_bytes]);
+                    copy_seg(&swa_df[*swa_bytes..*swa_bytes + *df_bytes]);
                 }
             }
         }
@@ -886,10 +886,12 @@ impl ParkedPrefixData {
                     recycle_park_buf(pool, buf);
                 }
             }
-            Self::Delta { base, delta_buf, .. } => {
-                recycle_park_buf(pool, delta_buf);
-                if let Ok(buf) = Arc::try_unwrap(base) {
-                    recycle_park_buf(pool, buf);
+            Self::Segmented { swa_df, global_slabs, .. } => {
+                recycle_park_buf(pool, swa_df);
+                for slab in global_slabs {
+                    if let Ok(buf) = Arc::try_unwrap(slab.data) {
+                        recycle_park_buf(pool, buf);
+                    }
                 }
             }
         }
@@ -1048,6 +1050,9 @@ pub struct PrefixMatchPeek {
     pub matched_len: usize,
     /// True when the best match is already hot in VRAM (no DDR5 promotion required).
     pub in_vram: bool,
+    /// True when the matched VRAM slot is a Tier-2 pinned shared system prefix (not at risk
+    /// of VRAM eviction, so it must not hijack ORAS VRAM-resident bypass credits).
+    pub is_pinned_system: bool,
 }
 
 impl ShmClient {
@@ -1086,7 +1091,7 @@ impl ShmClient {
             queued_vram_rank: [0; 32],
             park_buf_pool: Vec::new(),
             park_prefetch_rx: None,
-            park_high_water_bytes: 128 * 1024 * 1024,
+            park_high_water_bytes: 160 * 1024 * 1024,
             park_idle_secs,
             park_keep_vram,
             host_parks_total: 0,
@@ -1919,10 +1924,11 @@ impl ShmClient {
             self.touch_prefix_slot(idx, false);
             return Ok(0);
         }
-        // If a VRAM slot already holds a single-use linear ancestor from this same long session,
-        // update it in-place without spilling the obsolete earlier turn to DDR5.
+        // If a VRAM slot already holds a single-use linear ancestor from this same long session
+        // (and is not pinned by a queued request), update it in-place without spilling to DDR5.
         let (target_idx, skip_park) = if let Some(anc_idx) =
             find_vram_linear_ancestor(&self.prefix_slots, tokens, loop_depth, is_post_decode)
+            && self.queued_vram_rank.get(anc_idx).copied().unwrap_or(0) == 0
         {
             (anc_idx, true)
         } else if let Some(anc_idx) =
@@ -1934,10 +1940,15 @@ impl ShmClient {
             self.touch_prefix_slot(anc_idx, false);
             return Ok(0);
         } else {
-            // Pick first empty slot, or evict via queue-pinned Tier-3 + quick demotion + depth score
-            // (MARS/PARK arxiv:2604.26963, 2611.34584; quick demotion arxiv:2609.28870).
-            let idx =
-                pick_prefix_eviction_slot(&self.prefix_slots, Instant::now(), &self.queued_vram_rank);
+            // Pick first empty slot, or evict via queue-pinned Tier-3 + quick demotion + clean-mirror
+            // cost weight (MARS/PARK arxiv:2604.26963, 2611.34584; quick demotion arxiv:2609.28870).
+            let clean_mask = self.vram_clean_mirror_mask();
+            let idx = pick_prefix_eviction_slot(
+                &self.prefix_slots,
+                Instant::now(),
+                &self.queued_vram_rank,
+                clean_mask,
+            );
             // Never self-evict a reusable ancestor checkpoint (e.g. a shared system-prompt split
             // boundary just saved in this same request) just to extend it by a tiny trailing user
             // turn (< 256 tokens) that follow-up turns cannot reuse.
@@ -2124,35 +2135,14 @@ impl ShmClient {
         split_points: &[usize],
         min_prompt_len: usize,
     ) -> Vec<usize> {
-        if self.prefix_slots.is_empty() || n_tok < min_prompt_len {
-            return Vec::new();
-        }
-        let cp_cap = n_tok.saturating_sub(1).min(self.prefix_max_seq);
-        if cp_cap <= cur_pos {
-            return Vec::new();
-        }
-        let mut cps: Vec<usize> = Vec::new();
-        for &sp in split_points {
-            // Only split at intermediate checkpoints when both halves are substantial,
-            // EXCEPT always checkpoint system/agent prefixes (`sp >= 512`) even when
-            // the trailing user turn is short so follow-up requests get instant
-            // prefix-cache hits instead of full re-prefill.
-            if sp >= 64
-                && sp >= cur_pos.saturating_add(512)
-                && (cp_cap >= sp.saturating_add(256) || (sp >= 512 && cp_cap > sp))
-            {
-                cps.push(sp);
-            }
-        }
-        if cp_cap >= min_prompt_len
-            && cp_cap > cur_pos
-            && (cur_pos == 0 || cp_cap.saturating_sub(cur_pos) >= PREFIX_INTERMEDIATE_MIN_DELTA)
-        {
-            cps.push(cp_cap);
-        }
-        cps.sort_unstable();
-        cps.dedup();
-        cps
+        plan_prefix_checkpoints_with_cap(
+            !self.prefix_slots.is_empty(),
+            self.prefix_max_seq,
+            cur_pos,
+            n_tok,
+            split_points,
+            min_prompt_len,
+        )
     }
 
     /// Prefill `tokens` with GDDR7 prefix-cache lookup, restore, and semantic boundary checkpointing.
@@ -2722,12 +2712,12 @@ impl ShmClient {
         } else {
             BULK_CHUNK_MAX
         };
-        // Zero-copy delta DDR5 park (`v0.21.0`): when a base ancestor of this Glimmer prefix is
-        // already in Host DDR5, stream ONLY `SWA + 13 x Global[base_pos..saved_pos) + DF2`
-        // (~108–123 MiB) into a compact pooled buffer and share `[0..base_pos)` via `Arc<Vec<u8>>`
-        // (zero 268 MiB DDR5 memcpy and zero 391 MiB page-fault stall!).
-        let delta_plan = if self.guest_engine == Some(EngineKind::Glimmer) {
-            plan_glimmer_delta_park(
+        // Decoupled multi-segment zero-copy DDR5 park (`v0.22.0`): for Glimmer, store mutable
+        // `[SWA | DF2]` (~98.6 MiB, always hits medium pre-faulted pool and recycles immediately on
+        // supersede) separately from immutable `[start_pos..end_pos)` Global-KV `Arc` slabs
+        // (chained up to `MAX_GLOBAL_SLABS = 8` — zero host flat-copy and zero +16K export cliff!).
+        let seg_plan = if self.guest_engine == Some(EngineKind::Glimmer) {
+            plan_glimmer_segmented_park(
                 &self.host_prefix_cache,
                 &tokens,
                 loop_depth,
@@ -2739,128 +2729,161 @@ impl ShmClient {
         } else {
             None
         };
-        let xfer_bytes = delta_plan.as_ref().map_or(total_bytes, |p| p.xfer_bytes);
         self.drain_prefetched_park_buf();
-        let mut xfer_buf = take_park_buf(&mut self.park_buf_pool, xfer_bytes);
-        self.park_high_water_bytes = self.park_high_water_bytes.max(xfer_bytes);
+        let (mut primary_buf, mut glb_buf, dma_ops, xfer_bytes, seg_anc_pos, seg_depth) =
+            if let Some(ref plan) = seg_plan {
+                let swa_df_need = plan.swa_bytes + plan.df_bytes;
+                let s_buf = take_park_buf(&mut self.park_buf_pool, swa_df_need);
+                let g_buf = if plan.glb_xfer_bytes > 0 {
+                    take_park_buf(&mut self.park_buf_pool, plan.glb_xfer_bytes)
+                } else {
+                    Vec::new()
+                };
+                if plan.glb_xfer_bytes > PARK_MEDIUM_MAX_CAP {
+                    self.park_high_water_bytes = self.park_high_water_bytes.max(plan.glb_xfer_bytes);
+                }
+                let anc = if plan.anc_pos > 0 { Some(plan.anc_pos) } else { None };
+                let depth = plan.inherited_slabs.len() + usize::from(plan.glb_xfer_bytes > 0);
+                (s_buf, g_buf, plan.dma_ops.clone(), plan.xfer_bytes, anc, depth)
+            } else {
+                let f_buf = take_park_buf(&mut self.park_buf_pool, total_bytes);
+                if total_bytes > PARK_MEDIUM_MAX_CAP {
+                    self.park_high_water_bytes = self.park_high_water_bytes.max(total_bytes);
+                }
+                let mut ops = Vec::with_capacity(total_bytes.div_ceil(chunk_cap));
+                let mut off = 0usize;
+                while off < total_bytes {
+                    let len = (total_bytes - off).min(chunk_cap);
+                    ops.push(GlimmerDmaOp { src_off: off, len, to_glb: false });
+                    off += len;
+                }
+                (f_buf, Vec::new(), ops, total_bytes, None, 0)
+            };
         self.maybe_prefetch_park_buf();
         let mut total_dma_ns = 0u64;
 
-        let dma_list: Vec<(usize, usize)> = if let Some(ref plan) = delta_plan {
-            plan.dma_ranges.clone()
-        } else {
-            let mut v = Vec::with_capacity(total_bytes.div_ceil(chunk_cap));
-            let mut off = 0usize;
-            while off < total_bytes {
-                let len = (total_bytes - off).min(chunk_cap);
-                v.push((off, len));
-                off += len;
-            }
-            v
+        let recycle_pair = |pool: &mut Vec<Vec<u8>>, a: Vec<u8>, b: Vec<u8>| {
+            recycle_park_buf(pool, a);
+            recycle_park_buf(pool, b);
         };
 
         if use_ping_pong {
             let mut dma_push_idx = 0usize;
-            let mut in_flight: Option<(u64, usize, usize)> = None;
-            if let Some(&(off0, len0)) = dma_list.first() {
+            let mut in_flight: Option<(u64, usize, usize, bool)> = None;
+            if let Some(&op0) = dma_ops.first() {
                 let mut cp0 = PayloadWriter::new();
                 cp0.u32(slot_idx as u32)
                     .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
-                    .u64(off0 as u64)
-                    .u32(len0 as u32)
+                    .u64(op0.src_off as u64)
+                    .u32(op0.len as u32)
                     .u32(0);
                 match self.push_req(MsgType::TokenStep, cp0.as_slice(), Duration::from_secs(30)) {
                     Ok(seq) => {
-                        in_flight = Some((seq, 0usize, len0));
+                        in_flight = Some((seq, 0usize, op0.len, op0.to_glb));
                         dma_push_idx = 1;
                     }
                     Err(e) => {
                         eprintln!("[park] VRAM->DDR5 export push failed slot={slot_idx}: {e}");
-                        recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                        recycle_pair(&mut self.park_buf_pool, primary_buf, glb_buf);
                         return false;
                     }
                 }
             }
-            while let Some((seq, prev_bulk_off, prev_len)) = in_flight.take() {
+            while let Some((seq, prev_bulk_off, prev_len, prev_to_glb)) = in_flight.take() {
                 let resp = match self.wait_reply(MsgType::TokenStep, seq, Duration::from_secs(30)) {
                     Ok(r) => r,
                     Err(e) => {
                         eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
-                        recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                        recycle_pair(&mut self.park_buf_pool, primary_buf, glb_buf);
                         return false;
                     }
                 };
                 let rp = ReplySlice(resp.payload_slice());
                 if rp.u32_or(0, 0) as usize != prev_len {
-                    recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                    recycle_pair(&mut self.park_buf_pool, primary_buf, glb_buf);
                     return false;
                 }
                 total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-                if let Some(&(next_off, next_len)) = dma_list.get(dma_push_idx) {
+                if let Some(&next_op) = dma_ops.get(dma_push_idx) {
                     let next_bulk_off = (dma_push_idx & 1) * PARK_PING_PONG_CHUNK;
                     let mut cp = PayloadWriter::new();
                     cp.u32(slot_idx as u32)
                         .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
-                        .u64(next_off as u64)
-                        .u32(next_len as u32)
+                        .u64(next_op.src_off as u64)
+                        .u32(next_op.len as u32)
                         .u32(next_bulk_off as u32);
                     match self.push_req(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
                         Ok(next_seq) => {
-                            in_flight = Some((next_seq, next_bulk_off, next_len));
+                            in_flight = Some((next_seq, next_bulk_off, next_op.len, next_op.to_glb));
                             dma_push_idx += 1;
                         }
                         Err(e) => {
                             eprintln!("[park] VRAM->DDR5 export push failed slot={slot_idx}: {e}");
-                            recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                            recycle_pair(&mut self.park_buf_pool, primary_buf, glb_buf);
                             return false;
                         }
                     }
                 }
-                xfer_buf.extend_from_slice(self.bulk_slice_at(prev_bulk_off, prev_len));
+                let src = self.bulk_slice_at(prev_bulk_off, prev_len);
+                if prev_to_glb {
+                    glb_buf.extend_from_slice(src);
+                } else {
+                    primary_buf.extend_from_slice(src);
+                }
             }
         } else {
-            for &(off, len) in &dma_list {
+            for &op in &dma_ops {
                 let mut cp = PayloadWriter::new();
                 cp.u32(slot_idx as u32)
                     .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
-                    .u64(off as u64)
-                    .u32(len as u32);
+                    .u64(op.src_off as u64)
+                    .u32(op.len as u32);
                 let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
                     Ok(r) => r,
                     Err(e) => {
                         eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
-                        recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                        recycle_pair(&mut self.park_buf_pool, primary_buf, glb_buf);
                         return false;
                     }
                 };
                 let rp = ReplySlice(resp.payload_slice());
-                if rp.u32_or(0, 0) as usize != len {
-                    recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+                if rp.u32_or(0, 0) as usize != op.len {
+                    recycle_pair(&mut self.park_buf_pool, primary_buf, glb_buf);
                     return false;
                 }
                 total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-                xfer_buf.extend_from_slice(self.bulk_slice(len));
+                let src = self.bulk_slice(op.len);
+                if op.to_glb {
+                    glb_buf.extend_from_slice(src);
+                } else {
+                    primary_buf.extend_from_slice(src);
+                }
             }
         }
-        if xfer_buf.len() != xfer_bytes {
-            recycle_park_buf(&mut self.park_buf_pool, xfer_buf);
+        if primary_buf.len().saturating_add(glb_buf.len()) != xfer_bytes {
+            recycle_pair(&mut self.park_buf_pool, primary_buf, glb_buf);
             return false;
         }
-        let delta_anc_pos = delta_plan.as_ref().map(|p| p.base_pos);
-        let parked_data = if let Some(plan) = delta_plan {
-            ParkedPrefixData::Delta {
-                base: plan.base,
-                base_pos: plan.base_pos,
+        let parked_data = if let Some(plan) = seg_plan {
+            let mut global_slabs = plan.inherited_slabs;
+            if !glb_buf.is_empty() {
+                global_slabs.push(GlobalSlab {
+                    data: Arc::new(glb_buf),
+                    end_pos: saved_pos,
+                    layer_bytes: (saved_pos - plan.anc_pos) * plan.global_row_bytes,
+                });
+            }
+            ParkedPrefixData::Segmented {
+                swa_df: primary_buf,
                 swa_bytes: plan.swa_bytes,
-                num_global_layers: plan.num_global_layers,
-                old_glb_layer: plan.old_glb_layer,
-                new_glb_layer: plan.new_glb_layer,
                 df_bytes: plan.df_bytes,
+                num_global_layers: plan.num_global_layers,
+                global_row_bytes: plan.global_row_bytes,
+                global_slabs,
                 logical_len: total_bytes,
-                delta_buf: xfer_buf,
             }
         } else {
-            ParkedPrefixData::flat(xfer_buf)
+            ParkedPrefixData::flat(primary_buf)
         };
 
         let entry = ParkedPrefixEntry {
@@ -2890,12 +2913,13 @@ impl ShmClient {
             let _ = self.evict_vram_slot_rpc(slot_idx);
             self.prefix_slots[slot_idx] = None;
         }
-        if let Some(anc_pos) = delta_anc_pos {
+        if let Some(anc_pos) = seg_anc_pos {
             eprintln!(
-                "[park] VRAM->DDR5 delta slot={} tok={} (anc={}) xfer={:.1}/{:.1}MiB dma={:.1}ms wall={:.1}ms evict={} (ddr5={}/{:.1}MiB)",
+                "[park] VRAM->DDR5 seg-delta slot={} tok={} (anc={}, slabs={}) xfer={:.1}/{:.1}MiB dma={:.1}ms wall={:.1}ms evict={} (ddr5={}/{:.1}MiB)",
                 slot_idx,
                 saved_pos,
                 anc_pos,
+                seg_depth,
                 (xfer_bytes as f64) / (1024.0 * 1024.0),
                 (total_bytes as f64) / (1024.0 * 1024.0),
                 (total_dma_ns as f64) / 1e6,
@@ -2936,9 +2960,10 @@ impl ShmClient {
         }
     }
 
-    /// Keep up to 2 spare park buffers (1 small 24 MiB + 1 large >=64 MiB) pre-faulted
-    /// asynchronously off the GPU scheduler thread so both short and deep VRAM->DDR5 parks hit
-    /// zero 4 KiB page-fault stalls (`wall ≈ dma`) without trapping oversized DDR5 RSS.
+    /// Keep up to 3 spare park buffers (1 small 24 MiB + 1 medium 104 MiB for Glimmer SWA+DF2 +
+    /// 1 large >=160 MiB) pre-faulted asynchronously off the GPU scheduler thread so delta and
+    /// cold VRAM->DDR5 parks hit zero 4 KiB page-fault stalls (`wall ≈ dma`) even after a 450 MiB
+    /// deep cold park.
     fn maybe_prefetch_park_buf(&mut self) {
         self.drain_prefetched_park_buf();
         if self.host_prefix_max_bytes < 256 * 1024 * 1024
@@ -2951,15 +2976,21 @@ impl ShmClient {
             .park_buf_pool
             .iter()
             .any(|b| b.capacity() <= PARK_SMALL_MAX_CAP);
+        let has_medium = self
+            .park_buf_pool
+            .iter()
+            .any(|b| b.capacity() > PARK_SMALL_MAX_CAP && b.capacity() <= PARK_MEDIUM_MAX_CAP);
         let has_large = self
             .park_buf_pool
             .iter()
-            .any(|b| b.capacity() > PARK_SMALL_MAX_CAP);
+            .any(|b| b.capacity() > PARK_MEDIUM_MAX_CAP);
         let max_spare = (self.host_prefix_max_bytes / 4).min(512 * 1024 * 1024);
-        let want = if !has_small {
+        let want = if !has_medium {
+            PARK_MEDIUM_SPARE_BYTES
+        } else if !has_small {
             PARK_SMALL_SPARE_BYTES
         } else if !has_large {
-            self.park_high_water_bytes.clamp(64 * 1024 * 1024, max_spare)
+            self.park_high_water_bytes.clamp(160 * 1024 * 1024, max_spare)
         } else {
             return;
         };
@@ -3027,11 +3058,30 @@ impl ShmClient {
         }
         let t_total = Instant::now();
         let entry = self.host_prefix_cache.swap_remove(host_idx);
-        self.host_prefix_bytes = self.host_prefix_bytes.saturating_sub(entry.data.logical_len());
+        self.host_prefix_bytes = recompute_host_cache_bytes(&self.host_prefix_cache);
 
-        let target_idx =
-            pick_prefix_eviction_slot(&self.prefix_slots, Instant::now(), &self.queued_vram_rank);
-        if self.prefix_slots[target_idx].is_some() {
+        // Overwrite a single-use unpinned linear ancestor in-place before evicting a peer session.
+        let (target_idx, skip_park) = if let Some(anc_idx) = find_vram_linear_ancestor(
+            &self.prefix_slots,
+            &entry.tokens,
+            entry.loop_depth,
+            entry.is_post_decode,
+        ) && self.queued_vram_rank.get(anc_idx).copied().unwrap_or(0) == 0
+        {
+            (anc_idx, true)
+        } else {
+            let clean_mask = self.vram_clean_mirror_mask();
+            (
+                pick_prefix_eviction_slot(
+                    &self.prefix_slots,
+                    Instant::now(),
+                    &self.queued_vram_rank,
+                    clean_mask,
+                ),
+                false,
+            )
+        };
+        if !skip_park && self.prefix_slots[target_idx].is_some() {
             let _ = self.park_vram_prefix_slot(target_idx, false);
         }
         self.prefix_slots[target_idx] = None;
@@ -3279,13 +3329,26 @@ impl ShmClient {
         }
     }
 
+    fn vram_clean_mirror_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (idx, slot) in self.prefix_slots.iter().enumerate().take(32) {
+            if let Some(ent) = slot
+                && has_clean_ddr5_mirror(&self.host_prefix_cache, ent)
+            {
+                mask |= 1u32 << idx;
+            }
+        }
+        mask
+    }
+
     pub fn peek_prefix_match_tier(
         &self,
         tokens: &[u32],
         loop_depth: u32,
         max_len: usize,
     ) -> PrefixMatchPeek {
-        let vram_len = self.find_prefix_match(tokens, loop_depth, max_len).map_or(0, |b| b.1);
+        let vram_best = self.find_prefix_match(tokens, loop_depth, max_len);
+        let vram_len = vram_best.map_or(0, |b| b.1);
         let min_host_len = if vram_len > 0 {
             vram_len.saturating_add(HOST_PROMOTE_MIN_GAIN_TOKENS)
         } else {
@@ -3298,11 +3361,20 @@ impl ShmClient {
             max_len,
             min_host_len,
         ) {
-            PrefixMatchPeek { matched_len: host_len, in_vram: false }
-        } else if vram_len > 0 {
-            PrefixMatchPeek { matched_len: vram_len, in_vram: true }
+            PrefixMatchPeek { matched_len: host_len, in_vram: false, is_pinned_system: false }
+        } else if let Some((slot_idx, len, _, _)) = vram_best {
+            let now = Instant::now();
+            let is_pinned_system = self
+                .prefix_slots
+                .get(slot_idx as usize)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|ent| {
+                    let idle_secs = now.saturating_duration_since(ent.last_touch).as_secs_f64();
+                    is_pinned_system_prefix(ent.is_system_prefix, ent.hits, idle_secs)
+                });
+            PrefixMatchPeek { matched_len: len, in_vram: true, is_pinned_system }
         } else {
-            PrefixMatchPeek { matched_len: 0, in_vram: false }
+            PrefixMatchPeek { matched_len: 0, in_vram: false, is_pinned_system: false }
         }
     }
 
@@ -3581,25 +3653,41 @@ impl ShmClient {
         Ok((gpu_ns, prev2, prev1))
     }
 
-    /// Build and upload (or clear when `< 64` tokens) the 32 KiB session-local DForkTree bigram/
+    /// Upload a pre-built (or empty to zero-clear) 32 KiB session-local DForkTree bigram/
     /// trigram PMI table (`arxiv:2611.12356`) for active Glimmer slot `slot_id` (`0..4`).
-    pub fn upload_gl_pmi_table(&mut self, slot_id: u32, prompt_tokens: &[u32]) {
+    pub fn upload_gl_pmi_table_bytes(&mut self, slot_id: u32, table: &[u8]) {
         if self.guest_engine != Some(EngineKind::Glimmer)
             || (slot_id as usize) >= inference::glimmer::DF_PMI_SLOTS
         {
             return;
         }
-        let table = build_session_pmi_table(prompt_tokens);
         let byte_len = if table.is_empty() { 0u32 } else { table.len() as u32 };
         if !table.is_empty() {
             let bulk = self.bulk_mut(table.len());
-            bulk.copy_from_slice(&table);
+            bulk.copy_from_slice(table);
         }
         let mut p = PayloadWriter::new();
         p.u32(slot_id)
             .u32(inference::ipc::STEP_MODE_GL_PMI_UPLOAD)
             .u32(byte_len);
         let _ = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10));
+    }
+
+    /// Build and upload (or clear when `< 64` tokens) the 32 KiB session-local DForkTree PMI
+    /// table for active Glimmer slot `slot_id` (`0..4`).
+    pub fn upload_gl_pmi_table(
+        &mut self,
+        slot_id: u32,
+        tokens: &[u32],
+        tool_templates: &[Vec<u32>],
+    ) {
+        if self.guest_engine != Some(EngineKind::Glimmer)
+            || (slot_id as usize) >= inference::glimmer::DF_PMI_SLOTS
+        {
+            return;
+        }
+        let table = build_session_pmi_table_with_templates(tokens, tool_templates);
+        self.upload_gl_pmi_table_bytes(slot_id, &table);
     }
 
     /// Batched prefill directly on active slot `slot_id` (updates GDN, PLE, QSA KV, and DF2 rings).
@@ -3923,22 +4011,30 @@ fn is_pinned_system_prefix(is_system_prefix: bool, hits: u64, idle_secs: f64) ->
 ///      `>= 4 h` for shared system prefixes).
 ///    - Tier 1 (active session): reused single-session prefixes (`hits > 0 && idle < 30 min`).
 ///    - Tier 2 (pinned shared system prefix): reused system+tools boundary checkpoints
-struct GlimmerDeltaParkPlan {
-    base: Arc<Vec<u8>>,
-    base_pos: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlimmerDmaOp {
+    src_off: usize,
+    len: usize,
+    to_glb: bool,
+}
+
+struct GlimmerSegmentedParkPlan {
+    inherited_slabs: Vec<GlobalSlab>,
+    anc_pos: usize,
     swa_bytes: usize,
-    num_global_layers: usize,
-    old_glb_layer: usize,
-    new_glb_layer: usize,
     df_bytes: usize,
-    dma_ranges: Vec<(usize, usize)>,
+    num_global_layers: usize,
+    global_row_bytes: usize,
+    glb_xfer_bytes: usize,
+    dma_ops: Vec<GlimmerDmaOp>,
     xfer_bytes: usize,
 }
 
-/// Build a zero-copy depth-1 delta export plan for a Glimmer VRAM prefix slot when a flat base
-/// (`base_pos >= 4096`, `base_pos * 2 > saved_pos`, `saved_pos - base_pos <= 16384`) already sits
-/// in Host DDR5 (either directly as `Flat` or shared via a prior `Delta` entry's `Arc`).
-fn plan_glimmer_delta_park(
+/// Build a decoupled multi-segment zero-copy export plan for a Glimmer VRAM prefix slot.
+/// Chains onto the longest matching `Segmented` ancestor (`anc_pos >= 4096`, `slabs < MAX_GLOBAL_SLABS`),
+/// DMAing only `SWA + 13 x Global[anc_pos..saved_pos) + DF2`; cold parks or depth-8 rebases start a
+/// fresh single-slab `[0..saved_pos)` segment while keeping `SWA+DF2` decoupled for zero-waste recycling.
+fn plan_glimmer_segmented_park(
     cache: &[ParkedPrefixEntry],
     tokens: &[u32],
     loop_depth: u32,
@@ -3946,8 +4042,8 @@ fn plan_glimmer_delta_park(
     saved_pos: usize,
     total_bytes: usize,
     chunk_cap: usize,
-) -> Option<GlimmerDeltaParkPlan> {
-    plan_glimmer_delta_park_with_geom(
+) -> Option<GlimmerSegmentedParkPlan> {
+    plan_glimmer_segmented_park_with_geom(
         cache,
         tokens,
         loop_depth,
@@ -3959,12 +4055,11 @@ fn plan_glimmer_delta_park(
         inference::glimmer::NUM_GLOBAL_LAYERS,
         inference::glimmer::GLOBAL_KV_ROW_BYTES,
         4_096,
-        16_384,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_glimmer_delta_park_with_geom(
+fn plan_glimmer_segmented_park_with_geom(
     cache: &[ParkedPrefixEntry],
     tokens: &[u32],
     loop_depth: u32,
@@ -3976,82 +4071,146 @@ fn plan_glimmer_delta_park_with_geom(
     num_global_layers: usize,
     global_row_bytes: usize,
     min_anc_tokens: usize,
-    max_delta_tokens: usize,
-) -> Option<GlimmerDeltaParkPlan> {
-    if chunk_cap == 0 || saved_pos <= min_anc_tokens || tokens.len() != saved_pos {
+) -> Option<GlimmerSegmentedParkPlan> {
+    if chunk_cap == 0 || saved_pos == 0 || tokens.len() != saved_pos {
         return None;
     }
     let new_glb_layer = saved_pos.checked_mul(global_row_bytes)?;
     let new_glb_total = num_global_layers.checked_mul(new_glb_layer)?;
     let df_bytes = total_bytes.checked_sub(swa_bytes.checked_add(new_glb_total)?)?;
 
-    let mut best: Option<(Arc<Vec<u8>>, usize)> = None;
+    let mut best: Option<(Vec<GlobalSlab>, usize)> = None;
     for ent in cache {
         if ent.loop_depth != loop_depth || ent.use_t1 != use_t1 {
             continue;
         }
-        let Some((base_arc, base_pos)) = ent.data.delta_base(
-            ent.tokens.len(),
-            swa_bytes,
-            num_global_layers,
-            global_row_bytes,
-            df_bytes,
-        ) else {
+        let ParkedPrefixData::Segmented {
+            swa_bytes: es,
+            df_bytes: edf,
+            num_global_layers: eng,
+            global_row_bytes: erow,
+            global_slabs,
+            ..
+        } = &ent.data
+        else {
             continue;
         };
-        if base_pos < min_anc_tokens
-            || base_pos >= saved_pos
-            || base_pos * 2 <= saved_pos
-            || saved_pos - base_pos > max_delta_tokens
-            || ent.tokens.len() < base_pos
-            || tokens[..base_pos] != ent.tokens[..base_pos]
+        let anc_pos = ent.tokens.len();
+        if *es != swa_bytes
+            || *edf != df_bytes
+            || *eng != num_global_layers
+            || *erow != global_row_bytes
+            || global_slabs.is_empty()
+            || global_slabs.len() >= MAX_GLOBAL_SLABS
+            || global_slabs.last().is_none_or(|s| s.end_pos != anc_pos)
+            || anc_pos < min_anc_tokens
+            || anc_pos >= saved_pos
+            || tokens[..anc_pos] != ent.tokens[..anc_pos]
         {
             continue;
         }
-        if best.as_ref().is_none_or(|(_, bp)| base_pos > *bp) {
-            best = Some((base_arc, base_pos));
+        if best.as_ref().is_none_or(|(_, bp)| anc_pos > *bp) {
+            best = Some((global_slabs.clone(), anc_pos));
         }
     }
-    let (base, base_pos) = best?;
-    let old_glb_layer = base_pos * global_row_bytes;
+    let (inherited_slabs, anc_pos) = best.unwrap_or_else(|| (Vec::new(), 0));
+    let old_glb_layer = anc_pos * global_row_bytes;
     let delta_glb_layer = new_glb_layer - old_glb_layer;
+    let glb_xfer_bytes = num_global_layers * delta_glb_layer;
 
-    let mut dma_ranges = Vec::with_capacity(swa_bytes.div_ceil(chunk_cap) + num_global_layers + 8);
+    let mut dma_ops = Vec::with_capacity(
+        swa_bytes.div_ceil(chunk_cap) + num_global_layers * delta_glb_layer.div_ceil(chunk_cap) + 8,
+    );
     let mut xfer_bytes = 0usize;
-    let push_dma = |ranges: &mut Vec<(usize, usize)>, xfer: &mut usize, mut off: usize, mut rem: usize| {
+    let push_dma = |ops: &mut Vec<GlimmerDmaOp>,
+                    xfer: &mut usize,
+                    mut off: usize,
+                    mut rem: usize,
+                    to_glb: bool| {
         while rem > 0 {
             let take = rem.min(chunk_cap);
-            ranges.push((off, take));
+            ops.push(GlimmerDmaOp { src_off: off, len: take, to_glb });
             *xfer += take;
             off += take;
             rem -= take;
         }
     };
-    push_dma(&mut dma_ranges, &mut xfer_bytes, 0, swa_bytes);
-    for g in 0..num_global_layers {
-        let delta_off = swa_bytes + g * new_glb_layer + old_glb_layer;
-        push_dma(&mut dma_ranges, &mut xfer_bytes, delta_off, delta_glb_layer);
+    push_dma(&mut dma_ops, &mut xfer_bytes, 0, swa_bytes, false);
+    if delta_glb_layer > 0 {
+        for g in 0..num_global_layers {
+            let delta_off = swa_bytes + g * new_glb_layer + old_glb_layer;
+            push_dma(&mut dma_ops, &mut xfer_bytes, delta_off, delta_glb_layer, true);
+        }
     }
     if df_bytes > 0 {
-        push_dma(&mut dma_ranges, &mut xfer_bytes, swa_bytes + new_glb_total, df_bytes);
+        push_dma(&mut dma_ops, &mut xfer_bytes, swa_bytes + new_glb_total, df_bytes, false);
     }
-    Some(GlimmerDeltaParkPlan {
-        base,
-        base_pos,
+    Some(GlimmerSegmentedParkPlan {
+        inherited_slabs,
+        anc_pos,
         swa_bytes,
-        num_global_layers,
-        old_glb_layer,
-        new_glb_layer,
         df_bytes,
-        dma_ranges,
+        num_global_layers,
+        global_row_bytes,
+        glb_xfer_bytes,
+        dma_ops,
         xfer_bytes,
     })
 }
 
+fn plan_prefix_checkpoints_with_cap(
+    has_slots: bool,
+    prefix_max_seq: usize,
+    cur_pos: usize,
+    n_tok: usize,
+    split_points: &[usize],
+    min_prompt_len: usize,
+) -> Vec<usize> {
+    if !has_slots || n_tok < min_prompt_len {
+        return Vec::new();
+    }
+    let cp_cap = n_tok.saturating_sub(1).min(prefix_max_seq);
+    if cp_cap <= cur_pos {
+        return Vec::new();
+    }
+    let mut cps: Vec<usize> = Vec::new();
+    for &sp in split_points {
+        // Only split at intermediate checkpoints when both halves are substantial,
+        // EXCEPT always checkpoint system/agent prefixes (`sp >= 512`) even when
+        // the trailing user turn is short so follow-up requests get instant
+        // prefix-cache hits instead of full re-prefill.
+        if sp >= 64
+            && sp >= cur_pos.saturating_add(512)
+            && (cp_cap >= sp.saturating_add(256) || (sp >= 512 && cp_cap > sp))
+        {
+            cps.push(sp);
+        }
+    }
+    if cp_cap >= min_prompt_len
+        && cp_cap > cur_pos
+        && (cur_pos == 0 || cp_cap.saturating_sub(cur_pos) >= PREFIX_INTERMEDIATE_MIN_DELTA)
+    {
+        cps.push(cp_cap);
+    }
+    cps.sort_unstable();
+    cps.dedup();
+    cps
+}
+
 /// Build a 32 KiB L1-cached session-local bigram/trigram PMI hash table (`DForkTree`,
-/// `arxiv:2611.12356` §4.1–4.2) from the last `16,384` tokens of `prompt_tokens`.
-/// Returns an empty `Vec` for short prompts (`< 64` tokens) to signal zero-table reset.
+/// `arxiv:2611.12356` §4.1–4.2) from `tokens` (and optional `tool_templates`).
+/// Uses head-2K + tail-14K windowing on >16K contexts so system/tool schemas stay indexed,
+/// boosts `tool_templates` n-grams, and ranks candidates by mutual-information mass `cnt * q8`.
+/// Returns an empty `Vec` for short prompts (`< 64` tokens with no tool templates) to zero-reset.
+#[cfg(test)]
 pub fn build_session_pmi_table(prompt_tokens: &[u32]) -> Vec<u8> {
+    build_session_pmi_table_with_templates(prompt_tokens, &[])
+}
+
+pub fn build_session_pmi_table_with_templates(
+    tokens: &[u32],
+    tool_templates: &[Vec<u32>],
+) -> Vec<u8> {
     use inference::glimmer::{
         DF_PMI_ENTRIES, DF_PMI_SLOT_BYTES, df_pmi_bigram_key, df_pmi_mix64, df_pmi_pack_entry,
         df_pmi_trigram_key,
@@ -4060,34 +4219,56 @@ pub fn build_session_pmi_table(prompt_tokens: &[u32]) -> Vec<u8> {
 
     const MIN_TOKENS: usize = 64;
     const WINDOW: usize = 16_384;
+    const HEAD_WINDOW: usize = 2_048;
+    const TAIL_WINDOW: usize = WINDOW - HEAD_WINDOW; // 14_336
     const MAX_INSERT: usize = 2_800; // <= 68% load factor on 4,096 entries (2-probe same cache line)
-    if prompt_tokens.len() < MIN_TOKENS {
+    if tokens.len() < MIN_TOKENS && tool_templates.is_empty() {
         return Vec::new();
     }
-    let slice = if prompt_tokens.len() > WINDOW {
-        &prompt_tokens[prompt_tokens.len() - WINDOW..]
+    let spans: [&[u32]; 2] = if tokens.len() > WINDOW {
+        [&tokens[..HEAD_WINDOW], &tokens[tokens.len() - TAIL_WINDOW..]]
     } else {
-        prompt_tokens
+        [tokens, &[]]
     };
-    let n = slice.len() as f32;
-    let mut c1: HashMap<u32, u32> = HashMap::with_capacity(slice.len().min(4096));
-    let mut c2: HashMap<u64, u32> = HashMap::with_capacity(slice.len().min(8192));
-    let mut c3: HashMap<u64, u32> = HashMap::with_capacity(slice.len().min(8192));
-    for i in 0..slice.len() {
-        let t = slice[i];
-        *c1.entry(t).or_insert(0) += 1;
-        if i >= 1 {
-            let k2 = df_pmi_bigram_key(slice[i - 1], t);
-            *c2.entry(k2).or_insert(0) += 1;
+    let span_len = spans[0].len() + spans[1].len();
+    let tpl_len: usize = tool_templates.iter().map(Vec::len).sum();
+    let total_n = span_len.saturating_add(tpl_len.saturating_mul(2));
+    if total_n < 4 {
+        return Vec::new();
+    }
+    let n = total_n as f32;
+    let mut c1: HashMap<u32, u32> = HashMap::with_capacity(span_len.min(4096));
+    let mut c2: HashMap<u64, u32> = HashMap::with_capacity(span_len.min(8192));
+    let mut c3: HashMap<u64, u32> = HashMap::with_capacity(span_len.min(8192));
+    let mut observe_span = |slice: &[u32], weight: u32| {
+        for i in 0..slice.len() {
+            let t = slice[i];
+            *c1.entry(t).or_insert(0) += weight;
+            if i >= 1 {
+                let k2 = df_pmi_bigram_key(slice[i - 1], t);
+                *c2.entry(k2).or_insert(0) += weight;
+            }
+            if i >= 2 {
+                let k3 = df_pmi_trigram_key(slice[i - 2], slice[i - 1], t);
+                *c3.entry(k3).or_insert(0) += weight;
+            }
         }
-        if i >= 2 {
-            let k3 = df_pmi_trigram_key(slice[i - 2], slice[i - 1], t);
-            *c3.entry(k3).or_insert(0) += 1;
+    };
+    for sp in spans {
+        if !sp.is_empty() {
+            observe_span(sp, 1);
+        }
+    }
+    // Count tool-call syntax templates with weight 2 so out-of-window tool tags/params clear cnt >= 2.
+    for tpl in tool_templates {
+        if tpl.len() >= 2 {
+            observe_span(tpl, 2);
         }
     }
     // Require cnt >= 2 for both bigrams and trigrams so single-occurrence prompt n-grams do not
-    // add spurious bias on short prompts (e.g. nothink-55) while capturing real domain repeats.
-    let mut cands: Vec<(u32, u16, u64)> = Vec::with_capacity(c2.len().min(4096) + c3.len().min(4096));
+    // add spurious bias on short prompts (e.g. nothink-55), and rank by MI mass (`cnt * q8`) so
+    // rare high-PMI domain identifiers outrank frequent low-PMI stopwords under `MAX_INSERT`.
+    let mut cands: Vec<(u64, u16, u64)> = Vec::with_capacity(c2.len().min(4096) + c3.len().min(4096));
     for (&k2, &cnt) in &c2 {
         if cnt < 2 {
             continue;
@@ -4100,8 +4281,9 @@ pub fn build_session_pmi_table(prompt_tokens: &[u32]) -> Vec<u8> {
         let p_uni = (cc + 1.0) / (n + 16.0);
         let pmi = (p_cond / p_uni).ln();
         if pmi >= 0.25 {
-            let q8 = (pmi.min(2.5) * 256.0 + 0.5) as u16;
-            cands.push((cnt, q8.max(1), k2));
+            let q8 = ((pmi.min(2.5) * 256.0 + 0.5) as u16).max(1);
+            let mi_mass = (cnt as u64).saturating_mul(q8 as u64);
+            cands.push((mi_mass, q8, k2));
         }
     }
     for (&k3, &cnt) in &c3 {
@@ -4117,9 +4299,10 @@ pub fn build_session_pmi_table(prompt_tokens: &[u32]) -> Vec<u8> {
         let p_uni = (cc + 1.0) / (n + 16.0);
         let pmi = (p_cond / p_uni).ln();
         if pmi >= 0.25 {
-            let q8 = (pmi.min(3.0) * 256.0 + 0.5) as u16;
-            // Weight trigrams slightly higher at equal count so context-specific 3-grams win ties.
-            cands.push((cnt.saturating_mul(2), q8.max(1), k3));
+            let q8 = ((pmi.min(3.0) * 256.0 + 0.5) as u16).max(1);
+            // Weight trigrams 2x at equal MI mass so context-specific 3-grams win ties.
+            let mi_mass = (cnt as u64).saturating_mul(2).saturating_mul(q8 as u64);
+            cands.push((mi_mass, q8, k3));
         }
     }
     cands.sort_unstable_by(|x, y| y.0.cmp(&x.0).then_with(|| y.1.cmp(&x.1)));
@@ -4184,17 +4367,25 @@ fn find_short_vram_ancestor_for_post_decode(
     best.map(|(idx, _)| idx)
 }
 
+fn has_clean_ddr5_mirror(cache: &[ParkedPrefixEntry], ent: &PrefixEntry) -> bool {
+    cache
+        .iter()
+        .any(|e| e.loop_depth == ent.loop_depth && e.tokens.as_slice() == ent.tokens.as_slice())
+}
+
 ///      (`is_system_prefix && hits >= 1 && idle < 4 h`), never evicted ahead of Tier 0/1.
 ///      Tier 3 (`queued_rank[idx] > 0`, MARS/PARK arxiv:2604.26963, 2611.34584): VRAM prefix
 ///      actively needed by a request waiting in the scheduler queue — never evicted ahead of
 ///      Tier 0/1/2; when all slots are Tier 3, evict the furthest-back queued rank first.
 /// 3. Within a tier (0..=2), eviction minimizes compute-aware reuse value:
-///    `score = (1 + hits) * tokens * (1 + tokens / 16384.0) / idle_secs`,
-///    weighting deeper prefixes super-linearly to reflect attention prefill cost.
+///    `score = (1 + hits) * tokens * (1 + tokens / 16384.0) * dirty_weight / idle_secs`,
+///    weighting deeper prefixes super-linearly and dirty (unmirrored) Tier 0/1 slots 2.0x to
+///    reflect their synchronous VRAM->DDR5 PCIe export cost (vs 0 ms for clean-mirrored slots).
 fn pick_prefix_eviction_slot(
     slots: &[Option<PrefixEntry>],
     now: Instant,
     queued_rank: &[u16],
+    clean_mirror_mask: u32,
 ) -> usize {
     let mut target_idx = 0usize;
     let mut best_tier = u8::MAX;
@@ -4218,7 +4409,9 @@ fn pick_prefix_eviction_slot(
         };
         let tok = ent.tokens.len() as f64;
         let depth_cost = tok * (1.0 + tok / 16384.0);
-        let score = ((1u64.saturating_add(ent.hits)) as f64) * depth_cost / idle_secs;
+        let is_clean = idx < 32 && (clean_mirror_mask & (1u32 << idx)) != 0;
+        let dirty_weight = if tier <= 1 && !is_clean { 2.0 } else { 1.0 };
+        let score = ((1u64.saturating_add(ent.hits)) as f64) * depth_cost * dirty_weight / idle_secs;
         let is_better = tier < best_tier
             || (tier == best_tier
                 && if tier == 3 {
@@ -4432,8 +4625,22 @@ fn alloc_prefaulted_park_buf(need: usize) -> Vec<u8> {
     buf
 }
 
-/// Recycle a parked DDR5 buffer into the warm pool (preserving 1 small <=32 MiB and 1 large
-/// >32 MiB pre-faulted buffer up to `PARK_BUF_POOL_MAX`) so subsequent parks skip page faults.
+/// Classify a pooled park buffer into 3 size buckets:
+/// 0 = small (<= 32 MiB), 1 = medium/swa_df (32..=128 MiB), 2 = large (> 128 MiB).
+#[inline]
+fn park_buf_class(cap: usize) -> u8 {
+    if cap <= PARK_SMALL_MAX_CAP {
+        0
+    } else if cap <= PARK_MEDIUM_MAX_CAP {
+        1
+    } else {
+        2
+    }
+}
+
+/// Recycle a parked DDR5 buffer into the 3-class warm pool (preserving 1 small <=32 MiB,
+/// 1 medium 32..=128 MiB for Glimmer SWA+DF2, and 1 large >128 MiB up to `PARK_BUF_POOL_MAX`)
+/// so subsequent parks skip page faults even after deep cold parks.
 fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
     if buf.capacity() < 4 * 1024 * 1024 {
         return;
@@ -4441,27 +4648,26 @@ fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
     buf.clear();
     pool.push(buf);
     while pool.len() > PARK_BUF_POOL_MAX {
-        let smalls: Vec<(usize, usize)> = pool
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.capacity() <= PARK_SMALL_MAX_CAP)
-            .map(|(i, b)| (i, b.capacity()))
-            .collect();
-        let drop_idx = if smalls.len() > 1 {
-            smalls.iter().min_by_key(|(_, c)| *c).map(|(i, _)| *i)
-        } else {
-            let larges: Vec<(usize, usize)> = pool
+        // Drop the smallest duplicate inside any class that has >1 buffer before dropping across classes.
+        let mut drop_idx: Option<usize> = None;
+        for cls in 0u8..=2 {
+            let in_cls: Vec<(usize, usize)> = pool
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| b.capacity() > PARK_SMALL_MAX_CAP)
+                .filter(|(_, b)| park_buf_class(b.capacity()) == cls)
                 .map(|(i, b)| (i, b.capacity()))
                 .collect();
-            if larges.len() > 1 {
-                larges.iter().min_by_key(|(_, c)| *c).map(|(i, _)| *i)
-            } else {
-                pool.iter().enumerate().min_by_key(|(_, b)| b.capacity()).map(|(i, _)| i)
+            if in_cls.len() > 1 {
+                drop_idx = in_cls.iter().min_by_key(|(_, c)| *c).map(|(i, _)| *i);
+                break;
             }
-        };
+        }
+        let drop_idx = drop_idx.or_else(|| {
+            pool.iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.capacity())
+                .map(|(i, _)| i)
+        });
         if let Some(i) = drop_idx {
             pool.swap_remove(i);
         } else {
@@ -4470,8 +4676,9 @@ fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
     }
 }
 
-/// Borrow a pre-faulted buffer from `pool`, refusing grossly oversized buffers (`cap > max(2*need, 32 MiB)`)
-/// so tiny 16–24 MiB parks never trap 128–256 MiB spare allocations in host DDR5 RSS.
+/// Borrow a pre-faulted buffer from `pool`, refusing grossly oversized buffers
+/// (`cap > max(2*need, 32 MiB)`) AND refusing tiny buffers (`cap * 2 < need`) so a 115 MiB park
+/// never traps a 450 MiB spare or cannibalizes the 24 MiB small spare.
 fn take_park_buf(pool: &mut Vec<Vec<u8>>, need: usize) -> Vec<u8> {
     let max_cap = need.saturating_mul(2).max(PARK_SMALL_MAX_CAP);
     let picked = pool
@@ -4482,7 +4689,7 @@ fn take_park_buf(pool: &mut Vec<Vec<u8>>, need: usize) -> Vec<u8> {
         .or_else(|| {
             pool.iter()
                 .enumerate()
-                .filter(|(_, b)| b.capacity() < need)
+                .filter(|(_, b)| b.capacity() < need && b.capacity().saturating_mul(2) >= need)
                 .max_by_key(|(_, b)| b.capacity())
         })
         .map(|(i, _)| i);
@@ -4501,10 +4708,46 @@ fn take_park_buf(pool: &mut Vec<Vec<u8>>, need: usize) -> Vec<u8> {
     }
 }
 
+/// Compute exact resident DDR5 bytes across `entries` (deduplicating shared `Arc<Vec<u8>>` slabs).
+fn sum_resident_bytes<'a>(entries: impl Iterator<Item = &'a ParkedPrefixEntry>) -> usize {
+    let mut seen_arcs: Vec<usize> = Vec::new();
+    let mut total = 0usize;
+    for ent in entries {
+        match &ent.data {
+            ParkedPrefixData::Flat(arc) => {
+                let addr = Arc::as_ptr(arc) as usize;
+                if !seen_arcs.contains(&addr) {
+                    seen_arcs.push(addr);
+                    total = total.saturating_add(arc.len());
+                }
+            }
+            ParkedPrefixData::Segmented { swa_df, global_slabs, .. } => {
+                total = total.saturating_add(swa_df.len());
+                for slab in global_slabs {
+                    let addr = Arc::as_ptr(&slab.data) as usize;
+                    if !seen_arcs.contains(&addr) {
+                        seen_arcs.push(addr);
+                        total = total.saturating_add(slab.data.len());
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn recompute_host_cache_bytes(cache: &[ParkedPrefixEntry]) -> usize {
+    sum_resident_bytes(cache.iter())
+}
+
+fn resident_bytes_with(cache: &[ParkedPrefixEntry], extra: &ParkedPrefixEntry) -> usize {
+    sum_resident_bytes(cache.iter().chain(std::iter::once(extra)))
+}
+
 /// Insert `entry` into the host DDR5 pool, superseding any single-use linear ancestor from the
 /// same session and evicting probation (`tier 0`) then single-session (`tier 1`) LRU before
-/// reused shared system prefixes (`tier 2`, arxiv:2612.00909), until
-/// `used_bytes + entry.data.len() <= max_bytes`.
+/// reused shared system prefixes (`tier 2`, arxiv:2612.00909), until true resident DDR5 bytes
+/// (deduplicating shared `Arc` slabs) fit within `max_bytes`.
 fn insert_host_cache_entry(
     cache: &mut Vec<ParkedPrefixEntry>,
     used_bytes: &mut usize,
@@ -4512,8 +4755,8 @@ fn insert_host_cache_entry(
     pool: &mut Vec<Vec<u8>>,
     entry: ParkedPrefixEntry,
 ) -> bool {
-    let need = entry.data.logical_len();
-    if need == 0 || need > max_bytes {
+    let standalone = entry.data.standalone_resident_bytes();
+    if standalone == 0 || standalone > max_bytes {
         entry.data.recycle_into(pool);
         return false;
     }
@@ -4534,13 +4777,12 @@ fn insert_host_cache_entry(
             && entry.tokens.starts_with(&e.tokens);
         if is_linear_ancestor {
             let removed = cache.swap_remove(i);
-            *used_bytes = used_bytes.saturating_sub(removed.data.logical_len());
             removed.data.recycle_into(pool);
         } else {
             i += 1;
         }
     }
-    while used_bytes.saturating_add(need) > max_bytes {
+    while resident_bytes_with(cache, &entry) > max_bytes {
         let Some((victim, _)) = cache.iter().enumerate().min_by_key(|(_, e)| {
             let tier = if e.is_system_prefix && e.hits >= 1 {
                 2u8
@@ -4554,11 +4796,10 @@ fn insert_host_cache_entry(
             break;
         };
         let removed = cache.swap_remove(victim);
-        *used_bytes = used_bytes.saturating_sub(removed.data.logical_len());
         removed.data.recycle_into(pool);
     }
-    *used_bytes = used_bytes.saturating_add(need);
     cache.push(entry);
+    *used_bytes = recompute_host_cache_bytes(cache);
     true
 }
 
@@ -4589,13 +4830,13 @@ mod prefix_eviction_tests {
         let deep_session = mk_entry(34_490, 2, 20, 10, now);
         let slots = vec![sys, deep_session];
         // Reused shared system prompt (Tier 2) must survive a much longer single-session tail (Tier 1).
-        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[]), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[], 0), 1);
 
         // One-off un-reused system prompt (hits=0) stays in Tier 0 probation and evicts first.
         let mut one_off_sys = mk_entry(2_007, 0, 25, 1, now);
         one_off_sys.as_mut().unwrap().is_system_prefix = true;
         let slots2 = vec![one_off_sys, mk_entry(8_000, 1, 10, 30, now)];
-        assert_eq!(pick_prefix_eviction_slot(&slots2, now, &[]), 0);
+        assert_eq!(pick_prefix_eviction_slot(&slots2, now, &[], 0), 0);
     }
 
     #[test]
@@ -4607,7 +4848,7 @@ mod prefix_eviction_tests {
             // Brand-new single-turn one-hit prompt (hits=0, 8k tokens, idle=1s).
             mk_entry(8_000, 0, 11, 1, now),
         ];
-        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[]), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[], 0), 1);
     }
 
     #[test]
@@ -4619,7 +4860,7 @@ mod prefix_eviction_tests {
             // Active session with fewer hits but touched 20s ago.
             mk_entry(8_000, 2, 20, 20, now),
         ];
-        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[]), 0);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[], 0), 0);
     }
 
     #[test]
@@ -4629,7 +4870,7 @@ mod prefix_eviction_tests {
             mk_entry(32_768, 2, 10, 15, now),
             mk_entry(4_096, 2, 11, 15, now),
         ];
-        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[]), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[], 0), 1);
     }
 
     #[test]
@@ -4641,7 +4882,7 @@ mod prefix_eviction_tests {
             mk_entry(50_000, 0, 10, 5, now),
             mk_entry(32_000, 5, 20, 5, now),
         ];
-        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[1, 0]), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[1, 0], 0), 1);
 
         // When all 4 VRAM slots are pinned by waiting jobs, evict the furthest-back rank (rank=4).
         let slots4 = vec![
@@ -4650,7 +4891,28 @@ mod prefix_eviction_tests {
             mk_entry(50_000, 1, 12, 5, now),
             mk_entry(50_000, 3, 13, 5, now),
         ];
-        assert_eq!(pick_prefix_eviction_slot(&slots4, now, &[2, 4, 1, 3]), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots4, now, &[2, 4, 1, 3], 0), 1);
+    }
+
+    #[test]
+    fn clean_mirror_eviction_prefers_mirrored_slot_within_tier_and_respects_pins() {
+        let now = Instant::now();
+        // Slot 0: clean DDR5 mirror (20K tok, hits=2); Slot 1: dirty (18K tok, hits=2).
+        // Without mirror awareness Slot 1 loses slightly; with clean_mirror_mask=0b01 Slot 0
+        // evicts cleanly at 0 ms PCIe cost instead of triggering a 170-350 ms synchronous park.
+        let slots = vec![
+            mk_entry(20_000, 2, 10, 15, now),
+            mk_entry(18_000, 2, 11, 15, now),
+        ];
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[], 0), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[], 0b01), 0);
+
+        // Clean-mirror preference must NEVER override Tier-2 system pins or Tier-3 queue pins.
+        let mut sys = mk_entry(2_000, 2, 5, 15, now);
+        sys.as_mut().unwrap().is_system_prefix = true;
+        let slots_t2 = vec![sys, mk_entry(18_000, 2, 11, 15, now)];
+        assert_eq!(pick_prefix_eviction_slot(&slots_t2, now, &[], 0b01), 1);
+        assert_eq!(pick_prefix_eviction_slot(&slots, now, &[1, 0], 0b01), 1);
     }
 
     #[test]
@@ -4702,13 +4964,11 @@ mod prefix_eviction_tests {
     }
 
     #[test]
-    fn glimmer_delta_park_reconstructs_bit_exact_blob_with_reduced_dma() {
+    fn glimmer_segmented_depth8_streams_bit_exact_and_recycles_swa_df() {
         let swa_bytes = 64usize;
         let num_glb = 13usize;
         let row_bytes = 8usize;
         let df_bytes = 32usize;
-        let old_pos = 100usize;
-        let new_pos = 120usize;
 
         let build_flat = |pos: usize| -> Vec<u8> {
             let mut out = Vec::new();
@@ -4728,64 +4988,116 @@ mod prefix_eviction_tests {
             out
         };
 
-        let old_flat = build_flat(old_pos);
-        let new_flat = build_flat(new_pos);
-        let cache = vec![ParkedPrefixEntry {
-            tokens: (0..old_pos as u32).collect(),
-            loop_depth: 1,
-            prev2: 0,
-            prev1: 0,
-            use_t1: true,
-            last_used: 1,
-            hits: 0,
-            is_system_prefix: false,
-            is_post_decode: false,
-            data: ParkedPrefixData::flat(old_flat),
-            hidraft_pages: Vec::new(),
-        }];
-        let new_toks: Vec<u32> = (0..new_pos as u32).collect();
-        let plan = plan_glimmer_delta_park_with_geom(
-            &cache,
-            &new_toks,
-            1,
-            true,
-            new_pos,
-            new_flat.len(),
-            48,
-            swa_bytes,
-            num_glb,
-            row_bytes,
-            32,
-            64,
-        )
-        .expect("delta park plan must trigger");
+        let mut cache: Vec<ParkedPrefixEntry> = Vec::new();
+        let mut used = 0usize;
+        let mut pool = Vec::new();
+        let max_bytes = 1024 * 1024;
 
-        assert!(plan.xfer_bytes < new_flat.len() / 4);
-        let mut delta_buf = Vec::with_capacity(plan.xfer_bytes);
-        for &(off, len) in &plan.dma_ranges {
-            delta_buf.extend_from_slice(&new_flat[off..off + len]);
+        // Chain 8 turns (pos = 100, 120, ..., 240) and verify each turn transfers only the new
+        // 20-token global delta (zero cumulative re-export!), supersedes prior swa_df immediately,
+        // tracks exact resident bytes, and streams bit-exact full blobs across arbitrary chunks.
+        for turn in 0..MAX_GLOBAL_SLABS {
+            let pos = 100 + turn * 20;
+            let flat = build_flat(pos);
+            let toks: Vec<u32> = (0..pos as u32).collect();
+            let plan = plan_glimmer_segmented_park_with_geom(
+                &cache, &toks, 1, true, pos, flat.len(), 48, swa_bytes, num_glb, row_bytes, 32,
+            )
+            .expect("segmented plan must succeed");
+
+            if turn == 0 {
+                assert_eq!(plan.anc_pos, 0);
+                assert_eq!(plan.xfer_bytes, flat.len());
+            } else {
+                assert_eq!(plan.anc_pos, pos - 20);
+                let expected_xfer = swa_bytes + df_bytes + num_glb * 20 * row_bytes;
+                assert_eq!(plan.xfer_bytes, expected_xfer);
+                assert!(plan.xfer_bytes < flat.len() / 4);
+            }
+
+            let mut swa_df = Vec::with_capacity(swa_bytes + df_bytes);
+            let mut glb_buf = Vec::with_capacity(plan.glb_xfer_bytes);
+            for op in &plan.dma_ops {
+                if op.to_glb {
+                    glb_buf.extend_from_slice(&flat[op.src_off..op.src_off + op.len]);
+                } else {
+                    swa_df.extend_from_slice(&flat[op.src_off..op.src_off + op.len]);
+                }
+            }
+            let mut slabs = plan.inherited_slabs;
+            slabs.push(GlobalSlab {
+                data: Arc::new(glb_buf),
+                end_pos: pos,
+                layer_bytes: (pos - plan.anc_pos) * row_bytes,
+            });
+            assert_eq!(slabs.len(), turn + 1);
+            let data = ParkedPrefixData::Segmented {
+                swa_df,
+                swa_bytes,
+                df_bytes,
+                num_global_layers: num_glb,
+                global_row_bytes: row_bytes,
+                global_slabs: slabs,
+                logical_len: flat.len(),
+            };
+            // Verify bit-exact streaming in unaligned 73-byte chunks.
+            let mut streamed = vec![0u8; flat.len()];
+            let mut off = 0usize;
+            while off < flat.len() {
+                let chunk = (flat.len() - off).min(73);
+                data.copy_range_into(off, &mut streamed[off..off + chunk]);
+                off += chunk;
+            }
+            assert_eq!(streamed, flat);
+
+            let ent = ParkedPrefixEntry {
+                tokens: toks,
+                loop_depth: 1,
+                prev2: 0,
+                prev1: 0,
+                use_t1: true,
+                last_used: (turn + 1) as u64,
+                hits: 0,
+                is_system_prefix: false,
+                is_post_decode: false,
+                data,
+                hidraft_pages: Vec::new(),
+            };
+            assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, ent));
+            // Prior turn was superseded: only 1 entry remains, and its dead swa_df is freed so
+            // true resident bytes equal exact `swa + df + global[0..pos)` (zero dead SWA+DF2!).
+            assert_eq!(cache.len(), 1);
+            assert_eq!(used, flat.len());
         }
-        let delta_data = ParkedPrefixData::Delta {
-            base: plan.base,
-            base_pos: plan.base_pos,
-            swa_bytes: plan.swa_bytes,
-            num_global_layers: plan.num_global_layers,
-            old_glb_layer: plan.old_glb_layer,
-            new_glb_layer: plan.new_glb_layer,
-            df_bytes: plan.df_bytes,
-            logical_len: new_flat.len(),
-            delta_buf,
-        };
-        // Stream out in arbitrary unaligned chunks (e.g. 73 B) as `promote_host_prefix_to_vram` does
-        // and verify bit-for-bit equality with the full flat export!
-        let mut streamed = vec![0u8; new_flat.len()];
-        let mut off = 0usize;
-        while off < new_flat.len() {
-            let chunk = (new_flat.len() - off).min(73);
-            delta_data.copy_range_into(off, &mut streamed[off..off + chunk]);
-            off += chunk;
-        }
-        assert_eq!(streamed, new_flat);
+
+        // Turn 9 (depth == MAX_GLOBAL_SLABS) triggers clean single-slab rebase instead of growing >8.
+        let pos9 = 100 + MAX_GLOBAL_SLABS * 20;
+        let flat9 = build_flat(pos9);
+        let toks9: Vec<u32> = (0..pos9 as u32).collect();
+        let plan9 = plan_glimmer_segmented_park_with_geom(
+            &cache, &toks9, 1, true, pos9, flat9.len(), 48, swa_bytes, num_glb, row_bytes, 32,
+        )
+        .expect("rebase plan must succeed");
+        assert_eq!(plan9.anc_pos, 0);
+        assert!(plan9.inherited_slabs.is_empty());
+
+        // Verify 3-class pre-faulted park pool keeps small (24 MiB) + medium (104 MiB) + large (450 MiB)
+        // and serves a 98.6 MiB swa_df buffer from medium without stealing small or rejecting after a 450 MiB park!
+        let mut p3 = Vec::new();
+        recycle_park_buf(&mut p3, alloc_prefaulted_park_buf(24 * 1024 * 1024));
+        recycle_park_buf(&mut p3, alloc_prefaulted_park_buf(104 * 1024 * 1024));
+        recycle_park_buf(&mut p3, alloc_prefaulted_park_buf(450 * 1024 * 1024));
+        assert_eq!(p3.len(), 3);
+        let swa_hit = take_park_buf(&mut p3, 99 * 1024 * 1024);
+        assert!(
+            swa_hit.capacity() >= 99 * 1024 * 1024 && swa_hit.capacity() <= PARK_MEDIUM_MAX_CAP,
+            "99 MiB swa_df must hit 104 MiB medium spare, got {} B",
+            swa_hit.capacity()
+        );
+        assert_eq!(p3.len(), 2, "24 MiB small and 450 MiB large spares must remain pooled");
+        // Without a medium spare, requesting 115 MiB must NOT cannibalize the 24 MiB small spare.
+        let _fresh_med = take_park_buf(&mut p3, 115 * 1024 * 1024);
+        assert_eq!(p3.len(), 2, "24 MiB small and 450 MiB large must stay intact");
     }
 
     #[test]
@@ -4807,7 +5119,7 @@ mod prefix_eviction_tests {
         let raw = build_session_pmi_table(&toks);
         assert_eq!(raw.len(), DF_PMI_SLOT_BYTES);
 
-        let lookup = |key: u64| -> f32 {
+        let lookup = |raw: &[u8], key: u64| -> f32 {
             let h = df_pmi_mix64(key);
             let want_tag = {
                 let t = h & !0xFFFFu64;
@@ -4824,12 +5136,67 @@ mod prefix_eviction_tests {
             0.0
         };
 
-        let pmi3 = lookup(df_pmi_trigram_key(101, 202, 303));
-        let pmi2 = lookup(df_pmi_bigram_key(202, 303));
-        let unseen = lookup(df_pmi_trigram_key(999, 888, 777));
+        let pmi3 = lookup(&raw, df_pmi_trigram_key(101, 202, 303));
+        let pmi2 = lookup(&raw, df_pmi_bigram_key(202, 303));
+        let unseen = lookup(&raw, df_pmi_trigram_key(999, 888, 777));
         assert!(pmi3 > 1.0, "expected strong trigram PMI, got {pmi3}");
         assert!(pmi2 > 1.0, "expected strong bigram PMI, got {pmi2}");
         assert_eq!(unseen, 0.0);
+
+        // On >16K prompts, head-2K + tail-14K windowing must retain head system/tool trigrams AND
+        // boost `tool_templates` even when the middle 20K tokens are unrelated filler.
+        let mut long_toks = Vec::with_capacity(24_000);
+        for _ in 0..4 {
+            long_toks.extend_from_slice(&[501, 502, 503, 504]);
+        }
+        for i in 0..23_984u32 {
+            long_toks.push(10_000 + (i % 15_000));
+        }
+        let tpl = vec![vec![601, 602, 603, 604]];
+        let long_raw = build_session_pmi_table_with_templates(&long_toks, &tpl);
+        assert!(
+            lookup(&long_raw, df_pmi_trigram_key(501, 502, 503)) > 1.0,
+            "head-2K system trigram must survive >16K windowing"
+        );
+        assert!(
+            lookup(&long_raw, df_pmi_trigram_key(601, 602, 603)) > 1.0,
+            "tool_template trigram must be indexed"
+        );
+
+        // Under >MAX_INSERT candidate pressure, a high-PMI domain trigram (cnt=3, pmi~3.0)
+        // must outrank ubiquitous low-PMI filler bigrams via MI-mass (`cnt * q8`) ranking.
+        let mut crowded = Vec::with_capacity(14_000);
+        for g in 0u32..3_200 {
+            // 3,200 distinct pairs repeated 3x each (with shared frequent token 77 -> low PMI)
+            let a = 77u32;
+            let b = 20_000 + g;
+            crowded.extend_from_slice(&[a, b, a, b, a, b]);
+        }
+        // Rare, ultra-high-PMI domain trigram repeated 3x among 19K tokens.
+        for _ in 0..3 {
+            crowded.extend_from_slice(&[88_001, 88_002, 88_003]);
+        }
+        let crowded_raw = build_session_pmi_table(&crowded);
+        assert!(
+            lookup(&crowded_raw, df_pmi_trigram_key(88_001, 88_002, 88_003)) > 2.0,
+            "high-PMI domain trigram must win MI-mass ranking under MAX_INSERT pressure"
+        );
+    }
+
+    #[test]
+    fn thinking_strip_512_min_delta_checkpoints_medium_multiturn_deltas() {
+        // Turn 2 (+1,200 tok after restored Turn 1 at 3,999, with stripped assistant reply < 512 tok):
+        // previously skipped `prompt - 1` at 2048, forcing Turn 3 to fall back to Turn 1!
+        let cps_t2 = plan_prefix_checkpoints_with_cap(true, 131_072, 3_999, 5_200, &[2_000, 4_150], 256);
+        assert_eq!(cps_t2, vec![5_199]);
+
+        // Turn 3 (+1,200 tok after Turn 2's 5,199 checkpoint): also checkpoints 6,399 cleanly.
+        let cps_t3 = plan_prefix_checkpoints_with_cap(true, 131_072, 5_199, 6_400, &[2_000, 5_350], 256);
+        assert_eq!(cps_t3, vec![6_399]);
+
+        // Tiny <512-tok follow-up skips intermediate pre-decode checkpointing.
+        let cps_tiny = plan_prefix_checkpoints_with_cap(true, 131_072, 5_199, 5_500, &[2_000, 5_300], 256);
+        assert!(cps_tiny.is_empty());
     }
 
     #[test]
@@ -4882,7 +5249,7 @@ mod prefix_eviction_tests {
                     continue;
                 }
                 let victim = if use_smart {
-                    pick_prefix_eviction_slot(&slots, now, &[])
+                    pick_prefix_eviction_slot(&slots, now, &[], 0)
                 } else {
                     slots
                         .iter()

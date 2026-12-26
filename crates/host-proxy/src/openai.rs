@@ -12,7 +12,8 @@ use inference::ipc::SamplingParams;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::scheduler::{ChatJob, JobEvent, PendingVision, SchedulerMsg};
+use crate::model_store::build_session_pmi_table_with_templates;
+use crate::scheduler::{ChatJob, JobEvent, PendingVision, SchedulerMsg, make_job_drafter};
 use crate::server::{
     ActiveRequestGuard, ServerState, peer_disconnected, unix_ts, write_error, write_json_response,
 };
@@ -678,6 +679,24 @@ fn prepare_chat_job(
 
     let tool_templates = build_tool_grammar_templates(req.tools.as_deref(), &state.tokenizer);
 
+    // Off-thread job prep (`v0.22.0`): build the per-request SuffixDrafter and initial DForkTree
+    // session PMI table on this HTTP thread so admission on the single GPU scheduler thread incurs
+    // zero 15-35 ms hash-table build / rehash bubbles while other slots are streaming decode.
+    let is_glimmer = state.model.engine_kind() == inference::ipc::EngineKind::Glimmer;
+    let drafter = make_job_drafter(
+        &prompt_tokens,
+        tool_templates.clone(),
+        max_tokens,
+        state.digit0,
+        state.host_draft_enabled,
+        is_glimmer,
+    );
+    let initial_pmi_table = if is_glimmer && state.model.spec_draft_len() > 0 {
+        Some(build_session_pmi_table_with_templates(&prompt_tokens, &tool_templates))
+    } else {
+        None
+    };
+
     let meta = ChatMeta {
         req_id,
         created,
@@ -693,6 +712,8 @@ fn prepare_chat_job(
         vision: vision_payload,
         split_points,
         tool_templates,
+        drafter,
+        initial_pmi_table,
         max_tokens,
         sampling,
         seed,

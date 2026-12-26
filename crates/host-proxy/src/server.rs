@@ -89,6 +89,8 @@ pub struct ServerState {
     pub vision_enabled: bool,
     pub vision_backend: Option<VisionBackend>,
     pub vision_max_pixels: usize,
+    pub digit0: Option<u32>,
+    pub host_draft_enabled: bool,
     pub tokenizer: Tokenizer,
     pub job_tx: mpsc::Sender<SchedulerMsg>,
     pub shm: Arc<MappedShm>,

@@ -680,10 +680,14 @@ fn main() -> ExitCode {
                 let model = Arc::new(model);
                 let metrics = Arc::new(ProxyMetrics::default());
                 let digit0 = tokenizer.digit0_token_id();
+                let host_draft_enabled = std::env::var("CHAOS_HOST_DRAFT")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
                 let job_tx = server::spawn_gpu_scheduler(
                     Arc::clone(&model),
                     client,
                     digit0,
+                    host_draft_enabled,
                     Arc::clone(&metrics),
                 );
                 let default_sampling = default_sampling_for_dialect(tokenizer.dialect());
@@ -723,6 +727,8 @@ fn main() -> ExitCode {
                     vision_enabled,
                     vision_backend,
                     vision_max_pixels: cfg.vision_max_pixels,
+                    digit0,
+                    host_draft_enabled,
                     tokenizer,
                     job_tx,
                     shm: Arc::clone(&mapped),

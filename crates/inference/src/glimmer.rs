@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 18;
+pub const KERNEL_VERSION: u32 = 19;
 pub const NUM_KERNELS: usize = 57;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -1151,7 +1151,8 @@ pub struct PGlDfHiddenProjBf16 {
     pub num_slots: u32,
     pub hidden_size: u32,
     pub rank: u32,
-    pub _pad: u32,
+    pub lane_idx: u32,
+    pub dvl_hdr_ptr: u64,
 }
 
 #[repr(C)]
@@ -1166,6 +1167,9 @@ pub struct PGlDfPairScores {
     pub anchor_ptr: u64,
     pub num_slots: u32,
     pub rank: u32,
+    pub lane_idx: u32,
+    pub _pad: u32,
+    pub dvl_hdr_ptr: u64,
 }
 
 #[repr(C)]
@@ -1237,14 +1241,60 @@ pub const fn df_pmi_pack_entry(h: u64, pmi_q8: u16) -> u64 {
     safe_tag | (pmi_q8 as u64)
 }
 
+/// Closed-form truncated-geometric expected committed tokens `E[min(A, k)] = e * (1 - (1 - 1/e)^k)`
+/// for a lane with uncensored mean acceptance `ema` (`A >= 1`). Uses a pure multiply-chain (`no_std`).
+#[inline]
+pub fn expected_commit_geom(ema: f32, k: u32) -> f32 {
+    if k <= 1 {
+        return k as f32;
+    }
+    let e = ema.clamp(1.0, 24.0);
+    if e <= 1.0001 {
+        return 1.0;
+    }
+    let p = 1.0 - 1.0 / e;
+    let pk = match k {
+        8 => {
+            let p2 = p * p;
+            let p4 = p2 * p2;
+            p4 * p4
+        }
+        16 => {
+            let p2 = p * p;
+            let p4 = p2 * p2;
+            let p8 = p4 * p4;
+            p8 * p8
+        }
+        _ => {
+            let mut res = 1.0f32;
+            let mut base = p;
+            let mut exp = k;
+            while exp > 0 {
+                if (exp & 1) != 0 {
+                    res *= base;
+                }
+                base *= base;
+                exp >>= 1;
+            }
+            res
+        }
+    };
+    e * (1.0 - pk)
+}
+
 /// Closed-loop online speculative verification budget model (`LightSpec`, `arxiv:2612.17465`).
-/// Tracks measured GPU step-time EMAs for `B=32`, `B=48`, and `B=64` MB-DF16 verify shapes and
-/// picks the `Q_TILE=8` DVL layout maximizing `expected_committed_tokens / measured_gpu_ns`.
+/// Tracks separate measured GPU step-time EMAs for `L=3` (`B=32/48`) and `L=4` (`B=32/48/64`)
+/// MB-DF16 verify shapes, uses exact truncated-geometric `E[min(A, k)]`, and probes a near-tied
+/// runner-up bucket (`>= 90%` of winner) every 32 steps to keep timing EMAs calibrated.
 #[derive(Clone, Copy, Debug)]
 pub struct LightSpecCostModel {
-    pub b32_ns_ema: f32,
-    pub b48_ns_ema: f32,
-    pub b64_ns_ema: f32,
+    pub l3_b32_ns_ema: f32,
+    pub l3_b48_ns_ema: f32,
+    pub l4_b32_ns_ema: f32,
+    pub l4_b48_ns_ema: f32,
+    pub l4_b64_ns_ema: f32,
+    pub l3_steps: u32,
+    pub l4_steps: u32,
 }
 
 impl Default for LightSpecCostModel {
@@ -1255,54 +1305,73 @@ impl Default for LightSpecCostModel {
 
 impl LightSpecCostModel {
     pub const fn new() -> Self {
-        // Initial priors calibrated to GA102 RTX 3090 (375 W, mclk+1800 / gpc+195).
+        // Initial priors calibrated to GA102 RTX 3090 (375 W, mclk+1800 / gpc+195, CHGLKERN v19).
         Self {
-            b32_ns_ema: 34_000_000.0,
-            b48_ns_ema: 44_000_000.0,
-            b64_ns_ema: 50_000_000.0,
+            l3_b32_ns_ema: 35_000_000.0,
+            l3_b48_ns_ema: 41_000_000.0,
+            l4_b32_ns_ema: 37_000_000.0,
+            l4_b48_ns_ema: 42_000_000.0,
+            l4_b64_ns_ema: 47_000_000.0,
+            l3_steps: 0,
+            l4_steps: 0,
         }
     }
 
-    /// Update the measured GPU latency EMA for `total_b` (`<=32`, `33..=48`, or `>48`),
-    /// preserving monotonicity `b32 <= b48 <= b64`.
-    pub fn observe(&mut self, total_b: u32, dt_ns: u64) {
+    /// Update the measured GPU latency EMA for `(l_cnt, total_b)`,
+    /// preserving monotonicity `b32 <= b48 (<= b64)` within each `l_cnt` group.
+    pub fn observe(&mut self, l_cnt: usize, total_b: u32, dt_ns: u64) {
         if dt_ns < 5_000_000 || dt_ns > 500_000_000 {
             return;
         }
         let obs = dt_ns as f32;
         const ALPHA: f32 = 0.20;
-        if total_b <= 32 {
-            self.b32_ns_ema = (1.0 - ALPHA) * self.b32_ns_ema + ALPHA * obs;
-            if self.b48_ns_ema < self.b32_ns_ema {
-                self.b48_ns_ema = self.b32_ns_ema;
+        if l_cnt == 3 {
+            if total_b <= 32 {
+                self.l3_b32_ns_ema = (1.0 - ALPHA) * self.l3_b32_ns_ema + ALPHA * obs;
+                if self.l3_b48_ns_ema < self.l3_b32_ns_ema {
+                    self.l3_b48_ns_ema = self.l3_b32_ns_ema;
+                }
+            } else {
+                self.l3_b48_ns_ema = (1.0 - ALPHA) * self.l3_b48_ns_ema + ALPHA * obs;
+                if self.l3_b32_ns_ema > self.l3_b48_ns_ema {
+                    self.l3_b32_ns_ema = self.l3_b48_ns_ema;
+                }
             }
-            if self.b64_ns_ema < self.b48_ns_ema {
-                self.b64_ns_ema = self.b48_ns_ema;
-            }
-        } else if total_b <= 48 {
-            self.b48_ns_ema = (1.0 - ALPHA) * self.b48_ns_ema + ALPHA * obs;
-            if self.b48_ns_ema < self.b32_ns_ema {
-                self.b32_ns_ema = self.b48_ns_ema;
-            }
-            if self.b64_ns_ema < self.b48_ns_ema {
-                self.b64_ns_ema = self.b48_ns_ema;
-            }
-        } else {
-            self.b64_ns_ema = (1.0 - ALPHA) * self.b64_ns_ema + ALPHA * obs;
-            if self.b48_ns_ema > self.b64_ns_ema {
-                self.b48_ns_ema = self.b64_ns_ema;
-            }
-            if self.b32_ns_ema > self.b48_ns_ema {
-                self.b32_ns_ema = self.b48_ns_ema;
+        } else if l_cnt >= 4 {
+            if total_b <= 32 {
+                self.l4_b32_ns_ema = (1.0 - ALPHA) * self.l4_b32_ns_ema + ALPHA * obs;
+                if self.l4_b48_ns_ema < self.l4_b32_ns_ema {
+                    self.l4_b48_ns_ema = self.l4_b32_ns_ema;
+                }
+                if self.l4_b64_ns_ema < self.l4_b48_ns_ema {
+                    self.l4_b64_ns_ema = self.l4_b48_ns_ema;
+                }
+            } else if total_b <= 48 {
+                self.l4_b48_ns_ema = (1.0 - ALPHA) * self.l4_b48_ns_ema + ALPHA * obs;
+                if self.l4_b48_ns_ema < self.l4_b32_ns_ema {
+                    self.l4_b32_ns_ema = self.l4_b48_ns_ema;
+                }
+                if self.l4_b64_ns_ema < self.l4_b48_ns_ema {
+                    self.l4_b64_ns_ema = self.l4_b48_ns_ema;
+                }
+            } else {
+                self.l4_b64_ns_ema = (1.0 - ALPHA) * self.l4_b64_ns_ema + ALPHA * obs;
+                if self.l4_b48_ns_ema > self.l4_b64_ns_ema {
+                    self.l4_b48_ns_ema = self.l4_b64_ns_ema;
+                }
+                if self.l4_b32_ns_ema > self.l4_b48_ns_ema {
+                    self.l4_b32_ns_ema = self.l4_b48_ns_ema;
+                }
             }
         }
     }
 
-    /// Select the `Q_TILE=8`-aligned DVL layout maximizing `expected_committed_tokens / ns`:
+    /// Select the `Q_TILE=8`-aligned DVL layout maximizing `sum_i E[min(A_i, k_i)] / ns`:
     /// - `L <= 2`: always `full_width(L)` (`16 + 16 = 32` already fits `B=32`).
     /// - `L == 3`: compare `B=32` (`16+8+8`, highest-EMA lane gets 16) vs `B=48` (`16+16+16`).
     /// - `L == 4`: compare `B=32` (`8+8+8+8`) vs `B=48` (`16+16+8+8`, top-2 lanes get 16) vs `B=64` (`16*4`).
-    pub fn choose(&self, l_cnt: usize, acc_emas: &[f32; 4]) -> MbDvlLayout {
+    /// Every 32nd step for a given `L`, probes the runner-up bucket if within 10% of the winner.
+    pub fn choose(&mut self, l_cnt: usize, acc_emas: &[f32; 4]) -> MbDvlLayout {
         let l = l_cnt.clamp(1, 4);
         if l <= 2 {
             return MbDvlLayout::full_width(l);
@@ -1310,9 +1379,7 @@ impl LightSpecCostModel {
         let exp_toks = |lane_k: &[u32; 4]| -> f32 {
             let mut s = 0.0f32;
             for i in 0..l {
-                let k = lane_k[i] as f32;
-                let e = acc_emas[i].clamp(1.0, 16.0);
-                s += if e < k { e } else { k };
+                s += expected_commit_geom(acc_emas[i], lane_k[i]);
             }
             s
         };
@@ -1326,13 +1393,18 @@ impl LightSpecCostModel {
             let mut k32 = [8u32, 8, 8, 0];
             k32[hi] = 16;
             let k48 = [16u32, 16, 16, 0];
-            let v32 = exp_toks(&k32) / self.b32_ns_ema.max(1.0);
-            let v48 = exp_toks(&k48) / self.b48_ns_ema.max(1.0);
-            return if v48 > v32 {
-                MbDvlLayout::from_lane_k(3, k48)
+            let v32 = exp_toks(&k32) / self.l3_b32_ns_ema.max(1.0);
+            let v48 = exp_toks(&k48) / self.l3_b48_ns_ema.max(1.0);
+            self.l3_steps = self.l3_steps.wrapping_add(1);
+            let probe = (self.l3_steps & 31) == 0;
+            let pick = if v48 > v32 {
+                if probe && v32 >= 0.90 * v48 { k32 } else { k48 }
+            } else if probe && v48 >= 0.90 * v32 {
+                k48
             } else {
-                MbDvlLayout::from_lane_k(3, k32)
+                k32
             };
+            return MbDvlLayout::from_lane_k(3, pick);
         }
         // L == 4: rank indices by descending acceptance EMA.
         let mut order = [0usize, 1, 2, 3];
@@ -1349,16 +1421,27 @@ impl LightSpecCostModel {
         k48[order[1]] = 16;
         let k64 = [16u32, 16, 16, 16];
 
-        let v32 = exp_toks(&k32) / self.b32_ns_ema.max(1.0);
-        let v48 = exp_toks(&k48) / self.b48_ns_ema.max(1.0);
-        let v64 = exp_toks(&k64) / self.b64_ns_ema.max(1.0);
-        if v64 > v48 && v64 > v32 {
-            MbDvlLayout::from_lane_k(4, k64)
-        } else if v48 > v32 {
-            MbDvlLayout::from_lane_k(4, k48)
-        } else {
-            MbDvlLayout::from_lane_k(4, k32)
+        let v32 = exp_toks(&k32) / self.l4_b32_ns_ema.max(1.0);
+        let v48 = exp_toks(&k48) / self.l4_b48_ns_ema.max(1.0);
+        let v64 = exp_toks(&k64) / self.l4_b64_ns_ema.max(1.0);
+        let mut cands = [(v32, k32), (v48, k48), (v64, k64)];
+        if cands[1].0 > cands[0].0 {
+            cands.swap(0, 1);
         }
+        if cands[2].0 > cands[0].0 {
+            cands.swap(0, 2);
+        }
+        if cands[2].0 > cands[1].0 {
+            cands.swap(1, 2);
+        }
+        self.l4_steps = self.l4_steps.wrapping_add(1);
+        let probe = (self.l4_steps & 31) == 0;
+        let pick = if probe && cands[1].0 >= 0.90 * cands[0].0 {
+            cands[1].1
+        } else {
+            cands[0].1
+        };
+        MbDvlLayout::from_lane_k(4, pick)
     }
 }
 
@@ -1460,15 +1543,18 @@ impl MbDvlLayout {
     }
 }
 
-/// Ceiling-reactive acceptance EMA update: hitting the 8-token DVL cap immediately boosts the
-/// EMA above `DVL8_EMA_THRESH` so the next step expands to full 16 tokens with zero stranded gain.
+/// Memoryless geometric ceiling-aware acceptance EMA update: when a lane hits a truncated
+/// verify cap `k_i < 16`, substitute `E[A | A >= k_i] = k_i + max(ema - 1, 1)` so the EMA
+/// tracks the uncensored geometric mean without oscillation spikes.
 #[inline]
 pub fn update_df_acc_ema(ema: f32, acc: u32, k_i: u32) -> f32 {
-    if k_i < (DF_BLOCK_SIZE as u32) && acc >= k_i {
-        12.0
+    let obs = if k_i < (DF_BLOCK_SIZE as u32) && acc >= k_i {
+        let tail = if ema > 2.0 { ema - 1.0 } else { 1.0 };
+        ((k_i as f32) + tail).min(24.0)
     } else {
-        0.70 * ema + 0.30 * (acc as f32)
-    }
+        acc as f32
+    };
+    0.70 * ema + 0.30 * obs
 }
 
 #[repr(C)]
@@ -1508,6 +1594,7 @@ pub struct PGlKvCopy {
     pub dst: u64,
     pub src: u64,
     pub num_u32: u64,
+    pub dvl_hdr_ptr: u64,
 }
 
 #[repr(C)]
@@ -1788,6 +1875,14 @@ mod tests {
         assert!(size_of::<PGlDfQkRopeRing>() <= 128);
         assert!(size_of::<PGlDfWindowGqa>() <= 128);
         assert!(size_of::<PGlDfSelectWalk>() <= 128);
+        assert_eq!(size_of::<PGlKvCopy>(), 32);
+        assert_eq!(size_of::<PGlDfHiddenProjBf16>(), 48);
+        assert_eq!(size_of::<PGlDfPairScores>(), 80);
+        // Prefill Split-K=3 w_o/w_down partials (39 MiB) & g_df_commit_pf FP16 taps (32.5 MiB) fit in GATE_UP_OUT (78 MiB).
+        assert!(scratch::GATE_UP_OUT + (3 * GL_MAX_BATCH * HIDDEN_SIZE * 4) as u64 <= scratch::FFN_ACT);
+        assert!(scratch::GATE_UP_OUT + (GL_MAX_BATCH * 5 * HIDDEN_SIZE * 2) as u64 <= scratch::FFN_ACT);
+        // Decode Split-K=5 Nvfp4GemmMb64 dfh.fc partials (8.125 MiB) fit in DF_CTX (13 MiB).
+        assert!(scratch::DF_CTX + (5 * 64 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_X);
         assert!(size_of::<PGlMbVerGqa>() <= 128);
         assert!(size_of::<PGlGqaReduceGate>() <= 128);
         assert!(size_of::<PGlGqaVerSplitk>() <= 128);
@@ -1852,31 +1947,52 @@ mod tests {
     #[test]
     fn lightspec_closed_loop_dvl_picks_b32_b48_or_b64_by_measured_throughput() {
         let mut m = LightSpecCostModel::new();
-        // Low/moderate acceptance across all 4 lanes -> B=32 (8+8+8+8) wins easily.
-        let low4 = m.choose(4, &[5.5, 6.0, 5.0, 6.5]);
+        // Exact truncated-geometric expectation sanity (e=3.0 vs e=7.5).
+        let e3_k8 = expected_commit_geom(3.0, 8);
+        let e3_k16 = expected_commit_geom(3.0, 16);
+        assert!(e3_k8 > 2.85 && e3_k8 < 2.92);
+        assert!(e3_k16 > 2.98 && e3_k16 <= 3.0);
+        let e75_k8 = expected_commit_geom(7.5, 8);
+        let e75_k16 = expected_commit_geom(7.5, 16);
+        assert!(e75_k8 > 5.05 && e75_k8 < 5.18);
+        assert!(e75_k16 > 6.70 && e75_k16 < 6.80);
+
+        // Low acceptance (e=3.0 across all 4 lanes) -> B=32 (8+8+8+8) wins.
+        let low4 = m.choose(4, &[3.0, 3.0, 3.0, 3.0]);
         assert_eq!(low4.total_b, 32);
         assert_eq!(low4.lane_k, [8, 8, 8, 8]);
 
-        // Mixed 4way (2 high-accept think lanes at ~14 + 2 low-accept nothink lanes at ~4.5):
-        // B=48 (16+16+8+8) beats both B=32 (clips both think lanes) and B=64 (wastes 16 rows).
-        let mixed4 = m.choose(4, &[14.0, 4.5, 13.5, 4.5]);
+        // Mixed 4way ([7.5, 7.5, 3.0, 3.0]) -> B=48 (16+16+8+8) beats both B=32 and B=64.
+        let mixed4 = m.choose(4, &[7.5, 7.5, 3.0, 3.0]);
         assert_eq!(mixed4.total_b, 48);
-        assert_eq!(mixed4.lane_k, [16, 8, 16, 8]);
-        assert_eq!(mixed4.lane_base, [0, 16, 24, 40]);
+        assert_eq!(mixed4.lane_k, [16, 16, 8, 8]);
+        assert_eq!(mixed4.lane_base, [0, 16, 32, 40]);
 
-        // All 4 lanes high-accept (~14.5) -> B=64 wins.
-        let hi4 = m.choose(4, &[14.5, 14.0, 14.5, 14.0]);
+        // High acceptance across all 4 lanes (e=7.5) -> B=64 (16*4) wins (no Jensen lock-in!).
+        let hi4 = m.choose(4, &[7.5, 7.5, 7.5, 7.5]);
         assert_eq!(hi4.total_b, 64);
         assert_eq!(hi4.lane_k, [16, 16, 16, 16]);
 
-        // Online observation updates preserve monotonicity and shift decisions when B=64 is slow.
+        // Split L=3 vs L=4 EMAs: slow L=4 B=64 observations do not distort L=3 B=48 decisions.
         for _ in 0..10 {
-            m.observe(32, 30_000_000);
-            m.observe(48, 42_000_000);
-            m.observe(64, 70_000_000);
+            m.observe(4, 32, 30_000_000);
+            m.observe(4, 48, 42_000_000);
+            m.observe(4, 64, 70_000_000);
         }
-        assert!(m.b32_ns_ema <= m.b48_ns_ema && m.b48_ns_ema <= m.b64_ns_ema);
-        let adapted = m.choose(4, &[10.5, 10.5, 10.5, 10.5]);
-        assert_eq!(adapted.total_b, 32);
+        assert!(m.l4_b32_ns_ema <= m.l4_b48_ns_ema && m.l4_b48_ns_ema <= m.l4_b64_ns_ema);
+        assert_eq!(m.choose(4, &[7.5, 7.5, 7.5, 7.5]).total_b, 32);
+        assert_eq!(m.choose(3, &[7.5, 7.5, 7.5, 0.0]).total_b, 48);
+
+        // 1-in-32 exploration probe picks runner-up when within 10% of winner, not when >10% worse.
+        let mut p = LightSpecCostModel::new();
+        for step in 1..=31 {
+            let pick = p.choose(4, &[7.5, 7.5, 7.5, 7.5]);
+            assert_eq!(pick.total_b, 64, "step {step} should pick winner B=64");
+        }
+        // On step 32, B=48 is within ~1.6% of B=64 -> probe fires!
+        assert_eq!(p.choose(4, &[7.5, 7.5, 7.5, 7.5]).total_b, 48);
+        // When e=3.0, runner-up B=48 is >10% below B=32 -> probe stays on B=32!
+        p.l4_steps = 31;
+        assert_eq!(p.choose(4, &[3.0, 3.0, 3.0, 3.0]).total_b, 32);
     }
 }
