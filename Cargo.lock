@@ -67,6 +67,16 @@ version = "0.1.0"
 source = "git+https://github.com/sub-net/chaOS#9d15d7ade5ae981e05790a9f777184738386066d"
 dependencies = [
  "chaos-dma",
+ "chaos-drv-nvgsp",
+ "chaos-pci",
+]
+
+[[package]]
+name = "chaos-drv-nvgsp"
+version = "0.1.0"
+source = "git+https://github.com/sub-net/chaOS#9d15d7ade5ae981e05790a9f777184738386066d"
+dependencies = [
+ "chaos-dma",
  "chaos-pci",
 ]
 
