@@ -135,7 +135,7 @@ def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin: str, names: list[str
             continue
         if cur is None:
             continue
-        if re.search(r"\bCALL\.(ABS|REL)\b", line):
+        if re.search(r"\bCALL\.(ABS|REL(?!\.NOINC))\b", line):
             meta[cur]["has_call"] = True
         if re.search(r"\bBAR\.SYNC\b", line):
             meta[cur]["barriers"] = max(meta[cur]["barriers"], 1)

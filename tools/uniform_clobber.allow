@@ -1,0 +1,27 @@
+# Audited warp/CTA/grid-uniform branches that ptxas lowers to `@P* BRA`
+# in `kernels/glimmer_sm86.cu` (compiled with CUDA 12.9 `-arch=sm_86`).
+#
+# Every entry below was verified directly in `cuobjdump --dump-sass` to branch
+# solely on grid-uniform kernel parameters (`c[0x0][...]`), CTA-uniform
+# `SR_CTAID.X`, or a uniform predicate copied via `PLOP3.LUT P*, ..., UP*`,
+# so all 32 lanes of a warp always take the same side of the branch.
+#
+# Format: <kernel_name_regex> <comma-separated URn or *>
+
+# @0x250: c[0x0][0x1a0..1a4] != 0 (grid-uniform pointer); @0x8b0: P3 copied from UP1 via PLOP3.LUT
+k_gl_gqa_ver_splitk UR6,UR17,UR18
+
+# @0x6d0: c[0x0][0x1a4] > -1 (grid-uniform parameter)
+k_gl_nvfp4_gemm_mb64 UR4
+
+# @0x670: c[0x0][0x1a4] > -1 (grid-uniform parameter)
+k_gl_nvfp4_gemm_pf UR4
+
+# @0x0d0: c[0x0][0x1b8] > 1; @0x31e0: c[0x0][0x1b4] != 3 (grid-uniform parameters)
+k_gl_post_norm_add_pre_norm UR5
+
+# @0x210: SR_CTAID.X >= min(batch, 64) (CTA-uniform across all threads in block)
+k_gl_q2_quant_x UR4
+
+# @0x120: c[0x0][0x194] != 2 (grid-uniform parameter)
+k_gl_swiglu_quant_nvfp4 UR4
