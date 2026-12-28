@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 20;
+pub const KERNEL_VERSION: u32 = 21;
 pub const NUM_KERNELS: usize = 57;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -1909,6 +1909,11 @@ mod tests {
         assert!(scratch::SAMPLE_IDS + (GL_MAX_SAMPLE_BATCH * (LM_HEAD_GRID as usize) * 4 * 4) as u64 <= scratch::DF_TAPS);
         assert!(scratch::ACT_NVFP4_DATA + (GL_MAX_BATCH * 5 * HIDDEN_SIZE / 2) as u64 <= scratch::ACT_NVFP4_SC);
         assert!(scratch::ACT_NVFP4_SC + (GL_MAX_BATCH * 5 * HIDDEN_SIZE / 16) as u64 <= scratch::ACT_NVFP4_S2);
+        // Per-layer-amax W4A16 dfh.fc (CHGLKERN v21): 5*512 s2 floats in ACT_NVFP4_S2,
+        // 32.5 MiB prefill FP16 taps in FFN_ACT (39 MiB), 65 MiB Split-K=5 partials in GATE_UP_OUT (78 MiB).
+        assert!(scratch::ACT_NVFP4_S2 + (GL_MAX_BATCH * 5 * 4) as u64 <= scratch::QKVG_OUT);
+        assert!(scratch::FFN_ACT + (GL_MAX_BATCH * 5 * HIDDEN_SIZE * 2) as u64 <= scratch::SPLITK_PARTIAL);
+        assert!(scratch::GATE_UP_OUT + (5 * GL_MAX_BATCH * HIDDEN_SIZE * 4) as u64 <= scratch::FFN_ACT);
         assert!(scratch::DF_PMI_TABLE + (DF_PMI_SLOTS * DF_PMI_SLOT_BYTES) as u64 <= scratch::ARENA_BYTES);
         assert!(scratch::DF_X + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_XN);
         assert!(scratch::DF_XN + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_CONV_COEFF);
