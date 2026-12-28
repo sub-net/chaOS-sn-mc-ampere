@@ -462,6 +462,7 @@ fn try_boot_gsp(
         sys_info,
         abi,
         fw_version_major,
+        fw_version: fw_ver_str,
     };
     let mut sink = ctx.log_writer();
     // Tensor-Core rate unlock: opens `FEAT_OVR_PLM`/`WPR_CFG_PLM` from the SEC2
