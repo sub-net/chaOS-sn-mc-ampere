@@ -458,6 +458,21 @@ fn try_boot_gsp(
         abi,
     };
     let mut sink = ctx.log_writer();
+    // Tensor-Core rate unlock: opens `FEAT_OVR_PLM`/`WPR_CFG_PLM` from the SEC2
+    // `booter_load` signature image, then writes `SS0`/`SS1`. It fails closed (and
+    // performs no MMIO writes) unless the staged booter is the pinned GA102
+    // `610.43.03` image, so a stock 620 booter boots exactly as before.
+    match chaos::ga102::tensor_unlock::unlock_ga102(
+        ecam,
+        gpu.pci.addr,
+        bar0,
+        &mut ctx.dma,
+        &staged,
+        &mut sink,
+    ) {
+        Ok(()) => kprintln!("[unlock] Tensor-Core full-rate unlock applied"),
+        Err(err) => kprintln!("[unlock] not applied: {:?}", err),
+    }
     match gsp::boot_gsp_rm(
         ecam,
         gpu.pci.addr,
