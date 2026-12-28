@@ -445,6 +445,11 @@ fn try_boot_gsp(
         blobs.external_bindata.map_or(0, |b| b.len()),
     );
 
+    let fw_version_major = fw_ver_str
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u16>().ok())
+        .unwrap_or(0);
     let staged = StagedFirmware {
         gsp_elf_image,
         gsp_signature,
@@ -456,6 +461,7 @@ fn try_boot_gsp(
         fb_size_bytes,
         sys_info,
         abi,
+        fw_version_major,
     };
     let mut sink = ctx.log_writer();
     // Tensor-Core rate unlock: opens `FEAT_OVR_PLM`/`WPR_CFG_PLM` from the SEC2
