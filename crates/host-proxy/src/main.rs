@@ -693,7 +693,7 @@ fn main() -> ExitCode {
                 let default_sampling = default_sampling_for_dialect(tokenizer.dialect());
                 let max_gen_tokens = env_u32("CHAOS_MAX_GEN_TOKENS", 65_536).clamp(1, 131_072);
                 let default_max_tokens = env_u32("CHAOS_DEFAULT_MAX_TOKENS", 16_384).clamp(1, max_gen_tokens);
-                let max_thinking_tokens = env_u32("CHAOS_MAX_THINKING_TOKENS", 16_384);
+                let max_thinking_tokens = env_u32("CHAOS_MAX_THINKING_TOKENS", 8_192);
                 let loop_guard_enabled = std::env::var("CHAOS_LOOP_GUARD")
                     .ok()
                     .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))

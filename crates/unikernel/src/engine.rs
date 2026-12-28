@@ -444,8 +444,10 @@ impl ActiveEngine {
         bar1: Option<&MmioRegion>,
         lane_slots: &[u32],
         anchors: &[u32],
+        suffix_bulk: Option<&[u8; 256]>,
     ) -> Result<([u8; 4], [u32; 64], u64), ExecError> {
-        self.0.step_gl_mb_df16(bar0, bar1, lane_slots, anchors)
+        self.0
+            .step_gl_mb_df16(bar0, bar1, lane_slots, anchors, suffix_bulk)
     }
 
     pub fn upload_gl_pmi_table(

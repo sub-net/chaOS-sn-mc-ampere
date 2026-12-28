@@ -1842,11 +1842,27 @@ fn ipc_poll_loop(
                                         let off = 12 + li * 4;
                                         anchors[li] = u32::from_le_bytes(p[off..off + 4].try_into().unwrap());
                                     }
+                                    let suffix_bytes = if p.len() >= 16 + l_cnt * 4 {
+                                        let off = 12 + l_cnt * 4;
+                                        u32::from_le_bytes(p[off..off + 4].try_into().unwrap()) as usize
+                                    } else {
+                                        0
+                                    };
+                                    let mut suf_buf = [0u8; 256];
+                                    let suf_opt = if suffix_bytes == 256 {
+                                        shm_bulk_slice(shm, 256).map(|b| {
+                                            suf_buf.copy_from_slice(b);
+                                            &suf_buf
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     match eng.step_gl_mb_df16(
                                         bar0,
                                         bar1.as_ref(),
                                         &lane_slots[..l_cnt],
                                         &anchors[..l_cnt],
+                                        suf_opt,
                                     ) {
                                         Ok((accepts, toks, gpu_ns)) => {
                                             if let Some(bulk) = shm_bulk_slice_mut(shm, 256) {

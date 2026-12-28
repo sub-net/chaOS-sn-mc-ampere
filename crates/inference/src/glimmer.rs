@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 19;
+pub const KERNEL_VERSION: u32 = 20;
 pub const NUM_KERNELS: usize = 57;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -458,6 +458,10 @@ pub mod scratch {
     // Dedicated DFlash-2 draft-body row count (32 for L<=2, 48|64 for L=3..4) so DVL-32 verify
     // never truncates lanes 2..3 inside the 5-layer draft body (`v0.18.0`, CHGLKERN v15).
     pub const SCALAR_MB_DF_BODY_B: u64 = SCALARS + 6736; // u32     (32|48|64)
+    // Per-lane MB-DF16 host suffix + PMI slot metadata (`CHGLKERN` v20, 4 * 64 B = 256 B):
+    //   [li*16 + 0] = (slen & 0xFF) | (high_conf << 8) | ((slot_id & 3) << 16),
+    //   [li*16 + 1..16] = host suffix/numeric/grammar token IDs[0..15].
+    pub const SCALAR_MB_SUFFIX: u64 = SCALARS + 6752;    // u32[64] (6752..7008)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -473,8 +477,8 @@ pub mod scratch {
     pub const GATE_UP_OUT: u64 = 0x0590_0000;          // 78.0 MiB  [512, 39936] FP32 (fused Gate|Up)
     pub const FFN_ACT: u64 = 0x0A70_0000;              // 39.0 MiB  [512, 19968] FP32 (SiLU(Gate)*Up for W4A16 B=1)
     pub const SPLITK_PARTIAL: u64 = 0x0CE0_0000;       // 16.0 MiB  [16, 32, 32, 130] FP32 (GQA split-K partials)
-    pub const SAMPLE_VALS: u64 = 0x0DE0_0000;          // 64 KiB    [16, 680] FP32
-    pub const SAMPLE_IDS: u64 = 0x0DE1_0000;           // 64 KiB    [16, 680] u32
+    pub const SAMPLE_VALS: u64 = 0x0DE0_0000;          // 256 KiB   [16, 1024, 4] FP32 (top-4/CTA for trunc)
+    pub const SAMPLE_IDS: u64 = 0x0DE4_0000;           // 256 KiB   [16, 1024, 4] u32
 
     // DFlash-2 scratch buffers (sized for B <= 512 context commit, B_df = 32 dual-block ReAnchor draft)
     pub const DF_TAPS: u64 = 0x0DF0_0000;              // 65.0 MiB  [512, 5 * 6656 = 33280] FP32 target taps
@@ -993,8 +997,11 @@ pub struct PGlLmHeadSample2 {
     pub in_vals: u64,
     pub in_ids: u64,
     pub sample_cnt_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub samp_cfg_ptr: u64,
     pub grid_x: u32,
-    pub _pad: u32,
+    pub is_mb: u32,
 }
 
 #[repr(C)]
@@ -1187,6 +1194,8 @@ pub struct PGlDfSelectWalk {
     pub lane_idx: u32,     // lane index (0..3) when `dvl_hdr_ptr != 0`
     pub samp_cfg_ptr: u64,
     pub dvl_hdr_ptr: u64,  // optional SCALAR_MB_DVL_HDR (0 = standard single-lane walk)
+    pub pmi_table_ptr: u64,   // optional DF_PMI_TABLE base (0 = PMI disabled)
+    pub suffix_meta_ptr: u64, // optional per-lane [len|flags|(slot<<16), tok0..tok14]
 }
 
 /// DScale (`arxiv:2609.37532`) + CoRe-Draft (`arxiv:2612.06332`) dynamic verify-length layout
@@ -1861,6 +1870,7 @@ mod tests {
         assert!(size_of::<PGlDfConv2Apply>() <= 128);
         assert!(size_of::<PGlDfConv2PostAddNorm>() <= 128);
         assert!(size_of::<PGlLmHeadSample1>() <= 128);
+        assert!(size_of::<PGlLmHeadSample2>() <= 128);
         assert!(size_of::<PGlMbLmHeadSample1>() <= 128);
         assert!(size_of::<PGlVisInitMeta>() <= 128);
         assert!(size_of::<PGlVisBf16Gemm>() <= 128);
@@ -1894,6 +1904,11 @@ mod tests {
         assert!(scratch::SCALAR_MB_DF_Q2_CNT_HI + 4 <= scratch::EMBED_BF16);
         assert!(scratch::SCALAR_MB_DVL_HDR + 48 <= scratch::EMBED_BF16);
         assert!(scratch::SCALAR_MB_DF_BODY_B + 4 <= scratch::EMBED_BF16);
+        assert!(scratch::SCALAR_MB_SUFFIX + 256 <= scratch::EMBED_BF16);
+        assert!(scratch::SAMPLE_VALS + (GL_MAX_SAMPLE_BATCH * (LM_HEAD_GRID as usize) * 4 * 4) as u64 <= scratch::SAMPLE_IDS);
+        assert!(scratch::SAMPLE_IDS + (GL_MAX_SAMPLE_BATCH * (LM_HEAD_GRID as usize) * 4 * 4) as u64 <= scratch::DF_TAPS);
+        assert!(scratch::ACT_NVFP4_DATA + (GL_MAX_BATCH * 5 * HIDDEN_SIZE / 2) as u64 <= scratch::ACT_NVFP4_SC);
+        assert!(scratch::ACT_NVFP4_SC + (GL_MAX_BATCH * 5 * HIDDEN_SIZE / 16) as u64 <= scratch::ACT_NVFP4_S2);
         assert!(scratch::DF_PMI_TABLE + (DF_PMI_SLOTS * DF_PMI_SLOT_BYTES) as u64 <= scratch::ARENA_BYTES);
         assert!(scratch::DF_X + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_XN);
         assert!(scratch::DF_XN + (32 * HIDDEN_SIZE * 4) as u64 <= scratch::DF_CONV_COEFF);

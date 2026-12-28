@@ -519,17 +519,12 @@ fn select_waiting_admission_index(
 }
 
 /// Number of `Case B` decode rounds to run after a `B0` prefill step that took `dt_ns` while
-/// decoders are streaming: `< 210 ms` keeps 1:1 alternation; heavier steps yield 2..=3 rounds,
-/// except when a lone `L=1` decoder is blocking `>= 2` prefillers (cap at 1 round so prefillers
-/// ramp continuous batching from `L=1` -> `L=3..4` faster while keeping ~20 tok/s stream).
+/// decoders are streaming: `< 210 ms` keeps 1:1 alternation; heavier steps yield 2..=3 rounds so
+/// active solo (`L=1`) decoders stay at full wall speed (~40 tok/s) and clear slots cleanly
+/// without spiraling into congestion-collapsed multi-batch queues.
 #[inline]
-fn b0_cooldown_for_load(dt_ns: u64, n_decoders: usize, n_prefillers: usize) -> u32 {
-    let base = ((dt_ns / B0_COOLDOWN_UNIT_NS) as u32).clamp(1, 3);
-    if n_decoders == 1 && n_prefillers >= 2 {
-        1
-    } else {
-        base
-    }
+fn b0_cooldown_for_load(dt_ns: u64, _n_decoders: usize, _n_prefillers: usize) -> u32 {
+    ((dt_ns / B0_COOLDOWN_UNIT_NS) as u32).clamp(1, 3)
 }
 
 /// Choose the next prefilling slot index from `(index, remaining_tokens)` pairs.
@@ -1925,7 +1920,7 @@ impl Scheduler {
             if selected.len() == 1 {
                 let idx = selected[0];
                 let (sid, last_tok, rem, head) = {
-                    let aj = &self.active[idx];
+                    let aj = &mut self.active[idx];
                     let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
                     let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
                     let head = aj.slot_max_seq.saturating_sub(aj.committed_tokens.len() + 1);
@@ -1967,7 +1962,40 @@ impl Scheduler {
                     }
                 }
             }
-            if let Ok((lane_results, dt_ns)) = self.client.step_gl_mb_df16(&lanes) {
+            let mut mb_suf_bufs = [[0u32; 24]; 4];
+            let mut mb_suf_lens = [0usize; 4];
+            let mut mb_suf_high = [false; 4];
+            if self.host_draft_enabled {
+                for (bi, &idx) in selected.iter().enumerate().take(4) {
+                    let anchor_tok = lanes[bi].3;
+                    let aj = &mut self.active[idx];
+                    let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
+                    let head = aj.slot_max_seq.saturating_sub(aj.committed_tokens.len() + 1);
+                    let max_host_k = rem.min(16).min(head).saturating_sub(1).min(15);
+                    if max_host_k >= 4 {
+                        let (k, src) = aj.drafter.propose_after(
+                            &[anchor_tok],
+                            max_host_k,
+                            &mut mb_suf_bufs[bi],
+                        );
+                        if k >= 4 {
+                            mb_suf_lens[bi] = k.min(15);
+                            mb_suf_high[bi] =
+                                matches!(src, DraftSource::Numeric | DraftSource::Grammar);
+                        }
+                    }
+                }
+            }
+            let suffix_lanes: [(&[u32], bool); 4] = [
+                (&mb_suf_bufs[0][..mb_suf_lens[0]], mb_suf_high[0]),
+                (&mb_suf_bufs[1][..mb_suf_lens[1]], mb_suf_high[1]),
+                (&mb_suf_bufs[2][..mb_suf_lens[2]], mb_suf_high[2]),
+                (&mb_suf_bufs[3][..mb_suf_lens[3]], mb_suf_high[3]),
+            ];
+            if let Ok((lane_results, dt_ns)) = self
+                .client
+                .step_gl_mb_df16(&lanes, &suffix_lanes[..selected.len()])
+            {
                 let per_lane_ns = dt_ns / (selected.len() as u64).max(1);
                 let mut outcomes = vec![None; self.active.len()];
                 for (bi, &idx) in selected.iter().enumerate() {
@@ -2225,10 +2253,10 @@ mod tests {
         assert_eq!(b0_cooldown_for_load(220_000_000, 2, 1), 2);
         assert_eq!(b0_cooldown_for_load(330_000_000, 2, 1), 3);
         assert_eq!(b0_cooldown_for_load(500_000_000, 3, 1), 3);
-        // When a single L=1 decoder blocks >=2 prefillers, cap cooldown at 1 to ramp batching.
-        assert_eq!(b0_cooldown_for_load(330_000_000, 1, 2), 1);
-        assert_eq!(b0_cooldown_for_load(500_000_000, 1, 3), 1);
-        // With 1 decoder and only 1 prefiller, preserve normal 3-round cooldown.
+        // Solo L=1 decoder keeps full cooldown even with >=2 prefillers so it finishes at ~40 tok/s
+        // instead of stalling into congestion-collapsed multi-batch queues (#35).
+        assert_eq!(b0_cooldown_for_load(330_000_000, 1, 2), 3);
+        assert_eq!(b0_cooldown_for_load(500_000_000, 1, 3), 3);
         assert_eq!(b0_cooldown_for_load(330_000_000, 1, 1), 3);
     }
 

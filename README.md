@@ -84,9 +84,9 @@ Startup environment variables apply automatically on boot and reattach:
 - Host prefix cache: `CHAOS_HOST_CACHE_MIB`, `CHAOS_PREFIX_PARK_IDLE_SECS`, `CHAOS_PREFIX_PARK_KEEP_VRAM`.
 - Generation limits and loop guard: `CHAOS_MAX_GEN_TOKENS` (default `65536`), `CHAOS_DEFAULT_MAX_TOKENS` (default `16384`), `CHAOS_MAX_THINKING_TOKENS` (default `16384`), `CHAOS_LOOP_GUARD`.
 
-## Kernel and Driver Verification (`v0.22.0`)
+## Kernel and Driver Verification (`v0.23.0`)
 
-- **`57 / 57` `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v19, `1,693,952 B`, `0` stack, `0` spills, `0` `CALL.ABS`, `0` `cmem[2]`, smem `<= 49,152 B`). Includes 2-stage `BK=64` 100% `cp.async` GEMMs, 2-stage `49,152 B` GQA KV pipelines, W4A16 `dfh.fc`, and LightSpec DVL packing.
+- **`57 / 57` `sm_86` kernels (`kernels/glimmer_sm86.cu`):** compiled with CUDA (`CHGLKERN` v20, `1,737,216 B`, `0` stack, `0` spills, `0` `CALL.ABS`, `0` `cmem[2]`, smem `<= 49,152 B`). Restores per-16-element NVFP4 FP32-accum `dfh.fc`, adds top-`k`/min-`p`/top-`p` truncation to `sample1`/`sample2` and draft `mode=2` screening, and wires Session PMI + host suffix grafting into multi-batch `k_gl_df_select_walk`.
 - **NVFP4 GEMM parity (vs FP64 CPU):** W4A16 prefill (`BM=128, BN=128, BK=32`, 3-stage `cp.async`, `Split-K=3`/`2` on `w_o` and `w_down`) hits `rel_l2 = 5.99e-04` to `6.47e-04`. W4A16 `B=16` (`2`-stage `49,152 B` smem, 128-byte epilogue) hits `rel_l2 = 6.33e-04` to `6.47e-04`. `blockIdx.z`-tiled `Nvfp4GemmN64` FP32-acc on un-normed layer-49 `DF_TAPS` hits `rel_l2 < 1e-4`.
 - **Attention, tree drafter, and LM head parity:** `Q_TILE=8` shared-KV FA2 (`rel_l2 = 3.40e-03`) and Split-K FlashDecoding (`8`-split SWA `3.40e-03`, `32`-split Global MpFA QK4V8 WHT-16 `4.15e-08`). GA102 `B=16` Bayes-Optimal Adaptive Tree (with Host Suffix Grafting, Zero Entropy Spec, and `TreeKvCompact`) matches exactly. Basalt Q2 `B=16` LM head ranks `#1`.
 - **`chaos-drv-ga102` (`chaOS`):** `28/28` unit tests pass. They cover VBIOS PROM, `FWSEC-FRTS`, SEC2 booters, and R620/R580 GSP-RM. They also cover 5-level MMU V2, CE `0xC7B5`, Compute `0xC7C0` QMD v3.0, GR0 `0xC797`, R620 clocks, `CONTINUATION_RECORD` (`0x47`), Speed-Select, and RUSD telemetry.
@@ -112,6 +112,7 @@ Startup environment variables apply automatically on boot and reattach:
 16. **Stage 15 (done, `v0.20.0`):** Added delta-only DDR5 prefix parking (`-69%` DMA bytes), LightSpec `B=32/48/64` DVL (`266.6 tok/s` `4way`), and DForkTree session PMI (`191.6 tok/s` `think-200`).
 17. **Stage 16 (done, `v0.21.0`):** Added zero-copy shared-base delta DDR5 storage (`Arc<Vec<u8>>`), restored FP32 `GATE_UP_OUT`, and tuned `ORAS_MAX_BYPASS=1`. Refined DForkTree session PMI (`cnt>=2`, `0.20`/`0.40`, no `-0.48` penalty, `CHGLKERN` v18).
 18. **Stage 17 (done, `v0.22.0`):** Shipped 2-stage `BK=64` 100% `cp.async` GEMMs and `Split-K=3` `w_o`/`w_down` into `GATE_UP_OUT` (`CHGLKERN` v19). Added W4A16 `dfh.fc` with row-`amax` scaling, 2-stage `49,152 B` GQA KV pipelines, 2-CTA/SM FP16 `df_window_gqa`, and top-32 greedy rescore. Added truncated-geometric `LightSpec`, trimmed DVL draft Q2/selector, and multi-segment zero-copy delta DDR5 with a 3-class park pool. Added fused Glimmer final-chunk prefill+sample, an ORAS pinned-system fix, and off-thread drafter/PMI prep.
+19. **Stage 18 (done, `v0.23.0`):** Fixed 8-stream `df2_acc` regression (`#35`) and Glimmer 1.5 sampling truncation (`#34`, `CHGLKERN` v20). Removed the `L=1` solo cooldown cap in `b0_cooldown_for_load`, restored per-16-element NVFP4 FP32-accum `dfh.fc` across prefill/solo/MB commit, wired Session PMI + per-lane host suffix grafting into `step_gl_mb_df16` (`k_gl_df_select_walk`), implemented `top_k`/`min_p`/`top_p` truncation in `k_gl_lm_head_sample1_nvfp4` / `k_gl_mb_lm_head_sample1_nvfp4` / `k_gl_lm_head_sample2` and draft `mode=2` screening, and lowered default `CHAOS_MAX_THINKING_TOKENS` to `8192`.
 
 ## License
 

@@ -2517,10 +2517,13 @@ impl ShmClient {
     /// Multi-slot DFlash-2 (`block_size=16`) speculative decode (`1 <= L <= 4` slots in 1 RPC)
     /// for Meta Muse-Glimmer-1.5-30B-NVFP4.
     /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok)`.
+    /// Optional `suffix_lanes` supplies per-lane `(suffix_tokens, high_conf)` proposals for
+    /// on-GPU linear suffix grafting alongside Session PMI (`CHGLKERN` v20).
     #[allow(clippy::type_complexity)]
     pub fn step_gl_mb_df16(
         &mut self,
         lanes: &[(u32, u32, u32, u32)],
+        suffix_lanes: &[(&[u32], bool)],
     ) -> Result<(Vec<(Vec<u32>, u32, u32)>, u64), String> {
         let l_cnt = lanes.len();
         if !(1..=4).contains(&l_cnt) {
@@ -2530,6 +2533,29 @@ impl ShmClient {
         for (li, &(sid, _, _, _)) in lanes.iter().enumerate() {
             packed_slots |= (sid & 0xFF) << (li * 8);
         }
+        let mut has_suffix = false;
+        let mut suf_buf = [0u8; 256];
+        for (li, &(sid, _, _, _)) in lanes.iter().enumerate() {
+            let (toks, high_conf) = suffix_lanes.get(li).copied().unwrap_or((&[], false));
+            let slen = toks.len().min(15);
+            if slen >= 4 {
+                has_suffix = true;
+            }
+            let off = li * 64;
+            let hdr = (slen as u32)
+                | (if high_conf { 0x100u32 } else { 0u32 })
+                | ((sid & 3) << 16);
+            suf_buf[off..off + 4].copy_from_slice(&hdr.to_le_bytes());
+            for (k, &tk) in toks[..slen].iter().enumerate() {
+                suf_buf[off + 4 + k * 4..off + 8 + k * 4].copy_from_slice(&tk.to_le_bytes());
+            }
+        }
+        let suffix_bytes = if has_suffix {
+            self.bulk_slice_mut(256).copy_from_slice(&suf_buf);
+            256u32
+        } else {
+            0u32
+        };
         let mut dp = PayloadWriter::new();
         dp.u32(l_cnt as u32)
             .u32(inference::ipc::STEP_MODE_GL_MB_DF16)
@@ -2537,6 +2563,7 @@ impl ShmClient {
         for &(_, _, _, anchor_tok) in lanes {
             dp.u32(anchor_tok);
         }
+        dp.u32(suffix_bytes);
         let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
         let rp = ReplySlice(resp.payload_slice());
         if rp.len() < 12 {

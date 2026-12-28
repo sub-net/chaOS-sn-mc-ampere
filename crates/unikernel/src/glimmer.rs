@@ -1735,8 +1735,26 @@ impl GlimmerEngine {
                 in_vals: sb + scratch::SAMPLE_VALS,
                 in_ids: sb + scratch::SAMPLE_IDS,
                 sample_cnt_ptr: if is_mb { batch_ptr } else { sb + scratch::SCALAR_SAMPLE_CNT },
+                inv_temp_ptr: sb
+                    + if is_mb {
+                        scratch::SCALAR_SLOT_INV_TEMP
+                    } else {
+                        scratch::SCALAR_INV_TEMP
+                    },
+                seed_ptr: sb
+                    + if is_mb {
+                        scratch::SCALAR_SLOT_SEED
+                    } else {
+                        scratch::SCALAR_SEED
+                    },
+                samp_cfg_ptr: sb
+                    + if is_mb {
+                        scratch::SCALAR_SLOT_SAMP_CFG
+                    } else {
+                        scratch::SCALAR_SAMP_CFG
+                    },
                 grid_x: LM_HEAD_GRID,
-                _pad: 0,
+                is_mb: u32::from(is_mb),
             },
             true,
         )
@@ -1863,40 +1881,34 @@ impl GlimmerEngine {
         let dfh = &hdr.dflash2;
         let taps_k = (HIDDEN_SIZE * 5) as u32;
 
-        const DF_X_F16_FLAG: u32 = 0x8000_0000;
-        // Row-amax-normalized FP16 (`x * (0.25 / amax)`, `out_s2[r] = amax`) keeps every K=128
-        // FP16-acc partial <= 672 << 65,504 even on un-normed layer-49 DF_TAPS outliers.
-        // Prefill (B<=512 -> 32.5 MiB FP16) stages in dead GATE_UP_OUT (78 MiB); decode (B<=16 -> 1 MiB) uses ACT_NVFP4_DATA.
-        let fc_x_va = if use_pf_gemm {
-            sb + scratch::GATE_UP_OUT
-        } else {
-            sb + scratch::ACT_NVFP4_DATA
-        };
+        // Per-16-element NVFP4 (`QuantNvfp4` + FP32-accum `Nvfp4GemmN64`) preserves exact
+        // dynamic range across all 5 concatenated tap layers [1, 13, 25, 37, 49], preventing
+        // layer-49 outliers from underflowing layer-1/13/25 activations into FP16 subnormals.
         self.push_k(
             GlKernelId::QuantNvfp4,
             [max_b, 1, 1],
             [256, 1, 1],
             &PGlQuantNvfp4 {
-                out_data: fc_x_va,
-                out_scales: 0,
+                out_data: sb + scratch::ACT_NVFP4_DATA,
+                out_scales: sb + scratch::ACT_NVFP4_SC,
                 out_s2: sb + scratch::ACT_NVFP4_S2,
                 x_f32: taps_va,
                 batch_ptr,
                 k_in: taps_k,
-                x_stride: taps_k | DF_X_F16_FLAG,
+                x_stride: taps_k,
                 src_idx_ptr: 0,
             },
             first_pdl_wait,
         )?;
         let (fc_sk, fc_sk_stride) = if use_pf_gemm {
             self.push_k(
-                GlKernelId::Nvfp4GemmPf,
-                [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(128), 1],
+                GlKernelId::Nvfp4GemmN64,
+                [(HIDDEN_SIZE as u32).div_ceil(64), 1, max_b.div_ceil(16)],
                 [256, 1, 1],
                 &PGlNvfp4Gemm {
                     out_f32: sb + scratch::DF_CTX,
-                    x_data: fc_x_va,
-                    x_scales: 0,
+                    x_data: sb + scratch::ACT_NVFP4_DATA,
+                    x_scales: sb + scratch::ACT_NVFP4_SC,
                     x_s2: sb + scratch::ACT_NVFP4_S2,
                     w_data: wb + dfh.fc_data,
                     w_scales: wb + dfh.fc_scale,
@@ -1904,21 +1916,21 @@ impl GlimmerEngine {
                     n_out: HIDDEN_SIZE as u32,
                     k_in: taps_k,
                     w_s2: dfh.fc_s2,
-                    out_stride: (HIDDEN_SIZE as u32) | DF_X_F16_FLAG,
+                    out_stride: HIDDEN_SIZE as u32,
                 },
                 true,
             )?;
             (1u32, 0u32)
         } else {
-            // Decode B<=16: W4A16 Nvfp4GemmMb64 Split-K=5 (520 CTAs, 8.125 MiB partials <= 13 MiB DF_CTX)
+            let m_tiles = max_b.div_ceil(16);
             self.push_k(
-                GlKernelId::Nvfp4GemmMb64,
-                [(HIDDEN_SIZE as u32).div_ceil(64), 1, 5],
-                [128, 1, 1],
+                GlKernelId::Nvfp4GemmN64,
+                [(HIDDEN_SIZE as u32).div_ceil(64), 5, m_tiles],
+                [256, 1, 1],
                 &PGlNvfp4Gemm {
                     out_f32: sb + scratch::DF_CTX,
-                    x_data: fc_x_va,
-                    x_scales: 0,
+                    x_data: sb + scratch::ACT_NVFP4_DATA,
+                    x_scales: sb + scratch::ACT_NVFP4_SC,
                     x_s2: sb + scratch::ACT_NVFP4_S2,
                     w_data: wb + dfh.fc_data,
                     w_scales: wb + dfh.fc_scale,
@@ -1926,11 +1938,11 @@ impl GlimmerEngine {
                     n_out: HIDDEN_SIZE as u32,
                     k_in: taps_k,
                     w_s2: dfh.fc_s2,
-                    out_stride: (HIDDEN_SIZE as u32) | DF_X_F16_FLAG,
+                    out_stride: HIDDEN_SIZE as u32,
                 },
                 true,
             )?;
-            (5u32, (64 * HIDDEN_SIZE) as u32)
+            (5u32, m_tiles * 16 * (HIDDEN_SIZE as u32))
         };
 
         // In-place hidden_norm on DF_CTX (+ fused Split-K=5 reduction in decode!)
@@ -2394,7 +2406,7 @@ impl GlimmerEngine {
                     mode: 2,
                     num_tiles: GL_Q2_TILES as u32,
                     grid_x: LM_HEAD_GRID,
-                    samp_cfg_ptr: 0,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -2421,7 +2433,7 @@ impl GlimmerEngine {
                     flags_grid: pack_gl_rescore_flags(DF_NUM_DRAFTS as u32, 0, 2, LM_HEAD_GRID),
                     vocab_size: VOCAB_SIZE as u32,
                     hidden_size: HIDDEN_SIZE as u32,
-                    samp_cfg_ptr: 0,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -2545,6 +2557,8 @@ impl GlimmerEngine {
                     lane_idx: 0,
                     samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                     dvl_hdr_ptr: 0,
+                    pmi_table_ptr: sb + scratch::DF_PMI_TABLE,
+                    suffix_meta_ptr: sb + scratch::SCALAR_SUFFIX_LEN,
                 },
                 true,
             )?;
@@ -3315,11 +3329,11 @@ impl GlimmerEngine {
     }
 
     /// Single-submit on-GPU multi-lane accept + batched DFlash-2 context commit across all L=2..4 lanes:
-    /// gathers accepted tap rows (`total <= 64`) as pre-scaled FP16 into `ACT_NVFP4_DATA`, reads `124.6 MiB`
-    /// `dfh.fc` ONCE (`Nvfp4GemmMb64` Split-K=5) and `5x 7.67 MiB` `w_qkv[4096..6144]` ONCE (`Nvfp4GemmMb64`),
-    /// then commits every token directly to its own slot's FP8 ring (`commit_only = 3`).
+    /// gathers accepted tap rows (`total <= 64`) as per-16-element NVFP4 into `ACT_NVFP4_DATA`/`SC`/`S2`,
+    /// reads `124.6 MiB` `dfh.fc` ONCE (`Nvfp4GemmN64` Split-K=5, FP32 acc) and `5x 7.67 MiB`
+    /// `w_qkv[4096..6144]` ONCE (`Nvfp4GemmMb64`), then commits every token directly to its own slot's
+    /// FP8 ring (`commit_only = 3`).
     fn record_mb_df_commit_all_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
-        const DF_X_F16_FLAG: u32 = 0x8000_0000;
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let dfh = &hdr.dflash2;
@@ -3356,24 +3370,24 @@ impl GlimmerEngine {
             [256, 1, 1],
             &PGlQuantNvfp4 {
                 out_data: sb + scratch::ACT_NVFP4_DATA,
-                out_scales: 0,
+                out_scales: sb + scratch::ACT_NVFP4_SC,
                 out_s2: sb + scratch::ACT_NVFP4_S2,
                 x_f32: sb + scratch::DF_TAPS,
                 batch_ptr: total_b_ptr,
                 k_in: taps_k,
-                x_stride: taps_k | DF_X_F16_FLAG,
+                x_stride: taps_k,
                 src_idx_ptr: sb + scratch::SCALAR_MB_COMMIT_SRC_ROW,
             },
             true,
         )?;
         self.push_k(
-            GlKernelId::Nvfp4GemmMb64,
-            [(HIDDEN_SIZE as u32).div_ceil(64), 1, 5],
-            [128, 1, 1],
+            GlKernelId::Nvfp4GemmN64,
+            [(HIDDEN_SIZE as u32).div_ceil(64), 5, max_b.div_ceil(16)],
+            [256, 1, 1],
             &PGlNvfp4Gemm {
                 out_f32: sb + scratch::DF_CTX,
                 x_data: sb + scratch::ACT_NVFP4_DATA,
-                x_scales: 0,
+                x_scales: sb + scratch::ACT_NVFP4_SC,
                 x_s2: sb + scratch::ACT_NVFP4_S2,
                 w_data: wb + dfh.fc_data,
                 w_scales: wb + dfh.fc_scale,
@@ -3381,7 +3395,7 @@ impl GlimmerEngine {
                 n_out: HIDDEN_SIZE as u32,
                 k_in: taps_k,
                 w_s2: dfh.fc_s2,
-                out_stride: (HIDDEN_SIZE as u32) | DF_X_F16_FLAG,
+                out_stride: HIDDEN_SIZE as u32,
             },
             true,
         )?;
@@ -3599,6 +3613,8 @@ impl GlimmerEngine {
                 lane_idx: lane_idx as u32,
                 samp_cfg_ptr: sb + scratch::SCALAR_SLOT_SAMP_CFG + (lane_idx as u64) * 32,
                 dvl_hdr_ptr: dvl_hdr,
+                pmi_table_ptr: sb + scratch::DF_PMI_TABLE,
+                suffix_meta_ptr: sb + scratch::SCALAR_MB_SUFFIX + (lane_idx as u64) * 64,
             },
             true,
         )?;
@@ -4814,36 +4830,26 @@ impl GlimmerEngine {
         buf[96..100].copy_from_slice(&pos.to_le_bytes()); // SCALAR_DF_CTX_LEN
         buf[104..108].copy_from_slice(&anchor_tok.to_le_bytes()); // SCALAR_DF_ANCHOR
         let cfg = s.encode_samp_cfg(self.pen_counts_va, sid);
-        if use_tree {
-            let slen = suffix_toks.len().min(15);
-            let mut sbuf = [0u8; 64];
-            let hdr = (slen as u32) | (((sid & 3) as u32) << 16);
-            sbuf[0..4].copy_from_slice(&hdr.to_le_bytes());
-            for (i, &tk) in suffix_toks[..slen].iter().enumerate() {
-                sbuf[4 + i * 4..8 + i * 4].copy_from_slice(&tk.to_le_bytes());
-            }
-            self.rt.upload_vram_dma_batch(
-                bar0,
-                bar1,
-                &[
-                    (self.scratch_va + scratch::SCALARS, &buf),
-                    (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
-                    (
-                        self.scratch_va + scratch::SCALAR_SUFFIX_LEN,
-                        &sbuf[..4 + slen * 4],
-                    ),
-                ],
-            )?;
-        } else {
-            self.rt.upload_vram_dma_batch(
-                bar0,
-                bar1,
-                &[
-                    (self.scratch_va + scratch::SCALARS, &buf),
-                    (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
-                ],
-            )?;
+        let slen = suffix_toks.len().min(15);
+        let mut sbuf = [0u8; 64];
+        let hdr = (slen as u32) | (((sid & 3) as u32) << 16);
+        sbuf[0..4].copy_from_slice(&hdr.to_le_bytes());
+        for (i, &tk) in suffix_toks[..slen].iter().enumerate() {
+            sbuf[4 + i * 4..8 + i * 4].copy_from_slice(&tk.to_le_bytes());
         }
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &buf),
+                (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+                (
+                    self.scratch_va + scratch::SCALAR_SUFFIX_LEN,
+                    &sbuf[..4 + slen * 4],
+                ),
+            ],
+        )?;
+        let _ = use_tree;
 
         let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.g_df16_spec], 3_000_000_000)?;
         self.last_df16_slot = Some(sid);
@@ -4927,14 +4933,24 @@ impl GlimmerEngine {
         bar1: Option<&MmioRegion>,
         lane_slots: &[u32],
         anchors: &[u32],
+        suffix_bulk: Option<&[u8; 256]>,
     ) -> Result<([u8; 4], [u32; 64], u64), ExecError> {
         let l_cnt = lane_slots.len();
         if !self.df_enabled || l_cnt == 0 || l_cnt > GL_MB_DF16_MAX_LANES || anchors.len() < l_cnt {
             return Err(ExecError::MissingStaticInfo);
         }
         if l_cnt == 1 {
+            let mut solo_suf = [0u32; 15];
+            let mut slen = 0usize;
+            if let Some(sb) = suffix_bulk {
+                let meta = u32::from_le_bytes(sb[0..4].try_into().unwrap());
+                slen = ((meta & 0xFF) as usize).min(15);
+                for i in 0..slen {
+                    solo_suf[i] = u32::from_le_bytes(sb[4 + i * 4..8 + i * 4].try_into().unwrap());
+                }
+            }
             let (acc, toks, dt) =
-                self.step_gl_df16_slot(bar0, bar1, lane_slots[0], anchors[0], &[])?;
+                self.step_gl_df16_slot(bar0, bar1, lane_slots[0], anchors[0], &solo_suf[..slen])?;
             let mut accepts = [0u8; 4];
             let mut out = [0u32; 64];
             accepts[0] = acc as u8;
@@ -5028,6 +5044,18 @@ impl GlimmerEngine {
                     }
                 }
             }
+            let mut mb_suffix = [0u8; 256];
+            if let Some(sb) = suffix_bulk {
+                mb_suffix.copy_from_slice(sb);
+            }
+            for li in 0..l_cnt {
+                let off = li * 64;
+                let prev = u32::from_le_bytes(mb_suffix[off..off + 4].try_into().unwrap());
+                let slen = (prev & 0xFF).min(15);
+                let flags = prev & 0x100;
+                let hdr = slen | flags | (((sids[li] & 3) as u32) << 16);
+                mb_suffix[off..off + 4].copy_from_slice(&hdr.to_le_bytes());
+            }
             self.rt.upload_vram_dma_batch(
                 bar0,
                 bar1,
@@ -5041,6 +5069,7 @@ impl GlimmerEngine {
                     (self.scratch_va + scratch::SCALAR_SLOT_SEED, &seed_buf[..l_cnt * 8]),
                     (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &cfg_buf[..l_cnt * 32]),
                     (self.scratch_va + scratch::SCALAR_MB_VER_SLOTS, &mb_meta),
+                    (self.scratch_va + scratch::SCALAR_MB_SUFFIX, &mb_suffix[..l_cnt * 64]),
                 ],
             )?;
 
