@@ -15,7 +15,11 @@ import os
 import re
 import struct
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import check_uniform
 
 GLIMMER_KERNEL_NAMES = [
     "k_gl_embed_lookup_nvfp4",
@@ -96,7 +100,7 @@ def parse_elf64_sections(elf: bytes) -> dict[str, tuple[int, int, int, int]]:
     return out
 
 
-def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin: str, names: list[str]) -> dict[str, dict]:
+def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin: str, names: list[str]) -> tuple[dict[str, dict], str]:
     meta = {
         n: {"regs": 0, "smem": 0, "stack": 0, "spills": 0, "barriers": 0, "has_call": False, "bad_cmem": []}
         for n in names
@@ -131,7 +135,7 @@ def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin: str, names: list[str
             continue
         if cur is None:
             continue
-        if re.search(r"\bCALL\.ABS\b", line):
+        if re.search(r"\bCALL\.(ABS|REL)\b", line):
             meta[cur]["has_call"] = True
         if re.search(r"\bBAR\.SYNC\b", line):
             meta[cur]["barriers"] = max(meta[cur]["barriers"], 1)
@@ -139,10 +143,12 @@ def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin: str, names: list[str
             bank = int(cm.group(1), 16)
             if bank != 0:
                 meta[cur]["bad_cmem"].append(cm.group(1))
-    return meta
+    return meta, sass
 
 
 def main() -> int:
+    here = os.path.dirname(os.path.abspath(__file__))
+    default_uniform_allow = os.path.join(here, "uniform_clobber.allow")
     ap = argparse.ArgumentParser(description="Build packed CHGLKERN v1 sm_86 cubin")
     ap.add_argument("--src", default="kernels/glimmer_sm86.cu")
     ap.add_argument("--out", required=True)
@@ -150,7 +156,26 @@ def main() -> int:
     ap.add_argument("--nvcc", default="nvcc")
     ap.add_argument("--cuobjdump", default="cuobjdump")
     ap.add_argument("--allow-spills", action="store_true", help="Report spills without failing (bring-up only)")
+    ap.add_argument(
+        "--uniform-allow",
+        default=default_uniform_allow if os.path.isfile(default_uniform_allow) else None,
+        help="Optional path to uniform-register clobber allowlist (default: tools/uniform_clobber.allow if present)",
+    )
+    ap.add_argument(
+        "--strict-uniform",
+        dest="strict_uniform",
+        action="store_true",
+        default=None,
+        help="Fail build on any unallowed divergent UR* clobber (default: enabled when --uniform-allow is set; warn-only otherwise)",
+    )
+    ap.add_argument(
+        "--no-strict-uniform",
+        dest="strict_uniform",
+        action="store_false",
+        help="Downgrade unallowed divergent UR* clobbers to warnings instead of failing the build",
+    )
     args = ap.parse_args()
+    strict_uniform = (args.uniform_allow is not None) if args.strict_uniform is None else args.strict_uniform
 
     with tempfile.TemporaryDirectory() as td:
         cubin = os.path.join(td, "glimmer_sm86.cubin")
@@ -175,12 +200,39 @@ def main() -> int:
 
         elf = open(cubin, "rb").read()
         sections = parse_elf64_sections(elf)
-        meta = inspect_metadata(
+        meta, sass_out = inspect_metadata(
             (proc.stdout or "") + "\n" + (proc.stderr or ""),
             args.cuobjdump,
             cubin,
             GLIMMER_KERNEL_NAMES,
         )
+
+        uniform_findings = check_uniform.scan_sass_text(sass_out)
+        uniform_ok, uniform_violations = check_uniform.audit_sass_text(
+            sass_out, args.uniform_allow, findings=uniform_findings
+        )
+        if uniform_findings:
+            total_ur = sum(len(v) for v in uniform_findings.values())
+            if uniform_ok:
+                print(
+                    f"[uniform-audit] OK: {len(uniform_findings)} kernel(s) ({total_ur} divergent "
+                    f"UR* finding(s)), all allowed by {args.uniform_allow}"
+                )
+            else:
+                print(
+                    f"[uniform-audit] WARNING: {len(uniform_violations)} unallowed divergent UR* "
+                    f"write(s) across {len(uniform_findings)} kernel(s) "
+                    f"(allowlist={args.uniform_allow or 'none'}):"
+                )
+                for vline in uniform_violations:
+                    print(f"[uniform-audit]   {vline}")
+                if strict_uniform:
+                    raise RuntimeError(
+                        f"Uniform-register SASS audit failed: {len(uniform_violations)} unallowed "
+                        "divergent UR* write(s)"
+                    )
+        else:
+            print("[uniform-audit] OK: 0 divergent UR* clobber findings")
 
         hdr_size = 16 + len(GLIMMER_KERNEL_NAMES) * 16
         code_cursor = (hdr_size + 255) & ~255

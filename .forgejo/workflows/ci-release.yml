@@ -51,12 +51,13 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo test --locked
 
-      - name: Self-test GA102 initrd, firmware extractor, and 10G slicer tools
+      - name: Self-test GA102 initrd, firmware extractor, 10G slicer, and SASS auditor tools
         run: |
           set -euo pipefail
           python3 tools/stage_ga102_initrd.py --self-test
           python3 tools/extract_ga102_fw.py --self-test
           python3 tools/slice_glimmer_10g.py --self-test
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/check_uniform.py --self-test
 
       - name: Run live QEMU PVH direct-boot ivshmem smoke test
         run: |
