@@ -55,6 +55,7 @@ The initrd POSIX `ustar` archive contains:
 - `gsp_ga10x.bin` (user-supplied local NVIDIA GSP-RM ELF)
 - `bootloader.bin` and `bootloader.desc` (user-supplied GA102 RISC-V bootloader)
 - `booter_load.bin` and `booter_unload.bin` (GA102 SEC2 HS booters for load and clean WPR2 teardown on shutdown)
+- `unlock_booter_load.bin` (optional pinned `610.43.03` GA102 SEC2 `booter_load` for pre-GSP Tensor-Core unlock alongside a `615`/`620` `booter_load.bin`)
 - `ucodes.bin` (optional R620 external bindata)
 
 ## Live RTX 3090 (`GA102`) Results (`v0.16.1`–`v0.20.0`)

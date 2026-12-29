@@ -120,6 +120,7 @@ def pack_initrd(
     bootloader_path: Path,
     booter_load_path: Path,
     bootloader_desc_path: Path | None = None,
+    unlock_booter_load_path: Path | None = None,
     booter_unload_path: Path | None = None,
     ucodes_path: Path | None = None,
 ) -> list[tuple[str, str]]:
@@ -144,6 +145,14 @@ def pack_initrd(
 
     bload = booter_load_path.read_bytes()
     entries.append(("booter_load.bin", bload, validate_booter_bin(bload, str(booter_load_path))))
+
+    if unlock_booter_load_path is not None:
+        ubload = unlock_booter_load_path.read_bytes()
+        entries.append((
+            "unlock_booter_load.bin",
+            ubload,
+            validate_booter_bin(ubload, str(unlock_booter_load_path)),
+        ))
 
     if booter_unload_path is not None:
         bunload = booter_unload_path.read_bytes()
@@ -233,9 +242,10 @@ def self_test() -> int:
             bootloader_path=tmp / "bl.bin",
             booter_load_path=tmp / "bload.bin",
             bootloader_desc_path=tmp / "bl.desc",
+            unlock_booter_load_path=tmp / "bload.bin",
             booter_unload_path=tmp / "bunload.bin",
         )
-        assert len(summary) == 6
+        assert len(summary) == 7
         with tarfile.open(out, "r") as tf:
             names = tf.getnames()
         assert names == [
@@ -244,9 +254,10 @@ def self_test() -> int:
             "bootloader.bin",
             "bootloader.desc",
             "booter_load.bin",
+            "unlock_booter_load.bin",
             "booter_unload.bin",
         ], f"unexpected tar entries: {names}"
-        print("[self-test] stage_ga102_initrd.py OK (6 verified ustar entries)")
+        print("[self-test] stage_ga102_initrd.py OK (7 verified ustar entries)")
     return 0
 
 
@@ -259,6 +270,12 @@ def main() -> int:
     ap.add_argument("--bootloader", type=Path, help="Path to GA102 RISC-V bootloader.bin")
     ap.add_argument("--bootloader-desc", type=Path, default=None, help="Optional bootloader.desc")
     ap.add_argument("--booter-load", type=Path, help="Path to GA102 SEC2 booter_load.bin")
+    ap.add_argument(
+        "--unlock-booter-load",
+        type=Path,
+        default=None,
+        help="Optional pinned 610.43.03 GA102 SEC2 booter_load.bin for Tensor-Core unlock",
+    )
     ap.add_argument("--booter-unload", type=Path, default=None, help="Optional GA102 SEC2 booter_unload.bin")
     ap.add_argument("--ucodes", type=Path, default=None, help="Optional R620 external ucodes.bin")
     args = ap.parse_args()
@@ -277,6 +294,7 @@ def main() -> int:
         bootloader_path=args.bootloader,
         booter_load_path=args.booter_load,
         bootloader_desc_path=args.bootloader_desc,
+        unlock_booter_load_path=args.unlock_booter_load,
         booter_unload_path=args.booter_unload,
         ucodes_path=args.ucodes,
     )

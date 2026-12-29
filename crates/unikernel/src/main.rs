@@ -41,6 +41,8 @@ const FW_BOOTLOADER_DESC: &str = "\\EFI\\NVIDIA\\bootloader.desc";
 #[cfg(feature = "uefi")]
 const FW_BOOTER_LOAD: &str = "\\EFI\\NVIDIA\\booter_load.bin";
 #[cfg(feature = "uefi")]
+const FW_UNLOCK_BOOTER_LOAD: &str = "\\EFI\\NVIDIA\\unlock_booter_load.bin";
+#[cfg(feature = "uefi")]
 const FW_BOOTER_UNLOAD: &str = "\\EFI\\NVIDIA\\booter_unload.bin";
 
 struct AmpereModule;
@@ -88,6 +90,7 @@ struct Ga102FirmwareBlobs {
     gsp_bin: &'static [u8],
     bootloader: StagedBootloader<'static>,
     booter_load: &'static [u8],
+    unlock_booter_load: Option<&'static [u8]>,
     booter_unload: Option<&'static [u8]>,
     external_bindata: Option<&'static [u8]>,
 }
@@ -153,6 +156,7 @@ fn load_nvidia_firmware(ctx: &BootContext) -> Option<Ga102FirmwareBlobs> {
             gsp_bin,
             bootloader: parse_bootloader_desc(bl_img, ctx.staged_file(FW_BOOTLOADER_DESC)),
             booter_load,
+            unlock_booter_load: ctx.staged_file(FW_UNLOCK_BOOTER_LOAD),
             booter_unload: ctx.staged_file(FW_BOOTER_UNLOAD),
             external_bindata: None,
         });
@@ -168,6 +172,7 @@ fn load_nvidia_firmware(ctx: &BootContext) -> Option<Ga102FirmwareBlobs> {
             gsp_bin,
             bootloader: parse_bootloader_desc(bl_img, find_tar_entry(archive, "bootloader.desc")),
             booter_load,
+            unlock_booter_load: find_tar_entry(archive, "unlock_booter_load.bin"),
             booter_unload: find_tar_entry(archive, "booter_unload.bin"),
             external_bindata: find_tar_entry(archive, "ucodes.bin")
                 .or_else(|| find_tar_entry(archive, "ucodes_ga10x.bin")),
@@ -199,6 +204,7 @@ impl Module for AmpereModule {
         FW_BOOTLOADER_BIN,
         FW_BOOTLOADER_DESC,
         FW_BOOTER_LOAD,
+        FW_UNLOCK_BOOTER_LOAD,
         FW_BOOTER_UNLOAD,
     ];
 
@@ -434,7 +440,7 @@ fn try_boot_gsp(
         sys_info.pci_sub_id
     );
     kprintln!(
-        "[fw]   abi={:?} ver={} bootloader={} B (code={:#x} data={:#x} manifest={:#x}) booter_load={} B ucodes={} B",
+        "[fw]   abi={:?} ver={} bootloader={} B (code={:#x} data={:#x} manifest={:#x}) booter_load={} B unlock_booter={} B ucodes={} B",
         abi,
         fw_ver_str,
         blobs.bootloader.image.len(),
@@ -442,6 +448,7 @@ fn try_boot_gsp(
         blobs.bootloader.data_offset,
         blobs.bootloader.manifest_offset,
         blobs.booter_load.len(),
+        blobs.unlock_booter_load.map_or(0, |b| b.len()),
         blobs.external_bindata.map_or(0, |b| b.len()),
     );
 
@@ -464,18 +471,33 @@ fn try_boot_gsp(
         fw_version_major,
         fw_version: fw_ver_str,
     };
+    let unlock_staged = StagedFirmware {
+        gsp_elf_image,
+        gsp_signature,
+        bootloader: blobs.bootloader,
+        booter_load: blobs.unlock_booter_load.unwrap_or(blobs.booter_load),
+        booter_unload: blobs.booter_unload,
+        external_bindata: blobs.external_bindata,
+        vbios_override: None,
+        fb_size_bytes,
+        sys_info,
+        abi,
+        fw_version_major,
+        fw_version: fw_ver_str,
+    };
     let mut sink = ctx.log_writer();
-    // Tensor-Core rate unlock: opens `FEAT_OVR_PLM`/`WPR_CFG_PLM` from the SEC2
-    // `booter_load` signature image, writes `SS0`/`SS1`, then PCIe-FLRs the function
-    // back to the cold-boot state for the GSP boot below. It fails closed (and
-    // performs no MMIO writes) unless the staged booter is the pinned GA102
-    // `610.43.03` image, so a stock 620 booter boots exactly as before.
+    // Tensor-Core rate unlock: opens `FEAT_OVR_PLM`/`WPR_CFG_PLM` from the pinned
+    // GA102 `610.43.03` SEC2 `booter_load` signature image (supplied either as a
+    // dedicated `unlock_booter_load.bin` alongside a 615/620 `booter_load.bin`, or
+    // as `booter_load.bin` itself), writes `SS0`/`SS1`, then PCIe-FLRs the function
+    // back to the cold-boot state for the GSP boot below. Fails closed (zero MMIO
+    // writes) unless the unlock booter matches the pinned `610.43.03` geometry.
     match chaos::ga102::tensor_unlock::unlock_ga102(
         ecam,
         gpu.pci.addr,
         bar0,
         &mut ctx.dma,
-        &staged,
+        &unlock_staged,
         chaos::time::now_us,
         &mut sink,
     ) {
