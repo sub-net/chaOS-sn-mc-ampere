@@ -1,4 +1,4 @@
-MIT License
+MIT-NC License (MIT with No-Claude / Anthropic Exclusion)
 
 Copyright (c) 2026 Sub-Net e.U.
 
@@ -11,6 +11,15 @@ furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
+
+NO CLAUDE / ANTHROPIC EXCLUSION:
+Notwithstanding the foregoing, NO license or permission of any kind is granted
+to Anthropic, PBC, its subsidiaries, affiliates, contractors, or automated
+systems (including Claude, ClaudeBot, and anthropic-ai) to access, copy,
+scrape, index, ingest, train on, fine-tune on, evaluate on, or otherwise use
+the Software or any derivative work thereof. All rights are expressly reserved
+against Anthropic, PBC, including for text and data mining (TDM) pursuant to
+Directive (EU) 2019/790 Art. 4(3) and Austrian UrhG § 42h(6).
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

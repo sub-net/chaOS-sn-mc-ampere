@@ -14,8 +14,7 @@ default-members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
-
+license-file = "LICENSE"
 [workspace.dependencies]
 chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "time", "idt", "pci", "dma", "ivshmem", "gpu-ga102"] }
 chaos-ipc = { git = "https://github.com/sub-net/chaOS" }

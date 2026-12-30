@@ -2,7 +2,7 @@
 name = "host-proxy"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Proxmox host shared-memory IPC client and OpenAI proxy for chaOS-sn-mc-ampere"
 
 [dependencies]
