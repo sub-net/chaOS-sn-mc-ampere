@@ -79,6 +79,15 @@ Verified end-to-end on an ASUS RTX 3090 (24 GiB, Proxmox VE VM `9101`, GSP `620.
 `host-proxy` exposes live zero-reboot clock tuning on `GET /v1/admin/clocks` and `POST /v1/admin/clocks`.
 It also exposes live TGP power-limit control on `GET /v1/admin/power` and `POST /v1/admin/power` (`{"power_limit_w": 375}`, clamped to `150..=600` W and VBIOS limits).
 
+Set `HOST_PROXY_ADMIN_TOKEN` to require `Authorization: Bearer <token>` on every `/v1/admin/*` request.
+The server trims surrounding whitespace from the configured token. Missing or incorrect bearer tokens receive HTTP `401`.
+
+If the variable is unset, empty, or whitespace-only, only loopback socket peers can use admin routes.
+Other peers receive HTTP `403`. Proxy headers do not change this check. The server logs this loopback-only mode once at startup.
+
+For `POST /v1/admin/clocks`, an omitted `probe_only` field defaults to `true`.
+Set `"probe_only": false` explicitly to apply clock offsets after authentication.
+
 Startup environment variables apply automatically on boot and reattach:
 
 - Clocks and power: `CHAOS_GPCCLK_OFFSET_MHZ`, `CHAOS_MCLK_OFFSET_MHZ`, `CHAOS_GPCCLK_MAX_MHZ`, `CHAOS_POWER_LIMIT_W`.

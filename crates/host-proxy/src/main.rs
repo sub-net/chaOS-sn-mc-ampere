@@ -711,6 +711,10 @@ fn main() -> ExitCode {
                     max_thinking_tokens,
                     loop_guard_enabled,
                 );
+                let admin_token = std::env::var("HOST_PROXY_ADMIN_TOKEN")
+                    .ok()
+                    .map(|token| token.trim().to_string())
+                    .filter(|token| !token.is_empty());
                 let state = Arc::new(ServerState {
                     model_name: cfg.model_name,
                     default_loop_depth: cfg.loop_depth,
@@ -729,6 +733,7 @@ fn main() -> ExitCode {
                     vision_max_pixels: cfg.vision_max_pixels,
                     digit0,
                     host_draft_enabled,
+                    admin_token,
                     tokenizer,
                     job_tx,
                     shm: Arc::clone(&mapped),
