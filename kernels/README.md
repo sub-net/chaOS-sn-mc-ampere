@@ -1,6 +1,6 @@
 # Ampere `sm_86` Kernels
 
-Clean-room MIT CUDA C++ / inline PTX kernels targeting **NVIDIA Ampere (`GA102`, `sm_86`)** for Meta Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (`block_size=16`).
+Clean-room MITNC-1.1 CUDA C++ / inline PTX kernels targeting **NVIDIA Ampere (`GA102`, `sm_86`)** for Meta Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (`block_size=16`).
 
 ## Porting Rules from `glimmer_sm120a.cu`
 
