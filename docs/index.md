@@ -47,7 +47,9 @@ Measured on an ASUS RTX 3090 (`24 GiB`, GSP `620.85.02`, `375 W` TGP, `mclk+1800
 
 ## Runtime Control & Smoke Test
 
-`host-proxy` supports live zero-reboot clock and TGP tuning via `GET/POST /v1/admin/clocks` and `GET/POST /v1/admin/power` (clamped `150..=600 W` and VBIOS limits), plus startup env vars (`CHAOS_GPCCLK_OFFSET_MHZ`, `CHAOS_MCLK_OFFSET_MHZ`, `CHAOS_POWER_LIMIT_W`, `CHAOS_HOST_CACHE_MIB`, `CHAOS_LOOP_GUARD`).
+`host-proxy` exposes `GET/POST /v1/admin/clocks` and `GET/POST /v1/admin/power` (accepts `150..=600 W` and rejects out-of-range values with HTTP 400). Set `HOST_PROXY_ADMIN_TOKEN` to require constant-time bearer auth. Without a token, admin routes accept loopback peers only. `POST /v1/admin/clocks` defaults `probe_only` to `true`.
+
+See [Ampere Operations, Security, and Tuning](/chaos/ampere-operations) for `ga102-initrd.tar` staging, RTX 3080 `10 GiB` slicing, and runtime environment variables.
 
 ```bash
 cargo test --locked
